@@ -505,6 +505,27 @@ function insertDocumentPayloads(baseData, insertIndex, inputs) {
   })))
 }
 
+let cachedPageDragIcon = null
+
+/**
+ * The picture under the pointer while pages are dragged out. It must not be
+ * empty: on Linux an empty icon makes startDrag() return at once without
+ * starting a drag, and Electron decodes ICO files only on Windows.
+ */
+function pageDragIcon() {
+  if (cachedPageDragIcon) return cachedPageDragIcon
+  const candidates = [
+    ...(process.platform === 'win32' ? [path.join(__dirname, '..', 'build', 'icon.ico')] : []),
+    path.join(__dirname, '..', 'dist', 'brand-icon.png'),
+    path.join(__dirname, '..', 'public', 'brand-icon.png'),
+  ]
+  for (const candidate of candidates) {
+    const image = nativeImage.createFromPath(candidate)
+    if (!image.isEmpty()) return (cachedPageDragIcon = image.resize({ width: 48 }))
+  }
+  throw new Error('The drag image is missing, so pages cannot be dragged out.')
+}
+
 async function exportedPages(data, indices, suggestedName) {
   const { PDFDocument } = getPdfLib()
   const sourceDoc = await loadPdf(data)
@@ -1748,9 +1769,7 @@ function registerIpc() {
     const fileName = `${safeBaseName(suggestedName || 'Exported page')}.pdf`
     const targetPath = path.join(dragDirectory, fileName)
     await atomicWrite(targetPath, await exportedPages(data, indices, fileName))
-    const iconPath = path.join(__dirname, '..', 'build', 'icon.ico')
-    const icon = nativeImage.createFromPath(iconPath)
-    event.sender.startDrag({ file: targetPath, icon })
+    event.sender.startDrag({ file: targetPath, icon: pageDragIcon() })
     return targetPath
   })
 

@@ -57,6 +57,20 @@ app.setName('simple')
 // turns it back on everywhere.
 if (!GPU_MODES.has(mode) && process.env.SIMPLE_FORCE_GPU !== '1') app.disableHardwareAcceleration()
 
+// Dragging a file out of the app (a PDF page into a folder, for example):
+// on Linux, Chromium offers every dragged file under the desktop portal's
+// file-transfer types too, and GTK apps (GNOME Files among them) prefer those.
+// This Electron build ships with the portal feature off, so it answered
+// those types with nothing: the drop landed no file. Turning the feature on
+// makes Chromium register the files with xdg-document-portal as intended.
+if (process.platform === 'linux') {
+  const enabled = app.commandLine.getSwitchValue('enable-features')
+  const features = enabled ? enabled.split(',') : []
+  if (!features.includes('XdgFileTransferPortal')) {
+    app.commandLine.appendSwitch('enable-features', [...features, 'XdgFileTransferPortal'].join(','))
+  }
+}
+
 if (selfTest) {
   // Every workspace bundle, shared I/O module and converter must load from
   // this layout (see self-test.cjs); one JSON line reports the result.
