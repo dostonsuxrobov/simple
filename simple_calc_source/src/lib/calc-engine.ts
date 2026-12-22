@@ -1,9 +1,11 @@
 import type { CellData, CellScalar, DefinedName, SheetData, WorkbookModel } from '../spreadsheet-types'
 import {
+  EVALUATION_DEFERRED,
   diagnoseFormula,
   evaluateFormulaDetailed,
   formulaMayReturnArray,
   isFormulaError,
+  isStackOverflow,
 } from './formulas'
 import type { FormulaDiagnostic, FormulaEvaluationHooks, FormulaRangeBounds, FormulaResult, FormulaTableInfo } from './formulas'
 
@@ -18,6 +20,12 @@ import type { FormulaDiagnostic, FormulaEvaluationHooks, FormulaRangeBounds, For
 
 const MAX_ROWS = 1_048_576
 const MAX_COLUMNS = 16_384
+/**
+ * How many formulas may be evaluated inside one another on the JavaScript stack. A longer chain
+ * of uncached precedents (a running balance filled down 50,000 rows) continues on the engine's
+ * own work stack, so its length is only limited by memory.
+ */
+const MAX_NESTED_EVALUATIONS = 64
 const FALLBACK_ERRORS = new Set(['#NAME?', '#PARSE!', '#ERROR!'])
 
 type Key = string
@@ -102,12 +110,26 @@ interface SpillInfo {
   values: FormulaResult[]
 }
 
+/** A formula being evaluated, or waiting for a precedent that is evaluated first. */
 interface Frame {
   key: Key
+  sheet: SheetData
+  address: string
+  cell: CellData
+  coord: CellCoordinate
   rects: Rect[]
   volatile: boolean
   visibility: boolean
-  discard: boolean
+  /** Precedents evaluated for this formula while it waited. */
+  settled: Map<Key, CellScalar> | null
+  /** An array spilled into cells this formula had already read as blank. */
+  restart: boolean
+}
+
+/** Possible spill anchors of a sheet from top to bottom; those before `position` have a value. */
+interface SpillScan {
+  anchors: Array<{ address: string; key: Key; row: number; col: number }>
+  position: number
 }
 
 /**
@@ -247,20 +269,24 @@ export class CalculationEngine {
   private spillCover = new Map<Key, Key>()
   private candidates = new Map<string, Set<string>>()
   private spillReady = new Set<string>()
+  private spillScans = new Map<string, SpillScan>()
   private usedRanges = new Map<string, { maxRow: number; maxCol: number }>()
   private sortedCells = new Map<string, { cells: SheetData['cells']; coordinates: Array<[number, number]> }>()
   private parsedMerges = new WeakMap<string[], Array<{ top: number; left: number; bottom: number; right: number }>>()
   private hiddenSets = new WeakMap<number[], Set<number>>()
+  /** The formulas being evaluated, each needed by the one before it. */
   private stack: Frame[] = []
+  /** Index in `stack` of the formula at the bottom of the JavaScript stack; those below wait. */
+  private nativeBase = 0
+  /** An evaluation was left part-way: every formula on the JavaScript stack is given up. */
+  private deferring = false
   private stackIndex = new Map<Key, number>()
-  private speculativeRoot = -1
-  private discardFrom = Infinity
   /**
    * A candidate value for one cell while evaluating a data-validation rule for a pending edit.
    * Formulas depending on that cell are recalculated (never from cache) and nothing computed
    * under the override is cached.
    */
-  private override: { key: Key; sheetId: string; row: number; col: number; value: CellScalar; bypass: Set<Key> } | null = null
+  private override: { key: Key; sheetId: string; row: number; col: number; value: CellScalar; bypass: Set<Key>; values: Map<Key, CellScalar> } | null = null
   private revision = 0
   private options: CalculationOptions
   /** Changes a manual-mode workbook has not recalculated yet. */
@@ -329,6 +355,7 @@ export class CalculationEngine {
     this.spillCover.clear()
     this.candidates.clear()
     this.spillReady.clear()
+    this.spillScans.clear()
     this.usedRanges.clear()
     this.sortedCells.clear()
     this.circular.clear()
@@ -494,8 +521,12 @@ export class CalculationEngine {
     const key = `${sheet.id}!${address}`
     const candidates = this.candidates.get(sheet.id)
     if (candidates) {
-      if (after?.formula && !isLegacyFormula(after) && formulaMayReturnArray(after.formula)) candidates.add(address)
-      else candidates.delete(address)
+      const candidate = Boolean(after?.formula && !isLegacyFormula(after) && formulaMayReturnArray(after.formula))
+      if (candidate !== candidates.has(address)) {
+        if (candidate) candidates.add(address)
+        else candidates.delete(address)
+        this.spillScans.delete(sheet.id)
+      }
     }
     if (after && (after.formula || after.value !== undefined)) {
       const used = this.usedRanges.get(sheet.id)
@@ -681,7 +712,9 @@ export class CalculationEngine {
     const separator = key.indexOf('!')
     const sheetId = key.slice(0, separator)
     this.spillReady.delete(sheetId)
-    const coord = parseCellAddress(key.slice(separator + 1))
+    const address = key.slice(separator + 1)
+    const coord = parseCellAddress(address)
+    if (coord) this.rewindSpillScan(sheetId, address, coord)
     if (coord) changedRects.push({ sheetId, top: coord.row, left: coord.col, bottom: coord.row, right: coord.col })
   }
 
@@ -857,13 +890,11 @@ export class CalculationEngine {
       getUsedRange: (reference) => {
         const target = this.resolveSheet(reference)
         if (!target) return null
-        this.ensureSpills(target)
         return this.usedRangeOf(target)
       },
       forEachCellInRange: (reference, bounds, visit) => {
         const target = this.resolveSheet(reference)
         if (!target) return
-        this.ensureSpills(target)
         const coordinates = this.sortedCoordinates(target)
         // Binary search the first populated row inside the bounds.
         let low = 0
@@ -955,19 +986,16 @@ export class CalculationEngine {
   }
 
   private evaluateFormulaCell(sheet: SheetData, address: string, cell: CellData): CellScalar {
+    if (this.deferring) throw EVALUATION_DEFERRED
     const key = `${sheet.id}!${address}`
-    if (!this.override?.bypass.has(key)) {
-      const cached = this.values.get(key)
-      if (cached !== undefined || this.values.has(key)) return cached ?? null
-    }
+    const settled = this.stack.length ? this.stack[this.stack.length - 1].settled : null
+    if (settled?.has(key)) return settled.get(key) ?? null
+    const known = this.override?.bypass.has(key) ? this.override.values : this.values
+    const cached = known.get(key)
+    if (cached !== undefined || known.has(key)) return cached ?? null
     const visitingIndex = this.stackIndex.get(key)
     if (visitingIndex !== undefined) {
-      // A speculative spill probe that loops back outside itself must not cache anything.
-      if (this.speculativeRoot >= 0 && visitingIndex < this.speculativeRoot) {
-        this.discardFrom = Math.min(this.discardFrom, this.speculativeRoot)
-        return '#CIRC!'
-      }
-      // A real circular reference: every formula from the re-entered cell up the stack is on it.
+      // A circular reference: every formula from the re-entered cell up the stack is on it.
       if (!this.override) {
         for (let index = visitingIndex; index < this.stack.length; index += 1) {
           this.circular.add(this.stack[index].key)
@@ -981,30 +1009,98 @@ export class CalculationEngine {
     }
     const coord = parseCellAddress(address)
     if (!coord) return '#REF!'
-    const frame: Frame = { key, rects: [], volatile: false, visibility: isVisibilitySensitive(cell.formula!), discard: false }
+    const outermost = this.stack.length === 0
+    const frame: Frame = {
+      key, sheet, address, cell, coord,
+      rects: [], volatile: false, visibility: isVisibilitySensitive(cell.formula!),
+      settled: null, restart: false,
+    }
     this.stackIndex.set(key, this.stack.length)
     this.stack.push(frame)
-    let result
-    try {
-      result = evaluateFormulaDetailed(cell.formula!, sheet.id, this.resolver, this.hooksFor(sheet, coord, isLegacyFormula(cell)))
-    } catch {
-      result = { value: '#ERROR!' as FormulaResult }
-    } finally {
-      this.stack.pop()
-      this.stackIndex.delete(key)
+    if (outermost) return this.runWorkStack()
+    if (this.stack.length - this.nativeBase > MAX_NESTED_EVALUATIONS) {
+      this.deferring = true
+      throw EVALUATION_DEFERRED
     }
-    const depth = this.stack.length
+    return this.evaluateFrame(frame)
+  }
+
+  /**
+   * Evaluate the formula on the work stack and every precedent it turns out to need. A chain that
+   * gets too deep for the JavaScript stack is given up with its formulas left on the work stack;
+   * the last one is then evaluated from the bottom of the JavaScript stack, and each formula
+   * waiting for it starts again with that value known.
+   */
+  private runWorkStack(): CellScalar {
+    try {
+      for (;;) {
+        const frame = this.stack[this.stack.length - 1]
+        this.nativeBase = this.stack.length - 1
+        this.stackIndex.set(frame.key, this.nativeBase)
+        let value: CellScalar
+        try {
+          value = this.evaluateFrame(frame)
+        } catch (error) {
+          if (error !== EVALUATION_DEFERRED && !isStackOverflow(error)) throw error
+          this.deferring = false
+          continue
+        }
+        if (!this.stack.length) return value
+        const waiting = this.stack[this.stack.length - 1]
+        if (!waiting.settled) waiting.settled = new Map()
+        waiting.settled.set(frame.key, value)
+      }
+    } finally {
+      this.nativeBase = 0
+      this.deferring = false
+      if (this.stack.length) {
+        this.stack = []
+        this.stackIndex.clear()
+      }
+    }
+  }
+
+  /** Evaluate the formula on top of the stack, take it off, and keep its value. */
+  private evaluateFrame(frame: Frame): CellScalar {
+    const { key, sheet, address, cell, coord } = frame
+    const index = this.stack.length - 1
+    let result: ReturnType<typeof evaluateFormulaDetailed>
+    let overflow = false
+    try {
+      let attempts = 0
+      do {
+        frame.rects = []
+        frame.volatile = false
+        frame.restart = false
+        result = evaluateFormulaDetailed(cell.formula!, sheet.id, this.resolver, this.hooksFor(sheet, coord, isLegacyFormula(cell)))
+        attempts += 1
+      } while (frame.restart && attempts < 4)
+    } catch (error) {
+      if (error === EVALUATION_DEFERRED) throw error
+      overflow = isStackOverflow(error)
+      if (overflow && this.stack.length - 1 > this.nativeBase) {
+        // The formulas above used the stack up: start again from the last one with all of it.
+        this.deferring = true
+        throw EVALUATION_DEFERRED
+      }
+      result = { value: '#ERROR!' as FormulaResult }
+    }
+    if (this.deferring) throw EVALUATION_DEFERRED
+    this.stack.length = index
+    this.stackIndex.delete(key)
     let value: CellScalar = result.value
+    // One formula too deep for the stack on its own: never kept, and never hidden behind the
+    // file's old result.
+    if (overflow) return value
     let stale = false
     if (FALLBACK_ERRORS.has(String(value)) && cell.result !== undefined && cell.result !== null) {
       stale = !Object.is(cell.result, value)
       value = cell.result
     }
-    if (depth >= this.discardFrom) {
-      if (depth === this.discardFrom) this.discardFrom = Infinity
+    if (this.override) {
+      if (this.override.bypass.has(key)) this.override.values.set(key, value)
       return value
     }
-    if (this.override) return value
 
     this.removeDependencies(key)
     this.addDependencies(key, frame.rects)
@@ -1043,6 +1139,7 @@ export class CalculationEngine {
           used.maxCol = Math.max(used.maxCol, region.right + 1)
         }
         // Formulas that read these cells before the array spilled here saw blanks.
+        for (const reader of this.stack) if (reader.rects.some((rect) => rectsIntersect(rect, region))) reader.restart = true
         this.propagate([region])
       }
     }
@@ -1068,30 +1165,63 @@ export class CalculationEngine {
     return false
   }
 
-  /** Make sure every potential spill anchor on the sheet has been evaluated. */
-  private ensureSpills(sheet: SheetData) {
-    if (this.spillReady.has(sheet.id)) return
-    const candidates = this.candidateSet(sheet)
-    let complete = true
-    for (const address of candidates) {
-      const key = `${sheet.id}!${address}`
-      if (this.values.has(key)) continue
-      if (this.stackIndex.has(key)) {
-        complete = false
-        continue
+  private spillScan(sheet: SheetData): SpillScan {
+    let scan = this.spillScans.get(sheet.id)
+    if (!scan) {
+      const anchors: SpillScan['anchors'] = []
+      for (const address of this.candidateSet(sheet)) {
+        const coord = parseCellAddress(address)
+        if (coord) anchors.push({ address, key: `${sheet.id}!${address}`, row: coord.row, col: coord.col })
       }
-      const cell = sheet.cells[address]
-      if (!cell?.formula) continue
-      const previousRoot = this.speculativeRoot
-      if (this.stack.length && this.speculativeRoot < 0) this.speculativeRoot = this.stack.length
-      try {
-        this.evaluateFormulaCell(sheet, address, cell)
-      } finally {
-        this.speculativeRoot = previousRoot
-      }
-      if (!this.values.has(key)) complete = false
+      anchors.sort((a, b) => a.row - b.row || a.col - b.col)
+      scan = { anchors, position: 0 }
+      this.spillScans.set(sheet.id, scan)
     }
-    if (complete && !this.stack.length) this.spillReady.add(sheet.id)
+    return scan
+  }
+
+  /** A possible spill anchor has no value (any more): spill checks must look at it again. */
+  private rewindSpillScan(sheetId: string, address: string, coord: CellCoordinate) {
+    if (!this.candidates.get(sheetId)?.has(address)) return
+    const scan = this.spillScans.get(sheetId)
+    if (!scan) return
+    let low = 0
+    let high = scan.position
+    while (low < high) {
+      const middle = (low + high) >> 1
+      const anchor = scan.anchors[middle]
+      if (anchor.row < coord.row || (anchor.row === coord.row && anchor.col < coord.col)) low = middle + 1
+      else high = middle
+    }
+    scan.position = low
+  }
+
+  /**
+   * Evaluate every potential spill anchor in the workbook, so that no value is computed against
+   * a spill that is about to appear. An array that spills into cells another anchor has read
+   * sends the check back to that anchor.
+   */
+  private settleSpills() {
+    if (this.stack.length || this.spillReady.size >= this.workbook.sheets.length) return
+    // Arrays that keep moving each other never settle; their last state is shown.
+    let budget = 1_000
+    for (const sheet of this.workbook.sheets) budget += this.candidateSet(sheet).size * 10
+    for (let pass = 0; pass < 10 && this.spillReady.size < this.workbook.sheets.length; pass += 1) {
+      for (const sheet of this.workbook.sheets) {
+        if (this.spillReady.has(sheet.id)) continue
+        const scan = this.spillScan(sheet)
+        while (scan.position < scan.anchors.length && budget > 0) {
+          const { key, address } = scan.anchors[scan.position]
+          scan.position += 1
+          const cell = sheet.cells[address]
+          if (!cell?.formula || this.values.has(key)) continue
+          budget -= 1
+          this.evaluateFormulaCell(sheet, address, cell)
+        }
+        this.spillReady.add(sheet.id)
+      }
+    }
+    if (this.spillReady.size < this.workbook.sheets.length) for (const sheet of this.workbook.sheets) this.spillReady.add(sheet.id)
   }
 
   private valueOf(sheet: SheetData, address: string): CellScalar {
@@ -1099,7 +1229,6 @@ export class CalculationEngine {
     const cell = sheet.cells[address]
     if (cell?.formula) return this.evaluateFormulaCell(sheet, address, cell)
     if (cell && hasStoredValue(cell)) return cell.value ?? null
-    this.ensureSpills(sheet)
     const anchorKey = this.spillCover.get(`${sheet.id}!${address}`)
     if (anchorKey) {
       const spill = this.spills.get(anchorKey)
@@ -1126,11 +1255,7 @@ export class CalculationEngine {
   getValue(sheetId: string, address: string): CellScalar {
     const sheet = this.sheetById.get(sheetId)
     if (!sheet) return '#REF!'
-    // Settle every spill before answering, so no value is computed against a spill that
-    // is about to appear later in the same pass.
-    if (!this.stack.length && this.spillReady.size < this.workbook.sheets.length) {
-      for (const candidate of this.workbook.sheets) this.ensureSpills(candidate)
-    }
+    this.settleSpills()
     const value = this.valueOf(sheet, address)
     if (!this.iterationPending.size || this.stack.length || this.iterating) return value
     this.settleIterations()
@@ -1159,6 +1284,7 @@ export class CalculationEngine {
         const rects: Rect[] = []
         for (const key of members) this.invalidateFormula(key, rects)
         this.propagate(rects)
+        this.settleSpills()
         let change = 0
         for (const key of members) change = Math.max(change, iterationChange(before.get(key), this.valueAtKey(key)))
         for (const key of this.iterationPending) members.add(key)
@@ -1188,9 +1314,7 @@ export class CalculationEngine {
   evaluateAt(sheetId: string, formula: string, row = 0, col = 0, override?: { row: number; col: number; value: CellScalar }): CellScalar {
     const sheet = this.sheetById.get(sheetId)
     if (!sheet) return '#REF!'
-    if (!this.stack.length && this.spillReady.size < this.workbook.sheets.length) {
-      for (const candidate of this.workbook.sheets) this.ensureSpills(candidate)
-    }
+    this.settleSpills()
     const previous = this.override
     if (override && !this.stack.length) {
       this.override = {
@@ -1200,6 +1324,7 @@ export class CalculationEngine {
         col: override.col,
         value: override.value,
         bypass: this.transitiveDependents({ sheetId: sheet.id, top: override.row, left: override.col, bottom: override.row, right: override.col }),
+        values: new Map(),
       }
     }
     try {
@@ -1212,7 +1337,7 @@ export class CalculationEngine {
   }
 
   /** Every calculated formula that (transitively) reads a rectangle, capped for safety. */
-  private transitiveDependents(rect: Rect, limit = 20_000): Set<Key> {
+  private transitiveDependents(rect: Rect, limit = 200_000): Set<Key> {
     const seen = new Set<Key>()
     const queue: Rect[] = [rect]
     while (queue.length && seen.size < limit) {
@@ -1260,6 +1385,7 @@ export class CalculationEngine {
   /** Active spill range of an anchor as {top,left,bottom,right} (0-based), or null. */
   spillRange(sheetId: string, anchorAddress: string) {
     const sheet = this.sheetById.get(sheetId)
+    this.settleSpills()
     if (sheet?.cells[anchorAddress]?.formula) this.valueOf(sheet, anchorAddress)
     const spill = this.spills.get(`${sheetId}!${anchorAddress}`)
     return spill ? { top: spill.top, left: spill.left, bottom: spill.bottom, right: spill.right } : null
@@ -1267,8 +1393,7 @@ export class CalculationEngine {
 
   /** Every active spill on a sheet (for drawing spill borders). */
   spillsOnSheet(sheetId: string) {
-    const sheet = this.sheetById.get(sheetId)
-    if (sheet) this.ensureSpills(sheet)
+    this.settleSpills()
     const output: Array<{ anchor: string; top: number; left: number; bottom: number; right: number }> = []
     for (const [key, spill] of this.spills) {
       if (!key.startsWith(`${sheetId}!`)) continue
@@ -1297,6 +1422,7 @@ export class CalculationEngine {
 
   /** Evaluate every formula in the workbook (before saving, printing, or tracing). */
   calculateAll() {
+    this.settleSpills()
     for (const sheet of this.workbook.sheets) {
       for (const address in sheet.cells) {
         const cell = sheet.cells[address]
@@ -1332,7 +1458,7 @@ export class CalculationEngine {
         const key = `${sheet.id}!${address}`
         if (cell.formula) {
           if (this.stale.has(key)) continue
-          const raw = this.values.get(key) ?? null
+          const raw = this.valueOf(sheet, address)
           // App-internal display markers (U+E000..., e.g. SPARKLINE) are saved as an empty result.
           const value = typeof raw === 'string' && raw.charCodeAt(0) === 0xe000 ? '' : raw
           const spill = this.spills.get(key)

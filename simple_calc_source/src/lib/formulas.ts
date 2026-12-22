@@ -1355,7 +1355,8 @@ function resolveReference(
     } else {
       value = normalizePrimitive(resolved.value);
     }
-  } catch {
+  } catch (error) {
+    if (isEvaluationInterrupt(error)) throw error;
     value = evaluationError("#REF!");
   } finally {
     context.visiting.delete(key);
@@ -1391,7 +1392,8 @@ function wholeRangeBounds(
   let used: { maxRow: number; maxCol: number } | null | undefined;
   try {
     used = context.hooks.getUsedRange?.(sheetId);
-  } catch {
+  } catch (error) {
+    if (isEvaluationInterrupt(error)) throw error;
     used = undefined;
   }
   const maxRow = Math.min(
@@ -1506,7 +1508,8 @@ function resolveSparseRectangle(
         ),
       );
     }
-  } catch {
+  } catch (error) {
+    if (isEvaluationInterrupt(error)) throw error;
     return evaluationError("#REF!");
   }
   return {
@@ -3633,7 +3636,8 @@ export const FUNCTION_REGISTRY: Record<string, FunctionSpec> = {
           !(resolved instanceof Date) &&
           typeof resolved.formula === "string"
         );
-      } catch {
+      } catch (error) {
+        if (isEvaluationInterrupt(error)) throw error;
         return evaluationError("#REF!");
       }
     },
@@ -6164,6 +6168,22 @@ function evaluateNode(
   }
 }
 
+/**
+ * Thrown by a resolver to leave an evaluation part-way: the calculation engine evaluates the
+ * cell it needs first and then starts this formula again. Never turned into an error value.
+ */
+export const EVALUATION_DEFERRED: unique symbol = Symbol("evaluation deferred");
+
+/** The JavaScript stack ran out: a limit of the machine, not a result of the formula. */
+export function isStackOverflow(error: unknown): boolean {
+  return error instanceof RangeError && /call stack/i.test(error.message);
+}
+
+/** Whether an exception must reach the calculation engine instead of becoming an error value. */
+function isEvaluationInterrupt(error: unknown): boolean {
+  return error === EVALUATION_DEFERRED || isStackOverflow(error);
+}
+
 // ---- Parsing cache ---------------------------------------------------------------------------
 
 const PARSE_CACHE = new Map<string, FormulaNode | FormulaError>();
@@ -6171,11 +6191,21 @@ const PARSE_CACHE_LIMIT = 50_000;
 
 /** Parse a formula body (without "="); results are cached by source text. Errors are returned as codes. */
 function cachedParse(source: string): FormulaNode | FormulaError {
+  try {
+    return parseBody(source);
+  } catch {
+    // Nested too deeply for the stack: not a fault in the formula, so nothing is cached.
+    return "#NAME?";
+  }
+}
+
+function parseBody(source: string): FormulaNode | FormulaError {
   let entry = PARSE_CACHE.get(source);
   if (entry === undefined) {
     try {
       entry = new FormulaParser(tokenize(source)).parse();
     } catch (error) {
+      if (isStackOverflow(error)) throw error;
       entry = error instanceof FormulaParseError ? error.formulaError : "#NAME?";
     }
     if (PARSE_CACHE.size >= PARSE_CACHE_LIMIT) PARSE_CACHE.clear();
@@ -6507,7 +6537,7 @@ function evaluateFormulaValue(
   }
   const source = formulaBody(formula);
   if (!source) return evaluationError("#NAME?");
-  const node = cachedParse(source);
+  const node = parseBody(source);
   if (typeof node === "string") return evaluationError(node);
 
   context.calculationDepth += 1;
@@ -6518,6 +6548,7 @@ function evaluateFormulaValue(
     const value = evaluateNode(node, currentSheetId, context);
     return context.legacy ? legacyResult(value, context) : value;
   } catch (error) {
+    if (isEvaluationInterrupt(error)) throw error;
     return evaluationError(error instanceof FormulaParseError ? error.formulaError : "#VALUE!");
   } finally {
     context.scope = savedScope;

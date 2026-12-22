@@ -360,4 +360,60 @@ assert.ok(incremental < 400, `incremental recalculation took ${incremental} ms`)
   assert.deepEqual(diagnostics.diagnose('n1', 'B1', '=IF(A1,1'), diagnoseFormula('=IF(A1,1'))
 }
 
+// ---- Long chains: never a stack overflow, never the file's old result ---------------------------
+{
+  const rows = 50_000
+  const cells: Record<string, CellData> = {}
+  for (let row = 1; row <= rows; row += 1) {
+    cells[`A${row}`] = v(1)
+    cells[`B${row}`] = { formula: row === 1 ? 'A1' : `B${row - 1}+A${row}`, result: row }
+  }
+  let balance = workbook(sheet('s1', 'Balance', cells))
+  const balances = new CalculationEngine(balance)
+  assert.equal(balances.getValue('s1', `B${rows}`), rows, 'a running balance is right from the last row up')
+  balance = { ...balance, sheets: [{ ...balance.sheets[0], cells: { ...balance.sheets[0].cells, A1: v(11) } }] }
+  balances.update(balance, new Map([['s1', new Set(['A1'])]]))
+  assert.equal(balances.getValue('s1', `B${rows}`), rows + 10)
+  const saved = balances.withResults().sheets[0].cells
+  for (let row = 1; row <= rows; row += 1) if (saved[`B${row}`].result !== row + 10) assert.fail(`B${row} would be saved as ${saved[`B${row}`].result}`)
+  assert.equal(balances.isStale('s1', `B${rows}`), false)
+  assert.equal(balances.evaluateAt('s1', `B${rows}`, 0, 3, { row: 0, col: 0, value: 5 }), rows + 4, 'a pending edit reaches the last row')
+}
+{
+  // A ring longer than the JavaScript stack is still one circular reference.
+  const rows = 5_000
+  const cells: Record<string, CellData> = {}
+  for (let row = 1; row <= rows; row += 1) cells[`A${row}`] = { formula: row === rows ? 'A1+1' : `A${row + 1}+1`, result: 5 }
+  let ring = workbook(sheet('s1', 'Ring', cells))
+  const engine = new CalculationEngine(ring)
+  assert.equal(engine.getValue('s1', 'A1'), '#CIRC!')
+  assert.equal(engine.circularReferences().length, rows)
+  ring = produce(ring, (draft) => { draft.sheets[0].cells[`A${rows}`] = v(1) })
+  engine.update(ring)
+  assert.equal(engine.getValue('s1', 'A1'), rows)
+  assert.equal(engine.circularReferences().length, 0)
+}
+{
+  // One formula too deep for the stack says so instead of showing the result in the file.
+  const deep = new CalculationEngine(workbook(sheet('s1', 'Deep', { A1: { formula: `${'('.repeat(20_000)}1${')'.repeat(20_000)}`, result: 9 } })))
+  assert.equal(deep.getValue('s1', 'A1'), '#ERROR!')
+  assert.equal(deep.withResults().sheets[0].cells.A1.result, '#ERROR!')
+}
+{
+  // Array formulas filled down a running total: no false circular reference, and quick.
+  const rows = 3_000
+  const cells: Record<string, CellData> = {}
+  for (let row = 1; row <= rows; row += 1) cells[`A${row}`] = f(`IF(B${row}:B${row}="",XLOOKUP(1,C1:C9,D1:D9,0)+${row > 1 ? `A${row - 1}` : '1'},2)`)
+  const totals = new CalculationEngine(workbook(sheet('s1', 'Totals', cells)))
+  const started = performance.now()
+  assert.equal(totals.getValue('s1', `A${rows}`), 1)
+  assert.ok(performance.now() - started < 5_000, 'possible spills are checked once, not once per blank cell')
+}
+{
+  // A reader calculated before an array spills into the cells it read as blank.
+  const late = new CalculationEngine(workbook(sheet('s1', 'Late', { A1: f('SUM(C5:C7)+D9'), D9: f('INDEX(C5:C7,3)'), C5: f('SEQUENCE(3)') })))
+  assert.equal(late.getValue('s1', 'A1'), 9)
+  assert.equal(late.withResults().sheets[0].cells.A1.result, 9)
+}
+
 console.log('Calculation engine QA passed: incremental recalculation, spills, saved arrays, tables, visibility, scaling, validation candidates, legacy formulas, calculation options, and circular references.')
