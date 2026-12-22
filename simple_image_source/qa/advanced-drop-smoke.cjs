@@ -109,7 +109,7 @@ app.whenReady().then(async () => {
   const settle = () => js(`window.__simpleAdvanced.compositor.settle().then(() => true)`)
 
   try {
-    await window.loadFile(path.join(projectRoot, 'dist', 'index.html'))
+    await window.loadFile(path.join(process.env.SIMPLE_IMAGE_QA_DIST || path.join(projectRoot, 'dist'), 'index.html'))
     await sleep(200)
     window.webContents.focus()
     await js('window.__SIMPLE_IMAGE_QA__ = true; true')
@@ -165,17 +165,17 @@ app.whenReady().then(async () => {
     await waitFor(`window.__simpleAdvanced && window.__simpleAdvanced.store.getState().layers.length === 3`, 'three layers after the drop')
     await settle()
     const after = await layers()
-    check(JSON.stringify(after.map((layer) => layer.name)) === JSON.stringify(['Background', 'red patch 1', 'blue glass 1']), `dropped files become named layers (${JSON.stringify(after.map((layer) => layer.name))})`)
+    check(JSON.stringify(after.map((layer) => layer.name)) === JSON.stringify(['Background', 'red patch', 'blue glass']), `dropped files become named layers (${JSON.stringify(after.map((layer) => layer.name))})`)
     check(await js(`document.querySelector('.ae-shell') !== null`), 'the editor stays in Advanced')
     const state = await js(`(() => { const s = window.__simpleAdvanced.store.getState(); return { width: s.width, height: s.height, active: s.layers.find((l) => l.id === s.activeLayerId)?.name } })()`)
     check(state.width === W && state.height === H, `the document keeps its size (${state.width} x ${state.height})`)
-    check(state.active === 'blue glass 1', `the last dropped layer is active (${state.active})`)
+    check(state.active === 'blue glass', `the last dropped layer is active (${state.active})`)
     const centre = await sample(160, 100)
     check(centre[2] > centre[0] && centre[3] === 255, `the dropped layers composite over the image (${centre})`)
-    // One undo step per dropped layer.
+    // Everything dropped together is one undo step.
     await js(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', code: 'KeyZ', ctrlKey: true, bubbles: true, cancelable: true })); true`)
-    await waitFor(`window.__simpleAdvanced.store.getState().layers.length === 2`, 'undo removes one dropped layer')
-    check(true, 'undo removes one dropped layer')
+    await waitFor(`window.__simpleAdvanced.store.getState().layers.length === 1`, 'one undo removes everything that was dropped')
+    check(true, 'one undo removes everything that was dropped')
 
     // 3b. A PDF dropped on the Advanced editor: one layer per page.
     const before = (await layers()).length

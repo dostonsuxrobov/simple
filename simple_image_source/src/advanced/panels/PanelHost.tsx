@@ -73,6 +73,7 @@ import { parseHex, toHex } from '../../imaging/color.ts'
 import { compositeRect } from '../composite.ts'
 import { maxPyramidLevel } from '../pyramid.ts'
 import { formatBytes } from '../memory.ts'
+import type { DroppedImages } from '../dropTransfer.ts'
 import { MAX_SWATCHES, rememberColor, sameColor } from '../editorState.ts'
 
 // ---------------------------------------------------------------------------------------------
@@ -101,6 +102,8 @@ export interface PanelContext {
   shortcut(command: EditorCommandId): string
   /** Opens a parameter dialog; false when nothing can show the request. */
   openDialog(request: DialogRequest): boolean
+  /** Adds dropped pictures as layers at a stack index (0 = bottom), as one step. */
+  dropImages(dropped: DroppedImages, index: number): void
   /** Returns keyboard focus to the canvas (after a click in a panel, so shortcuts keep working). */
   focusCanvas(): void
 }

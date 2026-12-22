@@ -8,7 +8,8 @@
 //     intersect), the mask thumbnail when there is one (click targets the mask, Shift+click disables it,
 //     Alt+click shows it large, Ctrl+click loads it as a selection), the name (double-click or F2
 //     renames), lock badge, clipping arrow (clipped layers are indented and their base is underlined);
-//   - drag a row to change the stacking order (nothing goes below the Background);
+//   - drag a row to change the stacking order (nothing goes below the Background), or onto the duplicate or
+//     delete button; pictures dropped on the list become layers at the insertion line;
 //   - right-click (or the ... button, or Shift+F10) for Duplicate, Delete, Merge Down / Visible, Flatten,
 //     Rasterize, Layer from Background, clipping and mask commands, Select Pixels;
 //   - footer: new adjustment layer, add mask, create / release clipping mask, more, duplicate, new, delete.
@@ -17,7 +18,7 @@
 // layers whose pixels changed. Keyboard: the list is a listbox (Up / Down / Home / End choose, F2 renames,
 // Delete removes the layer, Space toggles visibility).
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react'
+import type { DragEvent as ReactDragEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
   Brush,
@@ -56,6 +57,7 @@ import {
 } from '../tools/shared.ts'
 import type { PanelContext, PanelDefinition, PanelProps } from './PanelHost.tsx'
 import { useDocumentSelector, useEditorState, usePixelVersion } from './PanelHost.tsx'
+import { carriesImages, readTransfer } from '../dropTransfer.ts'
 import { NumberInput, clampNumber, revealInList } from './AdjustmentControls.tsx'
 
 // ---------------------------------------------------------------------------------------------
@@ -439,15 +441,22 @@ const soloMemory = new WeakMap<DocumentStore, { readonly layerId: LayerId; reado
 interface DragState {
   readonly id: LayerId
   readonly pointerId: number
+  readonly startX: number
   readonly startY: number
   active: boolean
 }
 
+/** Footer buttons that also take a dragged layer row. */
+type DragAction = 'duplicate' | 'delete' | 'new'
+
 interface DropIndicator {
-  readonly id: LayerId
+  /** The dragged layer; null while files are dragged over the list. */
+  readonly id: LayerId | null
   /** Gap in display order (0 = above the top row). */
   readonly gap: number
   readonly top: number
+  /** The row is held over a footer button instead of the list. */
+  readonly action?: DragAction | null
 }
 
 interface MenuState {
@@ -580,16 +589,51 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
     transact(context, 'Layer Order', (tx) => tx.moveLayer(id, to))
   }
 
+  /** The footer button under the pointer, when it can take the dragged layer. */
+  const actionAt = (x: number, y: number): DragAction | null => {
+    const element = document.elementFromPoint(x, y)?.closest<HTMLElement>('[data-drag-action]')
+    if (!element || (element instanceof HTMLButtonElement && element.disabled)) return null
+    const action = element.dataset.dragAction as DragAction
+    return action === 'new' ? 'duplicate' : action
+  }
+
+  const runDragAction = (id: LayerId, action: DragAction) => {
+    const layer = store.getState().layers.find((entry) => entry.id === id)
+    if (layer) runOn(layer, action === 'delete' ? 'layer.delete' : 'layer.duplicate')
+  }
+
+  // ----- pictures dropped on the list --------------------------------------------------------
+
+  const onListDragOver = (event: ReactDragEvent<HTMLDivElement>) => {
+    if (!carriesImages(event.dataTransfer) || suspended) return
+    event.preventDefault()
+    const { gap, top } = gapAt(event.clientY)
+    setDrop((current) => (current && current.id === null && current.gap === gap && current.top === top ? current : { id: null, gap, top }))
+  }
+
+  const onListDragLeave = (event: ReactDragEvent<HTMLDivElement>) => {
+    if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return
+    setDrop(null)
+  }
+
+  const onListDrop = (event: ReactDragEvent<HTMLDivElement>) => {
+    setDrop(null)
+    if (!carriesImages(event.dataTransfer) || suspended) return
+    event.preventDefault()
+    event.stopPropagation()
+    context.dropImages(readTransfer(event.dataTransfer), store.getState().layers.length - gapAt(event.clientY).gap)
+  }
+
   const onRowPointerDown = (event: ReactPointerEvent<HTMLDivElement>, layer: Layer) => {
     if (suspended || event.button !== 0 || renaming) return
     if (event.target instanceof Element && event.target.closest('button, input')) return
     if (isBackgroundLayer(layer)) return
-    dragRef.current = { id: layer.id, pointerId: event.pointerId, startY: event.clientY, active: false }
+    dragRef.current = { id: layer.id, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, active: false }
     const move = (moveEvent: PointerEvent) => {
       const drag = dragRef.current
       if (!drag || moveEvent.pointerId !== drag.pointerId) return
       if (!drag.active) {
-        if (Math.abs(moveEvent.clientY - drag.startY) < 5) return
+        if (Math.hypot(moveEvent.clientX - drag.startX, moveEvent.clientY - drag.startY) < 5) return
         drag.active = true
       }
       const list = listRef.current
@@ -599,7 +643,7 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
         else if (moveEvent.clientY > box.bottom - 18) list.scrollTop += 10
       }
       const { gap, top } = gapAt(moveEvent.clientY)
-      setDrop({ id: drag.id, gap, top })
+      setDrop({ id: drag.id, gap, top, action: actionAt(moveEvent.clientX, moveEvent.clientY) })
     }
     const end = (upEvent: PointerEvent) => {
       window.removeEventListener('pointermove', move)
@@ -611,7 +655,9 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
       if (drag?.active) {
         suppressClick.current = true
         setTimeout(() => { suppressClick.current = false }, 0)
-        finishDrag(drag.id, gapAt(upEvent.clientY).gap)
+        const action = actionAt(upEvent.clientX, upEvent.clientY)
+        if (action) runDragAction(drag.id, action)
+        else finishDrag(drag.id, gapAt(upEvent.clientY).gap)
         context.focusCanvas()
       }
     }
@@ -704,7 +750,7 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
   const viewed = maskView ? layers.find((layer) => layer.id === maskView.id) ?? null : null
 
   return (
-    <div className="ae-layers">
+    <div className="ae-layers" onDragEnter={onListDragOver} onDragOver={onListDragOver} onDragLeave={onListDragLeave} onDrop={onListDrop}>
       <div className="ae-layer-props">
         <select
           aria-label="Blend mode"
@@ -922,7 +968,7 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
             </div>
           )
         })}
-        {drop && <div className="ae-drop-line" style={{ top: drop.top }} aria-hidden="true" />}
+        {drop && !drop.action && <div className="ae-drop-line" style={{ top: drop.top }} aria-hidden="true" />}
       </div>
       <div className="ae-panel-footer ae-layers-footer">
         <button type="button" title="New fill or adjustment layer" aria-label="New adjustment layer" aria-haspopup="menu" aria-expanded={menu?.kind === 'adjustment'} disabled={suspended} onMouseDown={(event) => event.preventDefault()} onClick={(event) => openMenuAt(event, 'adjustment')}>
@@ -938,13 +984,13 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
         <button type="button" title="More layer commands" aria-label="More layer commands" aria-haspopup="menu" aria-expanded={menu?.kind === 'layer'} disabled={suspended} onMouseDown={(event) => event.preventDefault()} onClick={(event) => openMenuAt(event, 'layer')}>
           <Ellipsis aria-hidden="true" />
         </button>
-        <button type="button" title={`Duplicate layer (${context.shortcut('layer.via-copy')} without a selection)`} aria-label="Duplicate layer" disabled={suspended || !context.isEnabled('layer.duplicate')} onMouseDown={(event) => event.preventDefault()} onClick={() => context.run('layer.duplicate')}>
+        <button type="button" title={`Duplicate layer (${context.shortcut('layer.via-copy')} without a selection)`} aria-label="Duplicate layer" data-drag-action="duplicate" className={drop?.action === 'duplicate' ? 'is-drop' : undefined} disabled={suspended || !context.isEnabled('layer.duplicate')} onMouseDown={(event) => event.preventDefault()} onClick={() => context.run('layer.duplicate')}>
           <Copy aria-hidden="true" />
         </button>
         <button type="button" title={`New layer (${context.shortcut('layer.new')})`} aria-label="New layer" disabled={suspended || !context.isEnabled('layer.new')} onMouseDown={(event) => event.preventDefault()} onClick={() => context.run('layer.new')}>
           <Plus aria-hidden="true" />
         </button>
-        <button type="button" title="Delete layer" aria-label="Delete layer" disabled={suspended || !context.isEnabled('layer.delete')} onMouseDown={(event) => event.preventDefault()} onClick={() => context.run('layer.delete')}>
+        <button type="button" title="Delete layer" aria-label="Delete layer" data-drag-action="delete" className={drop?.action === 'delete' ? 'is-drop' : undefined} disabled={suspended || !context.isEnabled('layer.delete')} onMouseDown={(event) => event.preventDefault()} onClick={() => context.run('layer.delete')}>
           <Trash2 aria-hidden="true" />
         </button>
       </div>

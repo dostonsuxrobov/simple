@@ -658,6 +658,8 @@ export interface AdvancedEditorHandle {
   /** Places an image as a new layer centred in the view (paste, drop). */
   /** @returns false when the layer was refused (the document is at its layer or memory limit; the editor says so). */
   placeImage(pixels: PixelBuffer, name: string): boolean
+  /** Adds dropped pictures as layers in one step (centred on the canvas, or at a window position); how many. */
+  dropImages(dropped: { readonly files: readonly File[]; readonly links: readonly string[] }, at?: Point | null): Promise<number>
   /** PSD features that would be lost by overwriting the source file. */
   fidelityIssues(): readonly PsdFidelityIssue[]
   focus(): void

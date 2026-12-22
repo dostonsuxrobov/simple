@@ -68,7 +68,7 @@ import type { GeometryOp, HistoryEntry, HistoryState, PatchRecorder } from './si
 import { clipRect, createPatchRecorder, geometryEntry, pushEntry, redoEntry, snapshotEntry, undoEntry } from './simple/simpleHistory.ts'
 import { createCanvasSurface, cropCanvas, encodeCanvas, imageContext, readRegion, regionHasTransparency, replaceCanvasPixels, rgbHex, rotatedRegionCanvas, sampleColor, transformCanvas } from './simple/ops.ts'
 import type { EncodeHints } from './simple/encodeHints.ts'
-import { NO_ENCODE_HINTS, encodeHintsFor, saveQuality } from './simple/encodeHints.ts'
+import { NO_ENCODE_HINTS, encodeHintsFor, isOpaqueFile, saveQuality } from './simple/encodeHints.ts'
 import { MIN_ZOOM, clampZoom, isPanEvent, usePointerReadout, useViewportNavigation } from './simple/useViewportNavigation.ts'
 import { CropOptions, LevelLineLayer } from './simple/CropOptions.tsx'
 import { ResizeDialog } from './simple/ResizeDialog.tsx'
@@ -80,6 +80,7 @@ import { MarkupLayer, MarkupOptions, useMarkupSession } from './simple/Markup.ts
 import { createImageItem, markupBounds, nextMarkupId, paintableItems, textStyleOf, toShapeSpec, toTextSpec } from './simple/markupModel.ts'
 import { autoEnhance } from './imaging/autoEnhance.ts'
 import { albumIndexOf } from './simple/album.ts'
+import { createReadAhead } from './simple/readAhead.ts'
 import type { WorkTicket } from './simple/workGuard.ts'
 import { createWorkGuard } from './simple/workGuard.ts'
 import { getSimpleIO } from './simple-io/io-client.ts'
@@ -110,7 +111,6 @@ interface OpenPayloadExtras {
   /** The picture is a look at a PDF, not a file of its own. */
   pdfPreview?: boolean
 }
-/** A PDF dropped on the Advanced editor adds at most this many pages as layers. */
 /** Per-document facts, keyed by documentIdRef so a load elsewhere (WP1's PSD open) can never leave stale data. */
 interface DocumentMeta {
   documentId: number
@@ -142,6 +142,25 @@ const EXPORT_OPTIONS: ReadonlyArray<{ format: ExportFormat; label: string; detai
   { format: 'webp', label: 'WebP image', detail: 'Smaller modern image with transparency' },
   { format: 'pdf', label: 'PDF document', detail: 'One page sized to the image aspect ratio' },
 ]
+/** Next and Previous show these at once (src/simple/readAhead.ts). SVGs and layered documents open their own way. */
+const READ_AHEAD_FORMATS = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'avif']
+const READ_AHEAD_DELAY_MS = 150
+/** Pictures kept ready are released when nobody browses for this long. */
+const READ_AHEAD_KEEP_MS = 60_000
+
+function createImageReadAhead() {
+  return createReadAhead<ImagePayload, ImageBitmap>({
+    read: (filePath) => window.simpleImage.openPath(filePath),
+    pixels: (payload) => {
+      const { width = 0, height = 0 } = payload as ImagePayload & { width?: number; height?: number }
+      return READ_AHEAD_FORMATS.includes(payload.format) ? width * height : 0
+    },
+    decode: (payload) => createImageBitmap(new Blob([payload.data as BlobPart], { type: payload.mime })),
+    isCurrent: async (payload) => Boolean(payload.path && typeof payload.mtimeMs === 'number'
+      && await window.simpleImage.isCurrent?.(payload.path, payload.size, payload.mtimeMs)),
+  })
+}
+
 const MAX_CANVAS_DIMENSION = 20_000
 const MAX_CANVAS_PIXELS = 50_000_000
 const MAX_BRUSH_SIZE = 120
@@ -248,6 +267,8 @@ function App() {
   const savedRevisionRef = useRef(0)
   const savingRef = useRef(false)
   const workingRef = useRef(false)
+  const readAheadRef = useRef<ReturnType<typeof createImageReadAhead> | null>(null)
+  const readAhead = readAheadRef.current ??= createImageReadAhead()
   const workGuardRef = useRef<ReturnType<typeof createWorkGuard> | null>(null)
   const workGuard = workGuardRef.current ??= createWorkGuard(() => documentIdRef.current)
   const docMetaRef = useRef<DocumentMeta>({ documentId: 0, pristine: true, sourceToken: null, animated: false, hints: NO_ENCODE_HINTS })
@@ -1019,39 +1040,43 @@ function App() {
     setResizeOpen(false)
   }, [markup, releasePastedImages, resetCropSession])
 
-  const loadPayloadNow = useCallback(async (payload: ImagePayload, request: number) => {
-    if (request !== loadRequestRef.current) return
+  const loadPayloadNow = useCallback(async (payload: ImagePayload, request: number, ready?: ImageBitmap) => {
+    if (request !== loadRequestRef.current) { ready?.close(); return }
     // advanced-integration (WP1): layered Photoshop documents open in Advanced mode.
     if (payload.format === 'psd') { setPdfSource(null); return openLayeredPayload(payload, request) }
     const extras = payload as ImagePayload & OpenPayloadExtras
     const blob = new Blob([payload.data as BlobPart], { type: payload.mime })
-    const url = URL.createObjectURL(blob)
+    const url = ready ? null : URL.createObjectURL(blob)
     try {
-      const decoded = new Image()
-      decoded.decoding = 'async'
-      decoded.src = url
-      await decoded.decode()
+      let picture: HTMLImageElement | ImageBitmap
+      let size: Dimensions
+      if (ready) {
+        picture = ready
+        size = { width: ready.width, height: ready.height }
+      } else {
+        const decoded = new Image()
+        decoded.decoding = 'async'
+        decoded.src = url as string
+        await decoded.decode()
+        picture = decoded
+        size = { width: decoded.naturalWidth, height: decoded.naturalHeight }
+      }
       if (request !== loadRequestRef.current) return
-      if (!decoded.naturalWidth || !decoded.naturalHeight) throw new Error('The image has no drawable pixels.')
-      if (
-        decoded.naturalWidth > MAX_CANVAS_DIMENSION
-        || decoded.naturalHeight > MAX_CANVAS_DIMENSION
-        || decoded.naturalWidth * decoded.naturalHeight > MAX_CANVAS_PIXELS
-      ) {
+      if (!size.width || !size.height) throw new Error('The image has no drawable pixels.')
+      if (size.width > MAX_CANVAS_DIMENSION || size.height > MAX_CANVAS_DIMENSION || size.width * size.height > MAX_CANVAS_PIXELS) {
         throw new Error('This image is too large to edit safely. The limit is 50 megapixels and 20,000 pixels per side.')
       }
       const canvas = canvasRef.current
       if (!canvas) throw new Error('The image canvas is unavailable.')
       cancelWork()
       resetSimpleSessions()
-      canvas.width = decoded.naturalWidth
-      canvas.height = decoded.naturalHeight
+      canvas.width = size.width
+      canvas.height = size.height
       const context = context2d()
       context.clearRect(0, 0, canvas.width, canvas.height)
-      context.drawImage(decoded, 0, 0)
-      // JPEG cannot contain transparency. Avoid a full pixel readback and scan
-      // just to rediscover this on every large photograph.
-      const hasAlpha = /^(jpe?g)$/i.test(payload.format) ? false : canvasHasTransparency(canvas)
+      context.drawImage(picture, 0, 0)
+      // Most photographs say in their header that they have no transparency: no need to read every pixel back.
+      const hasAlpha = isOpaqueFile(payload.format, payload.data) ? false : canvasHasTransparency(canvas)
       const animated = Boolean(extras.animated)
       // IMAGE-SIE-3: an animated source is never flattened in place; Save writes a still PNG copy.
       const saveFormat = animated ? 'png' : defaultSaveFormat(payload.format)
@@ -1121,7 +1146,8 @@ function App() {
       else if (payload.format === 'gif') notify('GIF opened as an editable first frame.')
       else notify(`${payload.format.toUpperCase()} opened locally.`)
     } finally {
-      URL.revokeObjectURL(url)
+      ready?.close()
+      if (url) URL.revokeObjectURL(url)
     }
   }, [advanced.discard, cancelWork, context2d, fitImage, notify, openLayeredPayload, resetSimpleSessions])
 
@@ -1145,10 +1171,10 @@ function App() {
     })
   }, [advanced.mode, advanced.settle])
 
-  const loadPayload = useCallback((payload: ImagePayload, request: number) => {
-    if (request !== loadRequestRef.current) return
+  const loadPayload = useCallback((payload: ImagePayload, request: number, ready?: ImageBitmap) => {
+    if (request !== loadRequestRef.current) { ready?.close(); return }
     requestProceed('Save changes before opening another image?', 'Your current edits have not been saved.', async () => {
-      try { await loadPayloadNow(payload, request) } catch (error) { if (request === loadRequestRef.current) notify(error instanceof Error ? error.message : 'The image could not be opened.', 'error') }
+      try { await loadPayloadNow(payload, request, ready) } catch (error) { if (request === loadRequestRef.current) notify(error instanceof Error ? error.message : 'The image could not be opened.', 'error') }
     })
   }, [loadPayloadNow, notify, requestProceed])
 
@@ -1179,22 +1205,45 @@ function App() {
         loadPayload(await pdfPreviewPayload(file.data, file.name, file.path), request)
         return
       }
-      loadPayload(await window.simpleImage.openPath(filePath), request)
+      const ready = await readAhead.take(filePath)
+      if (ready) loadPayload(ready.payload, request, ready.picture)
+      else if (request === loadRequestRef.current) loadPayload(await window.simpleImage.openPath(filePath, { latest: true }), request)
     }
     catch (error) { if (request === loadRequestRef.current) notify(error instanceof Error ? error.message : 'The image could not be opened.', 'error') }
-  }, [loadPayload, notify, pdfPreviewPayload])
+  }, [loadPayload, notify, pdfPreviewPayload, readAhead])
 
   // The album cursor moves even when a file fails to open, so Next/Previous step past an
   // unreadable sibling instead of retrying it forever. A successful open re-syncs it.
   const albumCursorRef = useRef(-1)
+  const albumDirectionRef = useRef<1 | -1>(1)
   useEffect(() => { albumCursorRef.current = album.index }, [album.index, album.paths])
   const stepAlbum = useCallback((delta: number) => {
     if (album.paths.length < 2 || album.index < 0) return
     const from = albumCursorRef.current >= 0 && albumCursorRef.current < album.paths.length ? albumCursorRef.current : album.index
     const next = (from + delta + album.paths.length) % album.paths.length
     albumCursorRef.current = next
+    albumDirectionRef.current = delta < 0 ? -1 : 1
     void openPath(album.paths[next])
   }, [album, openPath])
+
+  // While a picture is only looked at, its neighbours are kept ready: first the one in the direction of travel.
+  const browsing = Boolean(image) && !dirty && tool === 'view' && simplePanel === 'details' && advanced.mode !== 'advanced' && album.paths.length > 1
+  useEffect(() => {
+    if (!browsing) { readAhead.clear(); return undefined }
+    const { paths, index } = album
+    const neighbour = (step: number) => paths[(index + step + paths.length) % paths.length]
+    const wanted = [...new Set([neighbour(albumDirectionRef.current), neighbour(-albumDirectionRef.current)])]
+      .filter((entry) => entry !== paths[index] && !/\.(psd|svgz?)$/i.test(entry))
+    const begin = window.setTimeout(() => { if (!document.hidden) readAhead.prepare(wanted) }, READ_AHEAD_DELAY_MS)
+    const release = window.setTimeout(() => readAhead.clear(), READ_AHEAD_KEEP_MS)
+    const onHidden = () => { if (document.hidden) readAhead.clear() }
+    document.addEventListener('visibilitychange', onHidden)
+    return () => {
+      window.clearTimeout(begin)
+      window.clearTimeout(release)
+      document.removeEventListener('visibilitychange', onHidden)
+    }
+  }, [album, browsing, readAhead])
 
   const openDialog = useCallback(async () => {
     if (printDialogOpenRef.current) return

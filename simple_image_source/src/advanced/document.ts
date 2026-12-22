@@ -1293,6 +1293,14 @@ export function nextLayerName(state: Pick<DocumentState, 'layers'>, base: string
   return `${stem} ${highest + 1}`
 }
 
+/** The name itself while no layer has it, then "name 2", "name 3" (files, text and shapes keep their own names). */
+export function uniqueLayerName(state: { readonly layers: readonly { readonly name: string }[] }, name: string): string {
+  const stem = String(name ?? '').trim() || 'Layer'
+  const names = new Set(state.layers.map((layer) => layer.name))
+  if (!names.has(stem)) return stem
+  for (let n = 2; ; n += 1) if (!names.has(`${stem} ${n}`)) return `${stem} ${n}`
+}
+
 /**
  * True when flattening loses nothing (design 7.3): exactly one visible raster layer with opacity 1, normal
  * blending, no mask (even a disabled one), not clipped, and every pixel inside the canvas.

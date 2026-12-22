@@ -76,7 +76,7 @@ export const DEFAULT_TOOL_OPTIONS: ToolOptions = freeze({
   text: { ...DEFAULT_TEXT_STYLE, color: { r: 0, g: 0, b: 0 } },
   shape: { kind: 'rectangle', fill: { r: 64, g: 128, b: 230, a: 255 }, stroke: null, strokeWidth: 4, cornerRadius: 0 },
   eyedropper: { size: 1, sample: 'all' },
-  move: { autoSelect: false, showTransformControls: false },
+  move: { autoSelect: true, showTransformControls: true },
 } as ToolOptions)
 
 export const DEFAULT_PANELS: PanelVisibility = freeze({ layers: true, properties: true, history: true, color: true })
@@ -364,7 +364,7 @@ export interface AdvancedEditorStore extends EditorStore {
 }
 
 interface Persisted {
-  readonly version: 1
+  readonly version: number
   readonly tool: ToolId
   readonly foreground: Rgb8
   readonly background: Rgb8
@@ -411,7 +411,8 @@ export function createEditorStore(storageKey: string = EDITOR_STORAGE_KEY, optio
     tool: isToolId(saved.tool) && saved.tool !== 'hand' && saved.tool !== 'zoom' ? saved.tool : DEFAULT_EDITOR_STATE.tool,
     foreground: sanitizeRgb(saved.foreground, DEFAULT_FOREGROUND),
     background: sanitizeRgb(saved.background, DEFAULT_BACKGROUND),
-    options: sanitizeOptions(saved.options),
+    // Version 1 stored the Move tool's old defaults (both off) with every other option: they were rarely a choice.
+    options: sanitizeOptions((saved.version ?? 0) < 2 ? { ...record(saved.options), move: undefined } : saved.options),
     swatches: 'swatches' in saved ? sanitizeColorList(saved.swatches, DEFAULT_EDITOR_STATE.swatches, MAX_SWATCHES) : [...DEFAULT_EDITOR_STATE.swatches],
     recentColors: sanitizeColorList(saved.recentColors, [], MAX_RECENT_COLORS),
     panels: sanitizePanels(saved.panels),
@@ -427,7 +428,7 @@ export function createEditorStore(storageKey: string = EDITOR_STORAGE_KEY, optio
     if (!dirty || !storage) return
     dirty = false
     const payload: Persisted = {
-      version: 1,
+      version: 2,
       // A spring-loaded tool (held Space / Alt) is not a choice; remember the tool it returns to.
       tool: state.springFrom ?? state.tool,
       foreground: state.foreground,

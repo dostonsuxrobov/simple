@@ -55,6 +55,7 @@ import {
   nextLayerName,
   pixelEditBlocker,
   rasterizeVectorLayer,
+  uniqueLayerName,
 } from './document.ts'
 import { createMaskSurface, createSurface, maskFromBuffer, surfaceFromBuffer } from './tiles.ts'
 import {
@@ -69,7 +70,7 @@ import {
 import { compositeRect } from './composite.ts'
 import { ensureMemory } from './memory.ts'
 import { stepZoom } from './viewport.ts'
-import { composeAffine } from './toolGeometry.ts'
+import { composeAffine, dropOrigin } from './toolGeometry.ts'
 import type { AdvancedToolController, JobTracker, PaintTarget } from './tools/shared.ts'
 import {
   activeLayerOf,
@@ -726,6 +727,48 @@ export function placePixelsAsLayer(ctx: ToolContext, pixels: PixelBuffer, name: 
     tx.setActiveLayer(layer.id)
   })
   return layer.id
+}
+
+export interface PlacedImage {
+  readonly name: string
+  readonly pixels: PixelBuffer
+  /** The picture was made smaller to fit the canvas (for the message only). */
+  readonly scaled?: boolean
+}
+
+/**
+ * Adds pictures as new layers in one history step, the first lowest. With a point they are centred on it
+ * (several fan out a little so each can be seen); with an index they go into the stack there, centred on
+ * the canvas; with neither they go above the active layer in the middle of the canvas. The last is active.
+ */
+export function placeImages(ctx: ToolContext, images: readonly PlacedImage[], place: { readonly point: Point } | { readonly index: number } | null): LayerId[] {
+  const state = ctx.store.getState()
+  const canvas = { width: state.width, height: state.height }
+  const point = place && 'point' in place ? place.point : { x: state.width / 2, y: state.height / 2 }
+  const step = Math.max(1, Math.round(Math.min(24 / (ctx.view.getView().zoom || 1), Math.min(canvas.width, canvas.height) / 20)))
+  const names: { name: string }[] = [...state.layers]
+  const layers = images.map((image, order) => {
+    const name = uniqueLayerName({ layers: names }, image.name)
+    names.push({ name })
+    const origin = dropOrigin(image.pixels, canvas, { x: point.x + order * step, y: point.y + order * step })
+    return createRasterLayer({ name, surface: surfaceFromBuffer(image.pixels), offsetX: origin.x, offsetY: origin.y })
+  })
+  if (!layers.length) return []
+  ctx.store.transact(layers.length > 1 ? 'Add Images' : 'Add Image', 'paste', (tx) => {
+    let index = place && 'index' in place ? place.index : indexAbove(tx.state)
+    if (isBackgroundLayer(tx.state.layers[0])) index = Math.max(1, index)
+    for (const layer of layers) {
+      tx.insertLayer(layer, index)
+      index += 1
+    }
+    tx.setActiveLayer(layers[layers.length - 1].id)
+  })
+  return layers.map((layer) => layer.id)
+}
+
+/** Runs work as a document job: input waits, the busy sign shows, and Save waits for it. */
+export function runDocumentJob<T>(store: StoreKey, work: () => Promise<T>): Promise<T> {
+  return runtimeOf(store).jobs.run(work)
 }
 
 function newLayer(ctx: ToolContext): void {

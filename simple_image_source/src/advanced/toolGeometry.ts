@@ -994,3 +994,25 @@ export function anchoredTranslation(linear: readonly [number, number, number, nu
 export function alignmentFactor(align: 'left' | 'center' | 'right'): number {
   return align === 'center' ? 0.5 : align === 'right' ? 1 : 0
 }
+
+// ---------------------------------------------------------------------------------------------
+// Dropped pictures
+// ---------------------------------------------------------------------------------------------
+
+/** The size of a picture that keeps its shape and fits the canvas; never larger than it is. */
+export function fitInside(size: Size, canvas: Size): Size {
+  const scale = Math.min(1, canvas.width / size.width, canvas.height / size.height)
+  return { width: Math.max(1, Math.round(size.width * scale)), height: Math.max(1, Math.round(size.height * scale)) }
+}
+
+/**
+ * Top-left corner of a layer dropped at a point: centred there, but a picture that fills most of the canvas
+ * in one direction stays inside it in that direction, so a full-size photo lands exactly on the canvas.
+ */
+export function dropOrigin(size: Size, canvas: Size, point: Point): Point {
+  const along = (length: number, room: number, at: number) => {
+    const start = Math.round(at - length / 2)
+    return length >= room * 0.9 && length <= room ? Math.min(room - length, Math.max(0, start)) : start
+  }
+  return { x: along(size.width, canvas.width, point.x), y: along(size.height, canvas.height, point.y) }
+}

@@ -17,7 +17,7 @@
 // sessions when another tool is chosen (WP5). Keys reach the editor only through the host (one window
 // listener); single-key shortcuts never fire while a text field or the text tool has focus.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import type { ComponentType, PointerEvent as ReactPointerEvent, ReactNode } from 'react'
+import type { ComponentType, DragEvent as ReactDragEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import {
   AlignCenter,
   AlignLeft,
@@ -101,6 +101,10 @@ import {
 import type { AdvancedEditorStore } from './editorState.ts'
 import { createEditorStore, EDITOR_STORAGE_KEY, isToolId, rememberColor } from './editorState.ts'
 import { releasesSpring, shortcutForEvent, shortcutLabel, springForEvent, withShortcut } from './shortcuts.ts'
+import type { DropPlace } from './dropFiles.ts'
+import { dropImages } from './dropFiles.ts'
+import type { DroppedImages } from './dropTransfer.ts'
+import { carriesImages, readTransfer } from './dropTransfer.ts'
 import { getImagingClient } from '../shared/workerClient.ts'
 import { bufferToCanvas, readCanvasStripes } from '../shared/canvas.ts'
 import { availableFontFamilies } from './fonts.ts'
@@ -546,6 +550,7 @@ function createEditorSession(host: AdvancedHost, initial: InitialDocument, isSus
     label: (command) => commandLabel(command, context),
     shortcut: (command) => shortcutLabel(command),
     openDialog: (request) => dialogs.open(request),
+    dropImages: (dropped, index) => { void dropOnDocument(dropped, { index }) },
     focusCanvas: () => surface.focus(),
   }
 
@@ -667,8 +672,33 @@ function createEditorSession(host: AdvancedHost, initial: InitialDocument, isSus
     store.commitStroke()
   }
 
+  /** Dropped pictures become layers; the Move tool takes over so the new layer can be placed straight away. */
+  const dropOnDocument = async (dropped: DroppedImages, place: DropPlace): Promise<number> => {
+    if (disposed || isSuspended()) return 0
+    await settle()
+    if (disposed) return 0
+    busy.set(true)
+    watchBusy()
+    const added = await dropImages(context, dropped, place)
+    if (disposed || !added.length) return added.length
+    editor.update({ tool: 'move', springFrom: null })
+    surface.focus()
+    return added.length
+  }
+
+  /** A window position as a document point, or null outside the canvas area. */
+  const documentPoint = (at: Point): Point | null => {
+    const box = surface.element()?.getBoundingClientRect()
+    if (!box || at.x < box.left || at.y < box.top || at.x > box.right || at.y > box.bottom) return null
+    return view.screenToDoc({ x: at.x - box.left, y: at.y - box.top })
+  }
+
   const handle: EditorHandle = {
     settle,
+    dropImages: (dropped, at) => {
+      const point = at ? documentPoint(at) : null
+      return dropOnDocument(dropped, point ? { point } : null)
+    },
     renderFlattened: () => compositor.renderToCanvas(),
     encodePsd: async () => {
       const composite = await compositor.flatten()
@@ -1427,8 +1457,31 @@ function EditorShell({ session, host, suspended }: { readonly session: EditorSes
     if (!narrow) setDockOpen(false)
   }, [narrow])
 
+  // Pictures dragged over the editor. The Layers panel shows and takes its own drops (at the row under the
+  // pointer); everywhere else in the editor they land on the canvas.
+  const [dropping, setDropping] = useState(false)
+  const onDragOver = (event: ReactDragEvent<HTMLDivElement>) => {
+    if (!carriesImages(event.dataTransfer)) return
+    event.preventDefault()
+    event.stopPropagation()
+    event.dataTransfer.dropEffect = suspended ? 'none' : 'copy'
+    const overLayers = event.target instanceof Element && event.target.closest('.ae-layers') !== null
+    if (dropping === (suspended || overLayers)) setDropping(!suspended && !overLayers)
+  }
+  const onDragLeave = (event: ReactDragEvent<HTMLDivElement>) => {
+    if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return
+    setDropping(false)
+  }
+  const onDrop = (event: ReactDragEvent<HTMLDivElement>) => {
+    setDropping(false)
+    if (!carriesImages(event.dataTransfer)) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (!suspended) void session.handle.dropImages(readTransfer(event.dataTransfer), { x: event.clientX, y: event.clientY })
+  }
+
   return (
-    <div className={`ae-shell ${anyPanel && !narrow ? 'has-dock' : ''}`} aria-busy={busy || undefined}>
+    <div className={`ae-shell ${anyPanel && !narrow ? 'has-dock' : ''}`} aria-busy={busy || undefined} onDragEnter={onDragOver} onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
       <header className="ae-options" role="toolbar" aria-label="Options">
         <MenuBar
           run={session.run}
@@ -1465,6 +1518,7 @@ function EditorShell({ session, host, suspended }: { readonly session: EditorSes
       <Toolbox session={session} state={state} suspended={suspended} />
       <main className="ae-canvas-area">
         <CanvasView store={session.store} compositor={session.compositor} view={session.view} surface={session.surface} input={session.input} suspended={suspended} busy={busy} />
+        {dropping && <div className="ae-drop-target" aria-hidden="true"><span>Drop to add as a layer</span></div>}
       </main>
       {anyPanel && (!narrow || dockOpen) && (
         <PanelHost context={session.panelContext} suspended={suspended} overlay={narrow} onCloseOverlay={() => setDockOpen(false)} />

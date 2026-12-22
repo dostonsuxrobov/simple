@@ -79,7 +79,7 @@ test('editor store: settings persist, and damaged storage falls back field by fi
   first.update({ view: { zoom: 3, offsetX: 1, offsetY: 2 } })
   first.dispose()
   const saved = JSON.parse(storage.getItem('settings'))
-  assert.equal(saved.version, 1)
+  assert.equal(saved.version, 2)
   assert.equal(saved.view, undefined, 'the view is not a setting')
   const second = editorState.createEditorStore('settings', { storage })
   const state = second.getState()
@@ -860,6 +860,52 @@ test('modifySelection expands and contracts in the worker without marking the do
   assert.deepEqual(h.labels(), ['Select', 'Expand', 'Contract'])
   await h.run('select.deselect')
   assert.equal(await commands.modifySelection(h.ctx, 'feather', 2), false)
+})
+
+test('dropped pictures: one undo step, file names, fitted size, drop point and stack index', async () => {
+  const dropFiles = load('advanced/dropFiles.ts')
+  const geometry = load('advanced/toolGeometry.ts')
+  const h = makeHarness()
+  const { width, height } = h.state()
+  const before = h.hash()
+  // A stand-in for the browser decoder: the "file" says its size; notes.txt is no picture.
+  const decode = async (file, canvas, add) => {
+    if (file.name.endsWith('.txt')) return `${file.name} could not be read as an image`
+    const size = geometry.fitInside(file, canvas)
+    add({ name: dropFiles.layerNameOfFile(file.name), pixels: solid(size.width, size.height, BLUE), scaled: size.width !== file.width })
+    return null
+  }
+  const files = [{ name: 'a.photo.png', width: 4, height: 4 }, { name: 'notes.txt' }, { name: 'a.photo.jpg', width: 4, height: 6 }]
+  const ids = await dropFiles.dropImages(h.ctx, { files, links: [] }, { point: { x: 10, y: 12 } }, decode)
+  assert.equal(ids.length, 2)
+  assert.deepEqual(h.names(), ['Background', 'Layer 1', 'a.photo', 'a.photo 2'])
+  assert.deepEqual({ x: h.find('a.photo').offsetX, y: h.find('a.photo').offsetY }, { x: 8, y: 10 }, 'centred on the drop point')
+  assert.equal(h.active().name, 'a.photo 2')
+  assert.deepEqual(h.labels(), ['Add Images'], 'all of it is one step')
+  assert.match(h.notes.at(-1).message, /Added 2 layers\. notes\.txt could not be read as an image\./)
+  await h.run('edit.undo')
+  assert.equal(h.hash(), before)
+  assert.deepEqual(h.names(), ['Background', 'Layer 1'])
+  // Larger than the canvas: fitted, and it lands exactly on the canvas wherever it is dropped.
+  await dropFiles.dropImages(h.ctx, { files: [{ name: 'big.png', width: width * 4, height: height * 4 }], links: [] }, { point: { x: 1, y: 1 } }, decode)
+  assert.deepEqual({ x: h.active().offsetX, y: h.active().offsetY }, { x: 0, y: 0 })
+  assert.deepEqual(h.active().surface.contentBounds(), { x: 0, y: 0, width, height })
+  // Into the stack: index 1 is just above the Background; index 0 never goes below it.
+  await dropFiles.dropImages(h.ctx, { files: [{ name: 'low.png', width: 2, height: 2 }], links: [] }, { index: 0 }, decode)
+  assert.equal(h.names()[1], 'low')
+  // Nothing usable changes nothing.
+  const steps = h.steps()
+  assert.deepEqual(await dropFiles.dropImages(h.ctx, { files: [{ name: 'x.txt' }], links: [] }, null, decode), [])
+  assert.equal(h.steps(), steps)
+  assert.equal(h.notes.at(-1).tone, 'error')
+})
+
+test('links of a dragged web picture come from the HTML, else from the link list', () => {
+  const { linksOf, carriesImages } = load('advanced/dropTransfer.ts')
+  assert.deepEqual(linksOf('<meta charset="utf-8"><img alt="x" src="https://a.example/p.png?x=1&amp;y=2">', 'https://a.example/page'), ['https://a.example/p.png?x=1&y=2'])
+  assert.deepEqual(linksOf('', '# comment\r\nfile:///tmp/a.png\r\n'), ['file:///tmp/a.png'])
+  assert.equal(carriesImages({ types: ['Files'] }), true)
+  assert.equal(carriesImages({ types: ['text/plain', 'text/html'] }), false, 'dragged text is not a picture')
 })
 
 test('placePixelsAsLayer adds an image as a new named layer above the active one', () => {

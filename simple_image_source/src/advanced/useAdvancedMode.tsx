@@ -26,6 +26,8 @@ import type { PixelBuffer } from '../imaging/types.ts'
 import type { AdvancedModeApi, AdvancedModeDeps, EditorMode, ExportFormat, OpenImage, SaveFormat } from '../shared/session.ts'
 import { bufferToCanvas, releaseCanvas } from '../shared/canvas.ts'
 import { trimImagingWorkers } from '../shared/workerClient.ts'
+import type { DroppedImages } from './dropTransfer.ts'
+import { readTransfer } from './dropTransfer.ts'
 import { hostChord } from './shortcuts.ts'
 import './integration.css'
 
@@ -88,6 +90,8 @@ export interface AdvancedModeController extends AdvancedModeApi {
   confirmPsdOverwrite(image: OpenImage): Promise<'copy' | 'overwrite' | 'cancel'>
   /** Parses a PSD payload (lazy ./psd.ts) and asks about unsupported features. Null when cancelled. */
   importPsdPayload(payload: ImagePayload): Promise<PsdImportResult | null>
+  /** Pictures dropped on the window: layers of the open document (Simple mode opens the layer editor first). */
+  dropAsLayers(transfer: DataTransfer): Promise<void>
   /** Leaves Advanced without flattening because another document replaced this one. */
   discard(): void
   /** Pixel size the output paths produce right now. */
@@ -311,6 +315,23 @@ export function useAdvancedMode(deps: AdvancedModeDeps): AdvancedModeController 
     }
   }, [startSession])
 
+  /** Pictures dropped while Simple is showing: they wait here until the editor has opened. */
+  const waitingDropRef = useRef<DroppedImages | null>(null)
+
+  const dropAsLayers = useCallback(async (transfer: DataTransfer) => {
+    // The browser empties the transfer when the event ends, so it is read first.
+    const dropped = readTransfer(transfer)
+    if (modeRef.current === 'advanced') {
+      await handleRef.current?.dropImages(dropped)
+      return
+    }
+    if (busyRef.current) return
+    waitingDropRef.current = dropped
+    await enter()
+    // Nothing was opened (no picture, or another one arrived meanwhile): the drop is not kept.
+    if (!sessionRef.current) waitingDropRef.current = null
+  }, [enter])
+
   const enterWithDocument = useCallback((document: ImportedDocument, name: string) => {
     startSession({ kind: 'document', document, name }, true)
   }, [startSession])
@@ -472,6 +493,9 @@ export function useAdvancedMode(deps: AdvancedModeDeps): AdvancedModeController 
     if (sessionRef.current?.key !== sessionKey) return
     setHandle(ready as EditorHandle)
     ready.focus()
+    const waiting = waitingDropRef.current
+    waitingDropRef.current = null
+    if (waiting) void ready.dropImages(waiting)
   }, [sessionKey])
 
   const onEditorError = useCallback((error: Error) => {
@@ -729,6 +753,7 @@ export function useAdvancedMode(deps: AdvancedModeDeps): AdvancedModeController 
     wouldLoseLayers,
     confirmPsdOverwrite,
     importPsdPayload,
+    dropAsLayers,
     discard,
     outputSize,
     view,

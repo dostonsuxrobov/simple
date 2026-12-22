@@ -677,7 +677,12 @@ button.ae-chip:disabled { cursor: default; opacity: .6; }
 .ae-lock-badge:hover:not(:disabled) { background: #dcdcdc; color: #111; }
 .ae-lock-badge svg { width: 11px; height: 11px; }
 .ae-layers .ae-rename { flex: 1 1 auto; }
-.ae-drop-line { position: absolute; left: 4px; right: 4px; height: 2px; margin-top: -1px; border-radius: 1px; background: #111; pointer-events: none; }
+.ae-drop-line { position: absolute; z-index: 1; left: 4px; right: 4px; height: 3px; margin-top: -1.5px; border-radius: 2px; background: #111; pointer-events: none; }
+.ae-drop-line::before { content: ""; position: absolute; left: -2px; top: -3px; width: 9px; height: 9px; border: 2px solid #111; border-radius: 50%; background: #fff; }
+.ae-layers-footer button.is-drop { background: #111; color: #fff; }
+/* Pictures dragged over the canvas: a black and white frame, visible on any picture. */
+.ae-drop-target { position: absolute; z-index: 3; inset: 6px; display: grid; place-items: end center; padding: 18px; border: 2px dashed #111; border-radius: 10px; outline: 2px solid rgba(255, 255, 255, .85); outline-offset: -1px; pointer-events: none; }
+.ae-drop-target > span { padding: 7px 14px; border-radius: 8px; background: #111; color: #fff; font-size: 13px; font-weight: 550; }
 .ae-layers-footer { justify-content: flex-start; }
 .ae-footer-spacer { flex: 1 1 auto; }
 .ae-menu.ae-popup-menu { position: fixed; z-index: 110; min-width: 236px; max-height: calc(100vh - 16px); overflow: auto; }
