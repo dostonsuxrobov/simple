@@ -1,0 +1,111 @@
+.recovery-card {
+  margin: 0 0 22px;
+  padding: 14px;
+}
+
+.recovery-card h2,
+.recovery-dialog h2 {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.recovery-list {
+  display: flex;
+  flex-direction: column;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.recovery-list li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 0;
+}
+
+.recovery-list li + li {
+  border-top: 1px solid var(--border);
+}
+
+.recovery-list .ui-button {
+  flex: none;
+}
+
+.recovery-copy {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.recovery-copy strong {
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recovery-copy small {
+  color: var(--muted-foreground);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.recovery-copy .recovery-folder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recovery-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 500;
+  display: grid;
+  place-items: center;
+  background: rgb(0 0 0 / 0.4);
+}
+
+.recovery-dialog {
+  width: min(520px, calc(100vw - 40px));
+  max-height: calc(100vh - 80px);
+  overflow: auto;
+  padding: 16px;
+}
+
+.recovery-dialog header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.recovery-bar {
+  min-height: 38px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--muted);
+  font-size: 12px;
+}
+
+.recovery-bar > svg,
+.recovery-bar .ui-button {
+  flex: none;
+}
+
+.recovery-bar > span {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

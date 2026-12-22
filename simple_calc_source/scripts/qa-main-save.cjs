@@ -47,7 +47,7 @@ Module._load = function load(request, parent, isMain) {
 }
 
 const frame = { url: 'file:///app/dist/index.html' }
-const event = { sender: { id: 7, mainFrame: frame }, senderFrame: frame }
+const event = { sender: { id: 7, mainFrame: frame, send() {} }, senderFrame: frame }
 const call = (channel, ...args) => handlers.get(channel)(event, ...args)
 const sha256 = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex')
 

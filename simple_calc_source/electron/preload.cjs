@@ -13,6 +13,8 @@ contextBridge.exposeInMainWorld('simpleCalc', {
   openWorkbook: () => ipcRenderer.invoke('workbook:open-dialog'),
   openPath: (filePath) => ipcRenderer.invoke('workbook:open-path', filePath),
   openBytes: (name, data) => ipcRenderer.invoke('workbook:open-bytes', { name, data }),
+  // Attaches a restored recovery copy to this window ({ documentId, path }).
+  restoreWorkbook: (input) => ipcRenderer.invoke('workbook:restore', input),
   openInNewWindow: (filePath) => ipcRenderer.invoke('workbook:new-window', filePath),
   saveWorkbook: (input) => ipcRenderer.invoke('workbook:save', input),
   exportWorkbook: (input) => ipcRenderer.invoke('workbook:export', input),

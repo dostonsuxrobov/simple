@@ -192,8 +192,13 @@ import { changeCase, fillBlanksFromAbove, removeDuplicates, splitSourceLines, sp
 import { isDateTimeFormat } from './lib/format-codes'
 import type { ChangeHint } from './lib/calc-engine'
 import { accountingDisplayParts, formatColor, formatScalar, isAccountingNumberFormat } from './lib/number-format'
-import { registerRecoverySave } from './lib/recovery'
+import { registerRecoveryFlush, registerRecoverySave } from './lib/recovery'
 import { getSimpleIO } from './simple-io/io-client'
+import type { RecoveryEntry } from './simple-io/io-client'
+import { discardRecoveryEntry, listRecoveryEntries } from './simple-io/document-session'
+import { restoreWorkbook, trackWorkbook } from './lib/workbook-recovery'
+import type { WorkbookRecovery, WorkbookRecoveryHost } from './lib/workbook-recovery'
+import { RecoveryBar, RecoveryCard, RecoveryDialog } from './components/RecoveryPrompt'
 import { applyStructureStep, createStructureStep, estimateBytes } from './lib/structure-history'
 import type { StructureStep } from './lib/structure-history'
 import { applySelectionStructureCommand, cellShiftOperation, createSheetCopy, insertSheetCopy, planCellBlockTransfer, removeSheetScopedNames, rewriteWorkbookFormulaText, shiftCells, transferCellBlock } from './lib/sheet-operations'
@@ -807,7 +812,8 @@ function writeRecent(items: RecentWorkbook[]) {
 }
 
 function errorMessage(error: unknown) {
-  if (error instanceof Error) return error.message
+  // Electron wraps what the main process threw; only the message is for the user.
+  if (error instanceof Error) return error.message.replace(/^Error invoking remote method '[^']*': (?:[A-Za-z]*Error: )?/, '')
   if (typeof error === 'string') return error
   return 'Something went wrong.'
 }
@@ -4135,8 +4141,9 @@ function TitleBar({ fileName, dirty, onClose }: { fileName?: string; dirty: bool
   )
 }
 
-function Welcome({ recent, busy, onNew, onOpen, onRecent, onRemoveRecent, onDrop }: {
+function Welcome({ recent, recovery, busy, onNew, onOpen, onRecent, onRemoveRecent, onDrop }: {
   recent: RecentWorkbook[]
+  recovery: React.ReactNode
   busy: boolean
   onNew: () => void
   onOpen: () => void
@@ -4170,6 +4177,7 @@ function Welcome({ recent, busy, onNew, onOpen, onRecent, onRemoveRecent, onDrop
         <div className="format-line"><span>XLSX</span><span>XLS</span><span>XLSB</span><span>ODS</span><span>CSV</span><span>TSV</span><span>NUMBERS</span></div>
       </section>
       <aside className="recent-panel">
+        {recovery}
         <div className="recent-heading">
           <div><span className="eyebrow">Your workspace</span><h2>Recent files</h2></div>
           <span>{recent.length || '—'}</span>
@@ -4805,6 +4813,44 @@ export default function App() {
     setTextPrompt({ ...request, id: promptIdRef.current, resolve })
   }), [])
 
+  // Crash recovery (lib/workbook-recovery.ts): copies of the unsaved workbook, written while
+  // the app is idle, and the ones an earlier crash left behind.
+  const recoveryRef = useRef<WorkbookRecovery | null>(null)
+  const [recoveries, setRecoveries] = useState<RecoveryEntry[]>([])
+  const [recoveryDialogOpen, setRecoveryDialogOpen] = useState(false)
+  const recoveryHost = useCallback((isCurrent: () => boolean): WorkbookRecoveryHost => ({
+    dirty: () => dirtyRef.current,
+    source: () => {
+      const file = documentRef.current
+      if (!workbookRef.current || !file || !isCurrent()) return null
+      return {
+        workbook: workbookRef.current,
+        name: file.name,
+        details: { sourceFormat: file.sourceFormat, warnings: file.warnings, selection: selectionRef.current },
+      }
+    },
+  }), [])
+  /** Another workbook took the window: the copy of the one before it is no longer wanted. */
+  const replaceRecovery = useCallback((next: WorkbookRecovery | null) => {
+    const previous = recoveryRef.current
+    recoveryRef.current = next
+    if (previous) void previous.close()
+  }, [])
+  const trackRecovery = useCallback((documentId: string) => {
+    const io = getSimpleIO()
+    replaceRecovery(io ? trackWorkbook(io, documentId, recoveryHost(() => documentRef.current?.documentId === documentId)) : null)
+  }, [recoveryHost, replaceRecovery])
+  // Undo and Redo count too: back at the saved state, the copy goes away.
+  useEffect(() => { recoveryRef.current?.changed() }, [workbook])
+  useEffect(() => {
+    let current = true
+    void listRecoveryEntries(getSimpleIO()).then((entries) => {
+      if (current) setRecoveries(entries.filter((entry) => entry.module === 'calc'))
+    })
+    registerRecoveryFlush(async () => { await recoveryRef.current?.flush('crash', 5000) })
+    return () => { current = false }
+  }, [])
+
   /**
    * View state of a newly opened or created workbook: the active sheet's saved zoom (other
    * sheets load theirs when shown), no page breaks from another file's preview, no pick mode.
@@ -4847,16 +4893,62 @@ export default function App() {
     cancelClipboardModeRef.current()
     setSelection(savedSheetSelection(normalized.sheets.find((sheet) => sheet.id === normalized.activeSheetId)) || { anchor: { row: 0, col: 0 }, focus: { row: 0, col: 0 } })
     setEditing(null)
+    dirtyRef.current = false
     setDirty(false)
     setWarningOpen(false)
     resetHistory()
+    trackRecovery(payload.documentId)
     if (payload.path) {
       setRecent((current) => rememberRecent(current, {
         path: payload.path!, name: payload.name, format: payload.sourceFormat, openedAt: Date.now(),
       }))
     }
     if (payload.warnings?.length) setToast(`Opened with ${payload.warnings.length} compatibility ${payload.warnings.length === 1 ? 'note' : 'notes'}`)
-  }, [resetDocumentView, resetEngine, resetHistory])
+  }, [resetDocumentView, resetEngine, resetHistory, trackRecovery])
+
+  const restoreRecovery = useCallback(async (entry: RecoveryEntry) => {
+    const io = getSimpleIO()
+    if (!io || !(await canDiscard())) return
+    setBusy('Restoring spreadsheet…')
+    try {
+      let documentId = ''
+      const restored = await restoreWorkbook(io, entry, recoveryHost(() => documentRef.current?.documentId === documentId))
+      if (!restored) throw new Error('This recovery copy could not be restored. It is still in the list.')
+      const { workbook: recovered, details, recovery } = restored
+      const name = entry.title || recovered.name || 'Untitled.xlsx'
+      documentId = recovery.documentId
+      const { path } = await window.simpleCalc.restoreWorkbook({
+        documentId,
+        name,
+        sourceFormat: details.sourceFormat,
+        dialect: recovered.metadata?.dialect,
+      })
+      applyPayload({ documentId, path, name, sourceFormat: details.sourceFormat, requiresSaveAs: !path, workbook: recovered, warnings: details.warnings })
+      // It goes on under the copy it came from. Nothing of it is in the file yet, so no
+      // undo step leads back to a saved state.
+      recoveryRef.current?.dispose()
+      recoveryRef.current = recovery
+      savedEntryRef.current = UNREACHABLE_SAVE_POINT
+      dirtyRef.current = true
+      setDirty(true)
+      if (details.selection) setSelection(details.selection)
+      setRecoveries((current) => current.filter((item) => item.id !== entry.id))
+      setRecoveryDialogOpen(false)
+      setToast(`Restored ${name}. Save it to keep the changes.`)
+    } catch (error) {
+      setToast(errorMessage(error))
+    } finally {
+      setBusy('')
+    }
+  }, [applyPayload, canDiscard, recoveryHost])
+
+  const discardRecovery = useCallback(async (entry: RecoveryEntry) => {
+    if (!(await confirmRef.current(`Discard the unsaved changes to "${entry.title || 'this spreadsheet'}"? They cannot be brought back.`))) return
+    if (!(await discardRecoveryEntry(getSimpleIO(), entry))) { setToast('The recovery copy could not be removed.'); return }
+    const rest = recoveries.filter((item) => item.id !== entry.id)
+    setRecoveries(rest)
+    if (!rest.length) setRecoveryDialogOpen(false)
+  }, [recoveries])
 
   const newWorkbook = useCallback(async () => {
     if (!(await canDiscard())) return
@@ -4876,14 +4968,16 @@ export default function App() {
       cancelClipboardModeRef.current()
       setSelection({ anchor: { row: 0, col: 0 }, focus: { row: 0, col: 0 } })
       setEditing(null)
+      dirtyRef.current = false
       setDirty(false)
       resetHistory()
+      trackRecovery(documentId)
     } catch (error) {
       setToast(errorMessage(error))
     } finally {
       setBusy('')
     }
-  }, [canDiscard, resetDocumentView, resetEngine, resetHistory])
+  }, [canDiscard, resetDocumentView, resetEngine, resetHistory, trackRecovery])
 
   const openWorkbook = useCallback(async () => {
     if (!(await canDiscard())) return
@@ -4986,7 +5080,10 @@ export default function App() {
       } : current)
       setWorkbook((current) => current ? { ...current, name: result.name } : current)
       savedEntryRef.current = savedEntry
-      if (savedLatestRevision) setDirty(false)
+      if (savedLatestRevision) {
+        setDirty(false)
+        void recoveryRef.current?.saved(result.name, result.path, result.format)
+      }
       setRecent((current) => rememberRecent(current, { path: result.path, name: result.name, format: result.format, openedAt: Date.now() }))
       setToast(savedLatestRevision ? `Saved ${result.name}${result.backupPath ? ' · Original backup kept' : ''}` : `Saved ${result.name} · Newer edits still need saving`)
       const notes = Array.isArray(outcome.notes) ? outcome.notes.filter((note) => typeof note === 'string' && note.trim()) : []
@@ -5161,7 +5258,15 @@ export default function App() {
         await saveWorkbookRef.current(false)
         return isAtSavePoint()
       }),
-      io.onRequest('discard', () => true),
+      io.onRequest('discard', async () => {
+        await recoveryRef.current?.discard()
+        return true
+      }),
+      io.onRequest('recovery-flush', async (payload) => {
+        const budget = Number((payload as { budgetMs?: unknown } | null)?.budgetMs)
+        await recoveryRef.current?.flush('request', budget > 0 ? budget : 2000)
+        return true
+      }),
     ]
     return () => offs.forEach((off) => off())
   }, [isAtSavePoint])
@@ -9124,7 +9229,8 @@ export default function App() {
     return (
       <div className="app-root">
         {titleBar}
-        <Welcome recent={recent} busy={Boolean(busy)} onNew={() => { void newWorkbook() }} onOpen={() => { void openWorkbook() }} onRecent={(item) => { void openPath(item.path) }} onRemoveRecent={removeRecent} onDrop={handleDrop} />
+        <Welcome recovery={<RecoveryCard entries={recoveries} busy={Boolean(busy)} onRestore={(entry) => { void restoreRecovery(entry) }} onDiscard={(entry) => { void discardRecovery(entry) }} />} recent={recent} busy={Boolean(busy)} onNew={() => { void newWorkbook() }} onOpen={() => { void openWorkbook() }} onRecent={(item) => { void openPath(item.path) }} onRemoveRecent={removeRecent} onDrop={handleDrop} />
+        {alertRequest && <AlertDialog request={alertRequest} onClose={(button) => { const request = alertRequest; setAlertRequest(null); request.resolve(button) }} />}
         {busy && <div className="busy-overlay"><div className="busy-card"><span className="spinner" />{busy}</div></div>}
         {toast && <div className="toast"><span>{toast}</span><button type="button" aria-label="Dismiss" onClick={() => setToast('')}><X size={13} /></button></div>}
       </div>
@@ -9964,6 +10070,19 @@ export default function App() {
           ]} />
         </>}
       />
+
+      <RecoveryBar
+        entries={recoveries}
+        path={documentFile.path}
+        busy={Boolean(busy)}
+        onRestore={(entry) => { void restoreRecovery(entry) }}
+        onDiscard={(entry) => { void discardRecovery(entry) }}
+        onShow={() => setRecoveryDialogOpen(true)}
+        onDismiss={() => setRecoveries([])}
+      />
+      {recoveryDialogOpen && recoveries.length > 0 && (
+        <RecoveryDialog entries={recoveries} busy={Boolean(busy)} onRestore={(entry) => { void restoreRecovery(entry) }} onDiscard={(entry) => { void discardRecovery(entry) }} onClose={() => setRecoveryDialogOpen(false)} />
+      )}
 
       {documentFile.warnings.length > 0 && (
         <div className="compatibility-bar">

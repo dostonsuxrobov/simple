@@ -17,10 +17,11 @@ const { ensurePrinterInstalled, printFailureMessage, printOptionsForDocument, re
 const { saveFilters, hasOriginalBytes, unchangedSourceBytes, assertSourceUnchanged, saveDocument } = require('./workbook-save.cjs')
 const { officeEngineAvailable } = require('./office-converter.cjs')
 const { registerSharedIo, bridgeArguments } = require('./simple-io/io-ipc.cjs')
-const { sweep } = require('./simple-io/io-core.cjs')
+const { stampFile, sweep } = require('./simple-io/io-core.cjs')
 const { safeWriteFile } = require('./simple-io/safe-write.cjs')
 const guard = require('./simple-io/document-guard.cjs')
 const stores = require('./simple-io/stores.cjs')
+const { recoveryStoresWithBase } = require('./recovery-base.cjs')
 const officeEngine = require('./simple-io/office-engine.cjs')
 
 const IO_MODULE = 'calc'
@@ -29,6 +30,10 @@ app.setName('simple_calc')
 
 const MAX_OPEN_BYTES = 512 * 1024 * 1024
 const documentsByWebContents = new Map()
+const recoveryBases = recoveryStoresWithBase(stores, (documentId) => {
+  for (const store of documentsByWebContents.values()) if (store.has(documentId)) return store.get(documentId).mergeBase || null
+  return null
+})
 let isQuitting = false
 
 function callingWindow(event) {
@@ -93,8 +98,9 @@ function documentStore(event) {
  * does not grow with every file opened; the records themselves stay valid.
  */
 function releaseReplacedDocuments(event) {
-  for (const record of documentStore(event).values()) {
+  for (const [documentId, record] of documentStore(event)) {
     if (record.saving) continue
+    guard.forgetDocument(documentId)
     record.mergeBase = null
     if (record.sourceSnapshot && Buffer.isBuffer(record.sourceSnapshot.bytes) && record.path) delete record.sourceSnapshot.bytes
   }
@@ -117,6 +123,8 @@ function rememberDocument(event, payload, sourcePath = null, sourceSnapshot = nu
     mergeBase: Buffer.isBuffer(extras.mergeBase) ? extras.mergeBase : null,
     dialect: metadata && metadata.dialect && typeof metadata.dialect === 'object' ? metadata.dialect : null,
   })
+  // Recovery copies name the file they belong to through the shared registry.
+  guard.registerDocument({ webContents: event.sender, docId: documentId, path: sourcePath, name: payload.name, format: payload.sourceFormat })
   return { ...payload, documentId, path: sourcePath }
 }
 
@@ -271,6 +279,14 @@ function createWindow(openPath = null) {
   if (process.env.VITE_DEV_SERVER_URL) browserWindow.loadURL(process.env.VITE_DEV_SERVER_URL)
   else browserWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'))
 
+  // A reloaded page starts over: what the page before it had not saved is offered to it.
+  browserWindow.webContents.on('did-navigate', () => {
+    const left = guard.documentsForWindow(browserWindow).map((doc) => doc.docId)
+    if (!left.length) return
+    left.forEach((documentId) => guard.forgetDocument(documentId))
+    documentsByWebContents.delete(browserWindow.webContents.id)
+    void stores.recoveryStore().markOrphaned(left)
+  })
   browserWindow.once('ready-to-show', () => browserWindow.show())
   browserWindow.webContents.once('did-finish-load', () => {
     if (openPath) browserWindow.webContents.send('file:open-external', openPath)
@@ -345,6 +361,37 @@ function registerIpc() {
     return rememberDocument(event, imported.payload, null, { bytes: Buffer.from(bytes), size: bytes.length }, { mergeBase: imported.mergeBase })
   })
 
+  // A recovery copy the page rebuilt and took over (io:recovery-adopt): attach it to this
+  // window, so it saves over its own file (unless that file changed since) or as a new one.
+  ipcMain.handle('workbook:restore', async (event, input) => {
+    assertTrustedSender(event)
+    if (!input || typeof input.documentId !== 'string' || typeof input.name !== 'string') throw new Error('Invalid recovery request.')
+    const doc = guard.getDocument(input.documentId)
+    if (doc && doc.webContentsId !== event.sender.id) throw new Error('This workbook is open in another window.')
+    let filePath = doc && doc.path && doc.stamp ? doc.path : null
+    let modified = null
+    if (filePath) {
+      const now = await stampFile(filePath).catch(() => null)
+      // Same content under a new date (a copied or restored folder) is still the same file.
+      if (now) modified = now.sha256 === doc.stamp.sha256 ? now.mtimeMs : doc.stamp.mtimeMs
+      else {
+        filePath = null
+        guard.bindDocument(input.documentId, { path: null, name: input.name })
+      }
+    }
+    const mergeBase = recoveryBases.takeBase(input.documentId)
+    releaseReplacedDocuments(event)
+    documentStore(event).set(input.documentId, {
+      path: filePath,
+      sourceFormat: String(input.sourceFormat || 'xlsx'),
+      originalName: input.name,
+      sourceSnapshot: filePath ? { path: filePath, size: doc.stamp.size, modified } : null,
+      mergeBase,
+      dialect: input.dialect && typeof input.dialect === 'object' ? input.dialect : null,
+    })
+    return { documentId: input.documentId, path: filePath }
+  })
+
   // What this machine can write: without the local document engine, XLS/ODS saves of edited
   // files go to an .xlsx next to the original, and XLS/ODS exports use the basic writers.
   ipcMain.handle('workbook:capabilities', async (event) => {
@@ -372,7 +419,7 @@ function registerIpc() {
     record.saving = true
     try {
       const officeEngine = await officeEngineAvailable()
-      return await saveDocument(record, input, {
+      const saved = await saveDocument(record, input, {
         officeEngine,
         serialize: serializeWorkbook,
         writeFile: atomicWrite,
@@ -387,6 +434,8 @@ function registerIpc() {
           return result.canceled || !result.filePath ? null : result.filePath
         },
       })
+      if (saved) guard.bindDocument(input.documentId, { path: saved.path, name: saved.name, format: saved.format })
+      return saved
     } finally {
       record.saving = false
     }
@@ -538,7 +587,7 @@ else {
       ipcMain,
       module: IO_MODULE,
       guard,
-      stores,
+      stores: recoveryBases.stores,
       officeEngine,
       openInWindow: (filePath) => { createWindow(filePath); return true },
     })

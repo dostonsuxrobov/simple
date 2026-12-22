@@ -577,6 +577,8 @@ export interface SimpleCalcAPI {
   openWorkbook: () => Promise<WorkbookPayload | null>
   openPath: (filePath: string) => Promise<WorkbookPayload>
   openBytes: (name: string, data: ArrayBuffer) => Promise<WorkbookPayload>
+  /** Attaches a restored recovery copy to this window; `path` is null when its file is gone. */
+  restoreWorkbook: (input: { documentId: string; name: string; sourceFormat: string; dialect?: unknown }) => Promise<{ documentId: string; path: string | null }>
   openInNewWindow: (filePath?: string) => Promise<boolean>
   saveWorkbook: (input: {
     documentId: string
