@@ -114,6 +114,8 @@ Ctrl+Backspace and Ctrl+Delete delete to the previous or next word boundary as o
 - `SIMPLE_WORDCANVAS_LEAN_HISTORY_V1`: the collaboration change log is no longer kept (`getChangeLog()` stays empty, the version still counts), undo keeps the latest 300 steps, and one step of continuous typing ends after 400 operations.
 - `SIMPLE_WORDCANVAS_LAZY_FONTS_V1`: the bundled faces are registered by URL and Chromium reads each file when text first uses it. The default body face (Carlito Regular) loads at start; `openDocx` and `handle.preloadFonts(document)` load a document's own faces before its first layout; a face first used later causes one `refreshFonts()`. The start document is one empty paragraph instead of the 23-page sample. `handle.registerFonts(fonts)` adds installed fonts to the running editor (measuring, painting and export) and resolves with those that loaded.
 
+The DOCX writer carries one more adapter, `SIMPLE_WORDCANVAS_BAND_MEDIA_V1`: pictures in headers and footers are written as `media/band{n}-image{m}`. Without it they took the names of body pictures and replaced them in the saved file.
+
 ### Verification
 
 `node scripts/test-wordcanvas-patch.mjs` (part of `npm test`) checks that the installed module carries the current fingerprint and every hook edit exactly once, and that no engine `prompt()` call remains. It runs the injected helpers against the engine's real model functions, covering:

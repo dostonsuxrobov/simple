@@ -1,18 +1,50 @@
 # Simple Docs
 
-Simple Docs is a local-first Windows editor for `.docx` and legacy `.doc` documents. An available local LibreOffice engine converts legacy Word files with tables, images and formatting. Legacy documents and DOCX files with floating objects open in **Page view**, a compatible Office-rendered reading view that also supplies unchanged-document printing and PDF export. Fit page, Fit width and fixed zoom choices make reading convenient. This view can differ from Word or Google Docs on complex formatting. **Edit document** keeps editing available; after edits, printing uses the current editor contents. If the conversion engine is unavailable, legacy text recovery shows a persistent notice explaining the formatting loss.
+Simple Docs is a local-first word processor for Windows and Linux. Files stay on the computer; nothing is uploaded or downloaded.
 
-Save retains the original `.doc` or `.docx` format. An unchanged document is saved byte-for-byte, while an edited `.doc` is converted to a real Word 97–2003 file. Save as and Word export create DOCX copies. Before replacing an edited complex source, Simple keeps its first original beside it as `name.before-simple-edit.doc` (or `.docx`); an external-file hash check blocks overwriting changes made by another application. Existing recovery support remains available.
+## Files it opens and writes
 
-The editor and its PDF exporter use installed Windows font faces and their actual vertical metrics when supported, with bundled fallbacks otherwise. A reproducible adapter to the pinned WordCanvas version prevents behind-text header watermarks from reserving body space, preserves centered anchors/luminance on DOCX export and keeps backgrounds behind readable text. Repeated print/PDF exports reuse a cached render until the document model or review changes. Office conversions share an in-memory content-hash cache bounded to eight results / 64 MB and a validated per-user disk cache bounded to 128 results / 256 MB. The optional engine is discovered from `SIMPLE_LIBREOFFICE_PATH`, the per-user `simple/office-runtime` folder, a companion `tools/libreoffice` folder or a normal LibreOffice installation; each conversion has a separate profile and a timeout. Cached legacy DATE/TIME results are locked in temporary conversion copies so viewing and printing do not silently replace a historical date with today; original files remain unchanged.
+| | Formats |
+|---|---|
+| Open | Word `.docx`, `.docm`, `.dotx`, `.dotm`, `.doc`; OpenDocument `.odt`; `.rtf`; `.html`/`.htm`; `.md`/`.markdown`; `.txt` |
+| Save | `.docx`, and `.doc` when LibreOffice is available |
+| Export | Word, PDF, OpenDocument, RTF, web page, Markdown, plain text |
 
-Printing opens an in-app two-pane setup: controls on the left and the actual composed, paginated PDF on the right. It supports the Windows default or a named printer, copies, color, duplex, collating, all pages or validated ranges, document/Letter/A4/Legal/A5/Tabloid paper, portrait or landscape orientation, margin presets and custom margins, fit/actual/custom scaling, centering, an optional document-title header, and optional page numbering. “Document size” preserves every selected page’s own size and orientation, including mixed documents. The vector PDF shown in the preview is the same payload sent silently to the selected printer; no second system dialog opens, and existing document colors, images, headers, and footers remain intact. Electron and Windows expose only one native paper choice per print job, so mixed-size document jobs use the printer’s default paper and may be fitted by the driver; the in-app preview and composed PDF still preserve every page exactly.
+Every format that Simple cannot write back (macro files, templates, ODT, RTF, web pages, Markdown, text) opens as a copy: Save asks to create a `.docx` next to the original, and the original stays as it is. A bar above the page says so, and names what the editor does not keep.
+
+A local LibreOffice converts legacy `.doc` files with tables, pictures and formatting. These files, and DOCX files with floating objects, also have a **Page view**, a reading view rendered by LibreOffice that supplies printing and PDF export while the document is unchanged. It can differ from Word on complex formatting. After an edit, printing uses the editor's own pages. Without LibreOffice the text of a `.doc` is recovered and a notice explains the loss of formatting.
+
+## What a save keeps
+
+An unchanged document is saved byte for byte. After an edit the DOCX is written again from the editor's model:
+
+- Kept by the editor: text and formatting, styles, lists, tables with merged cells, pictures with cropping and rotation, footnotes and endnotes, headers and footers, links, bookmarks, equations.
+- Carried around it from the original file (`src/docx-package.ts`, `electron/docx-repair.cjs`): document properties, custom XML, note relationships and other parts the editor does not model. Moved text and nested wrappers are read as ordinary text first, so they stay.
+- Not kept: macros, comments of the original file, tracked changes (shown as accepted), charts, SmartArt, embedded objects and similar; some fields and content controls stay as plain text. The notice names each kind found in the file, and Save asks before it replaces the original.
+
+Before Simple replaces such an original it copies it beside the file as `name.before-simple-edit.docx` (then `-2`, `-3`; identical copies are kept once). The same happens when Save as or an export is pointed at the opened file. If the backup cannot be written, nothing is saved. A file that another program changed in the meantime is never overwritten by Save, saves of two windows run one after the other, and every write goes to a temporary file first, so a full disk or a read-only folder leaves the original intact.
+
+Unsaved work is copied to a local recovery folder 12 seconds after the last change (at the latest every minute). After a crash the start page lists it under **Recovered work** and opens it as a new copy. Work that is open in another window is not listed. The newest 50 copies are kept.
+
+## Exports
+
+ODT and RTF keep paragraphs, lists, right-to-left text, table spans, shading, borders and repeated header rows, links, bookmarks, notes and page headers, and Simple reads all of these back. Cropped and rotated pictures are drawn as the page shows them, so cut-off parts do not reappear; only DOCX and PDF keep the whole picture inside the file. The message after an export names what the format could not hold: shapes, equations, text around pictures, tables inside table cells (RTF), pictures that could not be embedded, and comments. When an ODT or RTF file changes its page headers between sections, Simple uses those of the first section and says so.
+
+## Editing
+
+Undo keeps the latest 300 steps. Spelling uses the installed Aspell or Hunspell dictionaries on Linux and the Windows spell checker on Windows; after an edit only the changed paragraphs are checked again.
+
+The editor and its PDF exporter use installed font faces and their actual vertical metrics when supported, with bundled fallbacks otherwise. A reproducible adapter to the pinned WordCanvas version prevents behind-text header watermarks from reserving body space, preserves centered anchors/luminance on DOCX export and keeps backgrounds behind readable text. Repeated print/PDF exports reuse a cached render until the document model or review changes. Office conversions share an in-memory content-hash cache bounded to eight results / 64 MB and a validated per-user disk cache bounded to 128 results / 256 MB. The optional engine is discovered from `SIMPLE_LIBREOFFICE_PATH`, the per-user `simple/office-runtime` folder, a companion `tools/libreoffice` folder or a normal LibreOffice installation; each conversion has a separate profile and a timeout. Cached legacy DATE/TIME results are locked in temporary conversion copies so viewing and printing do not silently replace a historical date with today; original files remain unchanged.
+
+## Printing
+
+Printing opens an in-app two-pane setup: controls on the left and the actual composed, paginated PDF on the right. It supports the system default or a named printer, copies, color, duplex, collating, all pages or validated ranges, document/Letter/A4/Legal/A5/Tabloid paper, portrait or landscape orientation, margin presets and custom margins, fit/actual/custom scaling, centering, an optional document-title header, and optional page numbering. “Document size” preserves every selected page’s own size and orientation, including mixed documents. The vector PDF shown in the preview is the same payload sent silently to the selected printer; no second system dialog opens, and existing document colors, images, headers, and footers remain intact. Electron exposes only one native paper choice per print job, so mixed-size document jobs use the printer’s default paper and may be fitted by the driver; the in-app preview and composed PDF still preserve every page exactly.
 
 ## Development
 
 - `npm run dev` starts the Vite renderer and Electron shell.
 - `npm run typecheck` validates the renderer types.
-- `npm test` runs type and print-layout regression coverage.
+- `npm test` runs the type check, the regression tests in `tests/` and the check of the WordCanvas patch. Tests that load TypeScript need a Node version that strips types; Electron's own Node does: `ELECTRON_RUN_AS_NODE=1 electron --test tests/*.test.cjs`.
 - `npm run test:print:ui` opens the multi-page fixture and verifies the split live-preview workflow over Electron.
 - `npm run test:fidelity` checks real opening, byte-preserving Save, original-layout rendering and repeated print preview. `SIMPLE_DOCS_QA_INPUT` selects a private test source; `SIMPLE_DOCS_QA_EDIT=1` also checks edited DOC saving, its original backup and an external-change conflict, using temporary copies only.
 - `npm run test:editor:stress` creates a synthetic six-page document through the actual Electron editor, fills two tables, uses lists, mixed scripts/fonts, a landscape section, wrapped image and footnote, and checks DOCX save/reopen plus PDF/HTML/Markdown/text exports. Run `npm run build:web` first. Artifacts stay in ignored `tmp/editor-stress`; native file pickers are stubbed only in the test host.
