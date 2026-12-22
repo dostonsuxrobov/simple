@@ -72,7 +72,9 @@ import { closePopupMenu, openPopupMenu } from "./ui/popup-menu.ts";
 import { cancelSettingsDialog } from "./ui/settings-dialog.ts";
 import { createSpelling, type Spelling } from "./ui/spelling.ts";
 import { getSimpleIO } from "./simple-io/io-client";
+import "./simple-io/shadcn.css";
 import "./styles.css";
+import { installEngineTheme } from "./ui/engine-theme.ts";
 
 const icon = (paths: string, viewBox = "0 0 24 24") => `<svg aria-hidden="true" viewBox="${viewBox}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${paths}</svg>`;
 const icons = {
@@ -254,7 +256,6 @@ document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
       <section class="print-dialog" role="dialog" aria-modal="true" aria-labelledby="print-title" aria-describedby="print-description">
         <header class="print-dialog-header">
           <div>
-            <span class="print-eyebrow">Print setup</span>
             <h2 id="print-title">Preview and print</h2>
             <p id="print-description">Choose the page layout on the left. The finished print appears on the right.</p>
           </div>
@@ -314,7 +315,7 @@ document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
 
           <section class="print-preview-pane" aria-labelledby="print-preview-title">
             <div class="print-preview-heading">
-              <div><span class="print-eyebrow">Final output</span><h3 id="print-preview-title">Paper preview</h3></div>
+              <div><h3 id="print-preview-title">Paper preview</h3></div>
               <span class="print-preview-status" id="print-preview-status" aria-live="polite">Preparing…</span>
             </div>
             <div class="print-preview-stage" id="print-preview-stage" aria-busy="true">
@@ -485,6 +486,7 @@ type FontBridge = {
 };
 const fontBridge = window.simpleDocs as unknown as FontBridge;
 const installedFonts: CustomFontDef[] = await fontBridge.getDocumentFonts({ families: startupFontRequests(localSettings()) }).catch(() => []);
+installEngineTheme();
 const editor = new WordCanvas({
   container: editorHost,
   fonts: { fonts: installedFonts, disableBuiltin: installedFonts.map((font) => font.family) },
@@ -502,14 +504,15 @@ const editor = new WordCanvas({
     zoom: 1,
   },
   theme: {
-    canvasBackground: "#f2f2f2",
-    grid: "#d7d7d7",
+    // --canvas of the shared theme; the page canvas needs plain colours.
+    canvasBackground: "#f0f0f0",
+    grid: "#d4d4d4",
     externalLink: "#111111",
     accent: "#111111",
     caret: "#111111",
     searchHighlight: "#f59e0b",
     pageGapPx: 18,
-    ruler: { bg: "#f7f7f7", content: "#ffffff", line: "#a3a3a3", label: "#525252" },
+    ruler: { bg: "#f0f0f0", content: "#ffffff", line: "#a3a3a3", label: "#525252" },
   },
   overrideDefaultStyles: {
     fontFamily: "Calibri",
@@ -1881,6 +1884,7 @@ async function updatePrintPreview(generation: number) {
     if (clipped) warnings.push("Some content extends outside the printable area. Choose Fit to printable area or reduce the custom scale.");
     if (composition.mixedPaperSizes) warnings.push("This document mixes page sizes or orientations. The preview preserves every page, but Windows accepts one paper setting per print job, so the printer may fit pages to its default paper.");
     if (printReviewNote) warnings.push(printReviewNote);
+    previewError.dataset.tone = "note";
     previewError.hidden = warnings.length === 0;
     previewError.textContent = warnings.join(" ");
     updatePrintSubmitState();
@@ -1893,6 +1897,7 @@ async function updatePrintPreview(generation: number) {
     $("print-preview-status").textContent = "Needs attention";
     const message = error instanceof Error ? error.message : "The print preview could not be built.";
     const previewError = $("print-preview-error");
+    previewError.dataset.tone = "error";
     previewError.textContent = message;
     previewError.hidden = false;
     if (readPrintSettings().pages === "custom") {
