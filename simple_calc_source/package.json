@@ -21,7 +21,7 @@
     "test:workbooks": "node scripts/qa-workbooks.cjs",
     "test:legacy-xls": "node scripts/qa-legacy-xls.cjs",
     "test:legacy-xls-layout": "node scripts/qa-legacy-xls-layout.mjs",
-    "test:fidelity": "node scripts/qa-fidelity.cjs",
+    "test:fidelity": "node scripts/qa-fidelity.cjs && node scripts/qa-sheet-parts-xlsx.cjs",
     "test:formulas": "node --no-warnings --experimental-transform-types scripts/qa-formulas.ts && node --no-warnings --experimental-transform-types scripts/qa-formula-engine.ts && node --no-warnings --experimental-transform-types scripts/qa-formula-library.ts",
     "test:calc-engine": "esbuild scripts/qa-calc-engine.ts --bundle --platform=node --format=esm --outfile=tmp/qa-calc-engine.mjs --log-level=warning && node tmp/qa-calc-engine.mjs",
     "test:formula-editing": "esbuild scripts/qa-formula-editing.ts --bundle --platform=node --format=esm --outfile=tmp/qa-formula-editing.mjs --log-level=warning && node tmp/qa-formula-editing.mjs",

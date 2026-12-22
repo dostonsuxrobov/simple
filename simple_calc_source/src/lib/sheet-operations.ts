@@ -1152,8 +1152,7 @@ function transformSheetStructure(sheet: SheetData, operation: SheetStructureOper
     sheet.colWidths = transformNumericRecord(sheet.colWidths, operation) || {}
     sheet.columnProperties = transformNumericRecord(sheet.columnProperties, operation)
     sheet.hiddenCols = transformHiddenDimensions(sheet.hiddenCols, operation)
-    const extended = sheet as SheetData & { columnBreaks?: unknown[] }
-    extended.columnBreaks = transformBreaks(extended.columnBreaks, operation)
+    sheet.colBreaks = transformBreaks(sheet.colBreaks, operation)
     const oldCount = Math.max(1, Math.floor(Number(sheet.colCount) || 1))
     sheet.colCount = operation.kind === 'insert'
       ? Math.min(MAX_SHEET_COLUMNS, Math.max(oldCount + operation.count, operation.index + operation.count))

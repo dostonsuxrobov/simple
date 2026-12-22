@@ -113,6 +113,9 @@ export interface CellData {
   numFmt?: string
   /** The number format a delimited file's text implied; saved values are never rounded to it. */
   inferredNumFmt?: string
+  /** The field as the delimited file has it, written back while the cell still holds sourceValue. */
+  sourceText?: string
+  sourceValue?: CellScalar
   hyperlink?: string
   hyperlinkTooltip?: string
   note?: string | CellNote
@@ -436,6 +439,7 @@ export interface SheetData {
   pageSetup?: Record<string, unknown>
   headerFooter?: Record<string, unknown>
   rowBreaks?: unknown[]
+  colBreaks?: unknown[]
   rowProperties?: Record<string, Record<string, unknown>>
   columnProperties?: Record<string, Record<string, unknown>>
   sheetProtection?: Record<string, unknown> | null

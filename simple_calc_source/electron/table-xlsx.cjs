@@ -6,6 +6,9 @@
 const Table = require('exceljs/lib/doc/table')
 const TableXform = require('exceljs/lib/xlsx/xform/table/table-xform')
 const AutoFilterXform = require('exceljs/lib/xlsx/xform/table/auto-filter-xform')
+const TableColumnXform = require('exceljs/lib/xlsx/xform/table/table-column-xform')
+
+const COLUMN_FORMULAS = ['calculatedColumnFormula', 'totalsRowFormula']
 
 let patched = false
 
@@ -25,6 +28,38 @@ function installTablePatches() {
       this.model.totalsRow = Number(node.attributes.totalsRowCount || 0) > 0
     }
     return handled
+  }
+  // ExcelJS stops reading the columns at the first one with a child element (a calculated
+  // column or a custom total), so the columns after it were lost with the formula.
+  const column = TableColumnXform.prototype
+  const originalColumnOpen = column.parseOpen
+  column.parseOpen = function parseOpen(node) {
+    if (node.name === this.tag) this._formula = null
+    else if (COLUMN_FORMULAS.includes(node.name)) this._formula = []
+    return originalColumnOpen.call(this, node)
+  }
+  column.parseText = function parseText(text) {
+    if (this._formula) this._formula.push(text)
+  }
+  column.parseClose = function parseClose(name) {
+    if (this._formula && COLUMN_FORMULAS.includes(name)) {
+      const text = this._formula.join('')
+      if (text) this.model[name] = text
+      this._formula = null
+    }
+    return name !== this.tag
+  }
+  column.render = function render(xmlStream, model) {
+    xmlStream.openNode(this.tag, {
+      id: model.id.toString(),
+      name: model.name,
+      totalsRowLabel: model.totalsRowLabel,
+      totalsRowFunction: model.totalsRowFunction,
+      dxfId: model.dxfId,
+    })
+    for (const name of COLUMN_FORMULAS) if (model[name]) xmlStream.leafNode(name, null, model[name])
+    xmlStream.closeNode()
+    return true
   }
   // A table whose filter buttons are turned off has no <autoFilter> element at all.
   const originalAutoFilterRender = AutoFilterXform.prototype.render
@@ -118,6 +153,19 @@ function tablesFromWorksheet(worksheet) {
 }
 
 /**
+ * A calculated column's formula is only used by Excel for rows added later. It is kept while it
+ * is sure to still be right: nothing in it that an edit here could have moved or renamed.
+ */
+function keepsColumnFormula(formula, table, previousColumns) {
+  if ((table.columns || []).length !== previousColumns.length || previousColumns.some((column, index) => column.name !== table.columns[index].name)) return false
+  let text = String(formula).replace(/"(?:[^"]|"")*"/g, '""')
+  if (text.includes('!')) return false
+  for (const match of text.matchAll(/([\p{L}_\\][\p{L}\p{N}_.\\]*)\[/gu)) if (match[1].toLowerCase() !== table.name.toLowerCase()) return false
+  while (/\[[^[\]]*\]/.test(text)) text = text.replace(/\[[^[\]]*\]/g, '')
+  return !/\$?\b[A-Za-z]{1,3}\$?\d+\b(?!\s*\()|\$?[A-Za-z]{1,3}:\$?[A-Za-z]{1,3}|\$?\d+:\$?\d+/.test(text)
+}
+
+/**
  * Make the ExcelJS worksheet's tables match the editor model. Tables loaded from the source
  * package keep their extra column attributes (dxf styles, calculated column formulas).
  */
@@ -145,6 +193,7 @@ function applyTablesToWorksheet(worksheet, modelTables) {
         name: source.name || `Column${index + 1}`,
         filterButton: table.headerRow !== false && table.showFilterButton !== false,
       }
+      if (column.calculatedColumnFormula && !keepsColumnFormula(column.calculatedColumnFormula, table, previousColumns)) delete column.calculatedColumnFormula
       if (source.totalsRowFunction) column.totalsRowFunction = source.totalsRowFunction
       else delete column.totalsRowFunction
       if (source.totalsRowLabel != null) column.totalsRowLabel = source.totalsRowLabel

@@ -38,10 +38,12 @@ const { installValidationPatches, normalizeValidationModel } = require('./valida
 const { installOutlinePatches, applyOutlineToWorksheet } = require('./outline-xlsx.cjs')
 const { imagesFromWorksheet, applyImagesToWorksheet, compactWorkbookMedia } = require('./image-xlsx.cjs')
 const { installProtectionPatches } = require('./protection.cjs')
+const { installSheetPartPatches, importSheetParts, normalizeSheetPartNames, copyExternalLinks } = require('./sheet-parts-xlsx.cjs')
 installTablePatches()
 installValidationPatches()
 installOutlinePatches()
 installProtectionPatches()
+installSheetPartPatches()
 const JSZip = require('jszip')
 const XLSX = require('xlsx')
 const { extractLegacyBiffStyles } = require('./legacy-biff-styles.cjs')
@@ -790,6 +792,8 @@ async function extractOoxmlWorkbookMetadata(buffer, warnings) {
       [/^xl\/chartsheets\//i, 'chart sheets'],
       [/^xl\/pivot/i, 'pivot tables or caches'],
       [/^xl\/slicer/i, 'slicers'],
+      [/^xl\/timeline/i, 'timelines'],
+      [/^xl\/richData\/rdrichvalue/i, 'linked data types or pictures in cells'],
       [/^xl\/externalLinks\//i, 'external links'],
       [/^xl\/(connections|queryTables)\b/i, 'data connections or queries'],
       [/^xl\/model\//i, 'data models'],
@@ -945,10 +949,9 @@ function excelJSCellToModel(cell, date1904 = false) {
     modelCell.value = value && typeof value === 'object' ? richTextToPlainText(value) : value === undefined ? null : value
     if (rawValue.result instanceof Date) modelCell.type = 'date'
     else if (rawValue.result && rawValue.result.error != null) modelCell.type = 'error'
-  } else if (rawValue && typeof rawValue === 'object' && rawValue.hyperlink) {
-    modelCell.value = serializeCellValue(rawValue.text != null ? rawValue.text : cell.text, date1904)
   } else {
-    const serialized = serializeCellValue(rawValue, date1904)
+    const content = rawValue && typeof rawValue === 'object' && rawValue.hyperlink ? (rawValue.text != null ? rawValue.text : cell.text) : rawValue
+    const serialized = serializeCellValue(content, date1904)
     if (serialized && typeof serialized === 'object' && serialized.type === 'richText') {
       // The model's value is a scalar by contract, so rich text lands as its plain text and
       // the run formatting travels beside it; the writer re-attaches the runs only while the
@@ -958,14 +961,14 @@ function excelJSCellToModel(cell, date1904 = false) {
       modelCell.type = 'richText'
     } else {
       modelCell.value = serialized
-      if (rawValue instanceof Date) modelCell.type = 'date'
-      else if (rawValue && typeof rawValue === 'object' && rawValue.error != null) modelCell.type = 'error'
+      if (content instanceof Date) modelCell.type = 'date'
+      else if (content && typeof content === 'object' && content.error != null) modelCell.type = 'error'
     }
   }
 
   const cellText = cell.text == null ? '' : String(cell.text)
   const plainResult = richTextToPlainText(result)
-  modelCell.display = cellText === '[object Object]' && plainResult != null ? String(plainResult) : cellText
+  modelCell.display = cellText === '[object Object]' && (plainResult != null || modelCell.value != null) ? String(plainResult != null ? plainResult : modelCell.value) : cellText
   const style = normalizeStyle(cell.style)
   if (style) modelCell.style = style
   const numFmt = normalizeNumberFormat(cell.numFmt)
@@ -1249,7 +1252,9 @@ function captureWorksheetHyperlinks(model) {
       // ExcelJS keeps the `location` attribute as `target`.
       const location = typeof link.target === 'string' ? link.target : ''
       let target = ''
-      if (external) target = location ? `${external}#${location}` : external
+      // Some writers store a place in the workbook as an external target, or as both.
+      if (external.startsWith('#')) target = external
+      else if (external) target = location ? `${external}#${location}` : external
       else if (location) target = `#${location}`
       if (!target) continue
       list.push({ ref: link.address, target, ...(link.tooltip ? { tooltip: String(link.tooltip) } : {}) })
@@ -1260,6 +1265,7 @@ function captureWorksheetHyperlinks(model) {
 }
 
 async function loadExcelJSWithExactFonts(workbook, buffer, metadata, hyperlinkSink) {
+  buffer = await normalizeSheetPartNames(buffer)
   const sizes = metadata?.fontSizes
   const loader = workbook.xlsx
   const fixFonts = sizes?.some(size => Number.isFinite(size) && !Number.isInteger(size))
@@ -1305,6 +1311,11 @@ async function importWithExcelJS(buffer, sourceName, warnings) {
     } catch (error) {
       warnings.push(`Charts in this workbook could not be read (${error.message || 'invalid drawing parts'}); they will not be kept when saving.`)
     }
+  }
+  try {
+    await importSheetParts(buffer, sheets, warnings)
+  } catch (error) {
+    warnings.push(`Page breaks and some other sheet settings could not be read (${error.message || 'invalid sheet parts'}); they will not be kept when saving.`)
   }
   // Excel sparkline groups live in the worksheet extLst, which ExcelJS does not read.
   try {
@@ -2534,8 +2545,10 @@ function setExcelJSCell(cell, modelCell, pendingLinks) {
       value = deserializeCellValue({ type: 'richText', runs })
     }
     if (modelCell && modelCell.type === 'error') value = { error: String(modelCell.value || '#VALUE!') }
-    if (hyperlink && hyperlink.target.startsWith('#')) {
-      // A place in this workbook: written as <hyperlink location> without a relationship.
+    if (hyperlink && (hyperlink.target.startsWith('#') || (value != null && value !== '' && typeof value !== 'string'))) {
+      // A place in this workbook is written as <hyperlink location> without a relationship.
+      // ExcelJS stores a linked value as text, so a number, date, boolean or rich text keeps
+      // its own cell and gets its link the same way.
       if (Array.isArray(pendingLinks)) pendingLinks.push({ address: cell.address, target: hyperlink.target, ...(tooltip ? { tooltip } : {}) })
     } else if (hyperlink) {
       const textValue = richTextToPlainText(modelCell.value)
@@ -2709,6 +2722,7 @@ function applyExcelJSSheetMetadata(worksheet, sheet, preserveBase, matched = fal
     worksheet.headerFooter = { ...DEFAULT_HEADER_FOOTER }
   }
   if (Array.isArray(sheet.rowBreaks)) worksheet.rowBreaks = hydratePlainClone(sheet.rowBreaks)
+  if (Array.isArray(sheet.colBreaks)) worksheet.rowBreaks = Object.assign([...(worksheet.rowBreaks || [])], { columnBreaks: hydratePlainClone(sheet.colBreaks) })
   if (has('sheetProtection') || matched) {
     worksheet.sheetProtection = sheet.sheetProtection ? hydratePlainClone(sheet.sheetProtection) : null
   }
@@ -3271,6 +3285,7 @@ async function patchXlsxWorkbookMetadata(buffer, model, baseBuffer, context = {}
   await writeChartsToPackage(zip, model, baseBuffer, context.warnings)
   await writePivotPackage(zip, model)
   await writeSparklinesToPackage(zip, model)
+  await copyExternalLinks(zip, baseBuffer)
   return Buffer.from(
     await zip.generateAsync({
       type: 'nodebuffer',
