@@ -216,7 +216,7 @@ function outputMime(format: SaveFormat) {
 
 function canvasToBlob(canvas: HTMLCanvasElement, format: SaveFormat, quality = 0.92): Promise<Blob> {
   // A canvas cannot encode PSD (toBlob would silently fall back to PNG); layered output comes from Advanced.
-  if (format === 'psd') return Promise.reject(new Error('Photoshop documents are saved from the Advanced editor.'))
+  if (format === 'psd') return Promise.reject(new Error('Photoshop documents are saved while you edit layers.'))
   return encodeCanvas(canvas, format, quality)
 }
 
@@ -565,7 +565,7 @@ function App() {
     setHistoryVersion((version) => version + 1)
     window.simpleImage.setTitle(payload.name)
     advanced.enterWithDocument(document, payload.name)
-    notify(`${payload.name} opened in Advanced mode.`)
+    notify(`${payload.name} opened with its layers.`)
   }, [advanced.enterWithDocument, advanced.importPsdPayload, cancelWork, documentMeta, notify])
   // #endregion advanced-integration
 
@@ -1013,7 +1013,7 @@ function App() {
     setPristine(false)
     if (before) {
       const hasAlpha = canvasHasTransparency(canvas)
-      pushEntry({ undo: undoRef.current, redo: redoRef.current }, snapshotEntry('Advanced edits', before, beforeState, { revision: contentRevisionRef.current, hasAlpha, pristine: false }))
+      pushEntry({ undo: undoRef.current, redo: redoRef.current }, snapshotEntry('Layer edits', before, beforeState, { revision: contentRevisionRef.current, hasAlpha, pristine: false }))
     }
     lastStrokeEndRef.current = null
     setDimensions({ width: canvas.width, height: canvas.height })
@@ -1891,9 +1891,10 @@ function App() {
   }, [advanced, image, openDroppedFile])
 
   const confirmDiscard = useCallback(async () => {
-    const action = confirmState?.action
-    setConfirmState(null)
-    if (action) await action()
+    const state = confirmState
+    // A second file may have asked in the meantime: closing this question must not drop that one.
+    setConfirmState((current) => (current === state ? null : current))
+    if (state) await state.action()
   }, [confirmState])
 
   const confirmSave = useCallback(async () => {
@@ -1902,7 +1903,7 @@ function App() {
     // IMAGE-SIE-2: the prompt's Save applies the pending crop first.
     if (state.cropPending && cropAdjustedRef.current && !(await applyCrop())) return
     if (await saveImage(false)) {
-      setConfirmState(null)
+      setConfirmState((current) => (current === state ? null : current))
       await state.action()
     }
   }, [applyCrop, confirmState, saveImage])
@@ -2413,10 +2414,10 @@ function App() {
             {/* advanced-integration (WP1): the one entry point into the Photoshop-style editor */}
             <button
               className={`advanced-button ${advanced.busy ? 'is-busy' : ''}`}
-              title="Advanced editor: layers, selections, adjustment layers and Photoshop shortcuts"
+              title="Edit layers: add pictures, paint, select, adjust and combine them"
               disabled={!image || saving || Boolean(exporting) || printing || advanced.busy || busy}
               onClick={() => { setToolsOpen(true); void advanced.enter() }}
-            ><Layers /><span>{advanced.busy ? 'Opening…' : 'Advanced'}</span></button>
+            ><Layers /><span>{advanced.busy ? 'Opening…' : 'Edit layers'}</span></button>
           </div>
         </div>
         {tool === 'crop' && cropRect && image && (

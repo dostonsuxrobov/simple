@@ -84,6 +84,7 @@ app.whenReady().then(async () => {
     await win.webContents.executeJavaScript(`document.querySelector('button[title="Print (Ctrl+P)"]').click()`)
     await until(win, `document.querySelector('.print-preview-image-frame img')?.naturalWidth === 6000`)
     const previewMs = performance.now() - printStart
+    await until(win, `document.querySelector('.print-submit').disabled === false`)
     await win.webContents.executeJavaScript(`document.querySelector('.print-submit').click()`)
     await until(win, `!document.querySelector('.image-print-dialog')`)
     assert.deepEqual(printed.bytes, bytes, 'Untouched photo printing must preserve compressed source bytes')
@@ -129,6 +130,7 @@ app.whenReady().then(async () => {
     await until(win, `document.querySelector('canvas').width === 4000`)
     await win.webContents.executeJavaScript(`document.querySelector('button[title="Print (Ctrl+P)"]').click()`)
     await until(win, `document.querySelector('.image-print-dialog') !== null`)
+    await until(win, `document.querySelector('.print-submit').disabled === false`)
     await win.webContents.executeJavaScript(`document.querySelector('.print-submit').click()`)
     await until(win, `!document.querySelector('.image-print-dialog')`)
     assert.equal(printed.extension, '.png')
@@ -143,6 +145,7 @@ app.whenReady().then(async () => {
     await until(win,`document.body.innerText.includes('portrait.jpg') && document.querySelector('canvas')?.width===4000`)
     await win.webContents.executeJavaScript(`document.querySelector('button[title="Print (Ctrl+P)"]').click()`)
     await until(win,`document.querySelector('.print-preview-image-frame img')?.naturalWidth===4000`)
+    await until(win, `document.querySelector('.print-submit').disabled === false`)
     await win.webContents.executeJavaScript(`document.querySelector('.print-submit').click()`)
     await until(win,`!document.querySelector('.image-print-dialog')`)
     assert.deepEqual(printed.bytes,portraitBytes)

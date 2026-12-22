@@ -157,7 +157,7 @@ app.whenReady().then(async () => {
       || !exportMenu.visibleOptions
       || !exportMenu.fitsWindow
       || exportMenu.text.includes('SVG image')
-      || !exportMenu.text.includes('Vector paths are not preserved')
+      || exportMenu.text.includes('Vector paths are not preserved') // said for SVG files only
       || exportedImages.length !== 3
       || exportedImages.some((entry) => entry.forceDialog !== true || entry.path !== null || entry.purpose !== 'export')
       || exportedImages.some((entry) => entry.dimensions?.width !== rotated.width || entry.dimensions?.height !== rotated.height)

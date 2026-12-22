@@ -112,6 +112,9 @@ app.whenReady().then(async () => {
     await waitFor(window, `document.querySelector('.image-print-dialog') === null && document.activeElement?.getAttribute('title') === 'Print (Ctrl+P)'`)
     const toolbarFocusRestored = await window.webContents.executeJavaScript(`document.activeElement?.getAttribute('title') === 'Print (Ctrl+P)'`)
 
+    // The Details button is in the tool row, which is closed until asked for.
+    await window.webContents.executeJavaScript(`document.querySelector('.tools-toggle[aria-pressed="false"]')?.click()`)
+    await waitFor(window, `document.querySelector('.toolbar').hidden === false`)
     await window.webContents.executeJavaScript(`(() => {
       const details = document.querySelector('[aria-controls="image-inspector"]')
       details.focus()
@@ -152,7 +155,7 @@ app.whenReady().then(async () => {
         clippedWarning: document.querySelector('.print-preview-warning').textContent.includes('cropped'),
         blackBackground: getComputedStyle(frame).backgroundColor === 'rgb(0, 0, 0)',
         grayscaleComposition: getComputedStyle(frame).filter === 'grayscale(1)' && getComputedStyle(frame.querySelector('img')).filter === 'none',
-        grayscaleLabelHonest: document.querySelector('[data-print-setting="grayscale"]').parentElement.textContent.includes('transparency background'),
+        grayscaleLabelHonest: document.querySelector('[data-print-setting="grayscale"]').parentElement.textContent.includes('including the background'),
         summary: document.querySelector('.print-preview-summary').innerText,
       }
     })()`)

@@ -292,7 +292,7 @@ export function PrintDialog({ imageUrl, imageName, imageWidth, imageHeight, busy
                   <code>{settings.background.toUpperCase()}</code>
                 </div>
               </label>
-              <label className="print-check-control"><input data-print-setting="grayscale" type="checkbox" checked={settings.grayscale} onChange={(event) => update({ grayscale: event.target.checked })} /><span>Grayscale</span></label>
+              <label className="print-check-control"><input data-print-setting="grayscale" type="checkbox" checked={settings.grayscale} onChange={(event) => update({ grayscale: event.target.checked })} /><span>Grayscale, including the background</span></label>
             </div>
 
             <div className="print-control-section print-last-section">

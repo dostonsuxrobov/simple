@@ -287,7 +287,8 @@ app.whenReady().then(async () => {
     }
     if (edited) {
       await window.webContents.executeJavaScript(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', code: 'KeyS', ctrlKey: true, bubbles: true, cancelable: true }))`)
-      await waitFor(window, `document.querySelector('.toast')?.textContent.includes('Saved poster.psd')`, 30_000)
+      // Not the toast: the one from the save in step 2 can still be up.
+      await waitFor(window, `document.querySelector('.save-state')?.textContent === 'Saved'`, 30_000)
       const saved = layerSummary(fs.readFileSync(fixturePath))
       result.steps.uiEdit = { status: 'ran', layers: saved.layers.map((layer) => layer.name) }
       check(saved.layers.length === LAYER_NAMES.length + 1, 'Ctrl+J then Ctrl+S saves the new layer into the PSD', failures)
