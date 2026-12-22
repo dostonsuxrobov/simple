@@ -80,7 +80,7 @@ import { NEUTRAL_ADJUST, hasLook, isNeutralAdjust, isNeutralQuick, quickSpec, us
 import { MarkupLayer, MarkupOptions, useMarkupSession } from './simple/Markup.tsx'
 import { createImageItem, markupBounds, nextMarkupId, paintableItems, textStyleOf, toShapeSpec, toTextSpec } from './simple/markupModel.ts'
 import { autoEnhance } from './imaging/autoEnhance.ts'
-import { albumIndexOf } from './simple/album.ts'
+import { albumFor, albumIndexOf } from './simple/album.ts'
 import { createReadAhead } from './simple/readAhead.ts'
 import type { WorkTicket } from './simple/workGuard.ts'
 import { createWorkGuard } from './simple/workGuard.ts'
@@ -565,7 +565,7 @@ function App() {
       webpLossless: false,
       psdIssues: issues,
     })
-    setAlbum({ paths: payload.path ? [payload.path] : [], index: payload.path ? 0 : -1 })
+    setAlbum((current) => albumFor(current, payload.path))
     if (payload.path) {
       const currentPath = payload.path
       const loadedDocument = documentIdRef.current
@@ -1140,7 +1140,7 @@ function App() {
       }
       imageRef.current = nextImage
       setImage(nextImage)
-      setAlbum({ paths: payload.path ? [payload.path] : [], index: payload.path ? 0 : -1 })
+      setAlbum((current) => albumFor(current, payload.path))
       if (payload.path) {
         const currentPath = payload.path
         const loadedDocument = documentIdRef.current

@@ -7,7 +7,7 @@ const path = require('node:path')
 
 const root = path.join(__dirname, '..')
 const { createWorkGuard } = require(path.join(root, 'src/simple/workGuard.ts'))
-const { albumIndexOf } = require(path.join(root, 'src/simple/album.ts'))
+const { albumFor, albumIndexOf } = require(path.join(root, 'src/simple/album.ts'))
 
 test('a job is refused its write after another document loaded', () => {
   let documentId = 1
@@ -32,6 +32,13 @@ test('cancelling aborts the job and frees the guard for the next document', () =
   second.assertCurrent()
   assert.equal(guard.end(second), true)
   assert.equal(guard.cancel(), false)
+})
+
+test('the folder list stays while it is read again, so Next works right after a picture opens', () => {
+  const paths = ['/p/a.jpg', '/p/b.jpg']
+  assert.deepEqual(albumFor({ paths }, '/p/b.jpg'), { paths, index: 1 })
+  assert.deepEqual(albumFor({ paths }, '/q/c.jpg'), { paths: ['/q/c.jpg'], index: 0 })
+  assert.deepEqual(albumFor({ paths }, null), { paths: [], index: -1 })
 })
 
 test('the album position prefers the exact name over one that differs only by case', () => {
