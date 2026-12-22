@@ -288,6 +288,8 @@ try {
   await settle()
 
   // ---- CALC-018: in-cell dropdowns ------------------------------------------------------------
+  // The menus and formatting live behind the Tools button.
+  await evaluate("(() => { const tools = document.querySelector('.tools-toggle'); if (tools && tools.getAttribute('aria-pressed') !== 'true') tools.click() })()")
   await check('a list cell shows its value as text, with the arrow only on the active cell', async () => {
     assert.equal(await evaluate("document.querySelectorAll('select.cell-dropdown').length"), 0, 'no native <select> pills')
     await goTo('A1')

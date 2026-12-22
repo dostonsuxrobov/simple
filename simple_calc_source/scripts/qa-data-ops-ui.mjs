@@ -306,15 +306,11 @@ async function chooseAlertButton(label) {
   await waitFor("!document.querySelector('[role=\"alertdialog\"]')", 'the alert to close')
   await settle()
 }
+/** Alt+Down on the selected cell opens its list; a click picks. */
 async function pickDropdown(address, option) {
-  const done = await evaluate(`(() => {
-    const select = [...document.querySelectorAll('[data-cell-address="${address}"] select.cell-dropdown')].find((item) => !item.inert)
-    if (!select) return false
-    select.value = ${JSON.stringify(option)}
-    select.dispatchEvent(new Event('change', { bubbles: true }))
-    return true
-  })()`)
-  assert.ok(done, `the dropdown in ${address}`)
+  await press('ArrowDown', ['alt'])
+  await waitFor("document.querySelector('[data-validation-dropdown]')", `the dropdown in ${address}`)
+  await clickSelector('[data-validation-dropdown] [data-option]', new Function('element', `return element.dataset.option === ${JSON.stringify(option)}`))
   await settle()
 }
 /** Data > Sort range A→Z. */
@@ -340,6 +336,8 @@ try {
   await waitFor("document.activeElement === document.querySelector('.sheet-viewport')", 'grid focus after open')
 
   // ---- Undo polish (CALC-004) -----------------------------------------------------------------
+  // The menus and formatting live behind the Tools button.
+  await evaluate("(() => { const tools = document.querySelector('.tools-toggle'); if (tools && tools.getAttribute('aria-pressed') !== 'true') tools.click() })()")
   await check('Undo brings the selection back to the change; Ctrl+Shift+Z redoes', async () => {
     await enter('V1', 'x')
     assert.equal((await cell('V1'))?.value, 'x')
@@ -431,8 +429,9 @@ try {
     assert.equal((await cell('N1'))?.value, 20, 'a pick from cells stores the cell value')
     assert.equal((await cell('N1'))?.numFmt, '$#,##0.00', 'with its number format')
     await settle()
-    assert.equal(await evaluate("[...document.querySelectorAll('[data-cell-address=\"N1\"] select.cell-dropdown')].find((item) => !item.inert)?.value"), '$20.00', 'the dropdown still shows the picked option')
-    assert.equal(await evaluate("[...document.querySelectorAll('[data-cell-address=\"N5\"] select.cell-dropdown')].find((item) => !item.inert)?.value"), '2')
+    const shown = (address) => evaluate(`document.querySelector('[data-cell-address="${address}"]').textContent.trim()`)
+    assert.equal(await shown('N1'), '$20.00', 'the cell still shows the picked option')
+    assert.equal(await shown('N5'), '2')
   })
 
   // ---- Sort Warning (CALC-001) ---------------------------------------------------------------

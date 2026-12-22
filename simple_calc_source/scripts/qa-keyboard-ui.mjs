@@ -268,6 +268,8 @@ try {
   await evaluate(`window.__calcQA.openPath(${JSON.stringify(fixturePath)})`)
   await waitFor("document.querySelector('.sheet-viewport') && window.__calcQA.workbook()?.sheets?.length === 2", 'the fixture workbook')
   await settle()
+  // The menus and formatting live behind the Tools button.
+  await evaluate("(() => { const tools = document.querySelector('.tools-toggle'); if (tools && tools.getAttribute('aria-pressed') !== 'true') tools.click() })()")
   await check('a file opens on its saved active cell', async () => {
     assert.equal(await activeAddress(), 'C7')
   })

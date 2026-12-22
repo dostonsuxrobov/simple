@@ -7781,7 +7781,8 @@ export default function App() {
   const closeSearch = useCallback(() => {
     setSearchOpen(false)
     setReplaceOpen(false)
-    window.requestAnimationFrame(() => document.querySelector<HTMLElement>('.sheet-viewport')?.focus({ preventScroll: true }))
+    // Only if nothing else took the keyboard meanwhile (F5 pressed right after Esc).
+    restoreGridFocusRef.current()
   }, [])
 
   const openReplace = useCallback(() => {
