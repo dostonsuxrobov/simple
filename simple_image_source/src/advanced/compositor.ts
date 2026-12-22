@@ -9,7 +9,8 @@
 //     device pixel and off when magnifying level 0 (crisp pixels, like Photoshop). Panning past the ring
 //     re-centres the window (the overlap is copied on the GPU) and refills the rest from a CPU LRU of
 //     composited tiles (LIMITS.compositeTileCacheTiles = 512 tiles, 128 MB).
-//   - Scheduler: requestAnimationFrame with an 8 ms compositing budget (LIMITS.frameBudgetMs): visible
+//   - Scheduler: requestAnimationFrame with an 8 ms compositing budget (LIMITS.frameBudgetMs; more for the
+//     visible tiles while setInteractive(true), so a slider drag shows whole pictures): visible
 //     tiles nearest the viewport centre first, then the ring; nothing off-screen. Stale work is dropped
 //     whenever the view changes because the work list is rebuilt every frame. Store changes invalidate
 //     composite tiles at every level; invalidated tiles keep showing their old pixels until replaced, and
@@ -52,6 +53,8 @@ type AnyCanvas = HTMLCanvasElement | OffscreenCanvas
 const TILE_BYTES = TILE_SIZE * TILE_SIZE * 4
 /** Fallback timer that keeps work going where requestAnimationFrame does not fire (hidden windows). */
 const FRAME_WATCHDOG_MS = 100
+/** Compositing time per frame for the visible tiles while a slider or a large layer is dragged. */
+const INTERACTIVE_BUDGET_MS = 32
 /** Work slice between yields of flatten() / renderToCanvas(). */
 const FLATTEN_SLICE_MS = 12
 /** A window more than this many times larger than it needs to be is rebuilt smaller. */
@@ -897,7 +900,9 @@ export function createCompositor(store: DocumentStore, options: CompositorOption
         for (const { tx, ty } of queue) {
           if (!inRange(win.range, tx, ty)) continue
           if (win.cells.get(tileKey(tx, ty)) === CELL_CURRENT) continue
-          if (work > 0 && now() - started >= budgetMs) {
+          // While dragging, one longer frame with the whole picture beats several short ones with parts of it.
+          const budget = interactive && inRange(visible, tx, ty) ? Math.max(budgetMs, INTERACTIVE_BUDGET_MS) : budgetMs
+          if (work > 0 && now() - started >= budget) {
             work = -1
             break
           }
