@@ -5,14 +5,15 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self'; style-src 'self'; script-src 'self'" />
     <title>simple</title>
+    <link rel="stylesheet" href="../shared/renderer/shadcn.css" />
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <header class="titlebar">
       <div class="drag-region"><img src="../build/icon.png" alt="" /><span>simple</span></div>
       <div class="window-controls">
-        <button id="minimize" aria-label="Minimize">—</button>
-        <button id="close" class="close" aria-label="Close">×</button>
+        <button id="minimize" aria-label="Minimize"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14" /></svg></button>
+        <button id="close" class="close" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg></button>
       </div>
     </header>
 
@@ -21,18 +22,20 @@
         <button id="open" class="primary">Open a file</button>
         <span>or drop files anywhere in this window</span>
         <div class="menu-anchor">
-          <button id="more" class="icon" aria-label="More" aria-haspopup="menu" aria-expanded="false">···</button>
+          <button id="more" class="icon" aria-label="More" title="More" aria-haspopup="menu" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5" /><circle cx="12" cy="12" r="1.5" /><circle cx="19" cy="12" r="1.5" /></svg></button>
           <div id="more-menu" role="menu" hidden>
             <button id="combine" role="menuitem">Combine files into one PDF…</button>
             <hr />
             <p>New</p>
             <button role="menuitem" data-mode="docs">Document</button>
             <button role="menuitem" data-mode="calc">Spreadsheet</button>
-            <hr />
-            <p>Windows file types</p>
-            <button id="register" role="menuitem">Add simple to "Open with"</button>
-            <button id="defaults" role="menuitem">Choose default apps…</button>
-            <button id="unregister" role="menuitem" class="muted">Remove from "Open with"</button>
+            <div id="windows-file-types" hidden>
+              <hr />
+              <p>Windows file types</p>
+              <button id="register" role="menuitem">Add simple to "Open with"</button>
+              <button id="defaults" role="menuitem">Choose default apps…</button>
+              <button id="unregister" role="menuitem" class="muted">Remove from "Open with"</button>
+            </div>
           </div>
         </div>
       </section>

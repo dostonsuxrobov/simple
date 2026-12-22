@@ -21,6 +21,8 @@ function runScript(script, args, timeoutMs = 180_000) {
   return new Promise((resolve) => {
     const env = { ...process.env }
     delete env.ELECTRON_RUN_AS_NODE
+    // These are plain Node scripts: with Electron as the test runner it must stay in Node mode.
+    if (process.versions.electron) env.ELECTRON_RUN_AS_NODE = '1'
     execFile(process.execPath, [path.join(ROOT, 'scripts', script), ...args], { cwd: ROOT, env, timeout: timeoutMs, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
       resolve({ code: error ? (typeof error.code === 'number' ? error.code : 1) : 0, stdout: String(stdout), stderr: String(stderr) })
     })

@@ -5,7 +5,8 @@
 
 const test = require('node:test')
 const assert = require('node:assert/strict')
-const fs = require('node:fs')
+// Under Electron, node:fs treats a file named app.asar as an archive; the code under test uses original-fs too.
+const fs = (() => { try { return require('original-fs') } catch { return require('node:fs') } })()
 const os = require('node:os')
 const path = require('node:path')
 const { pruneRuntimeCache } = require('../electron/runtime-cache.cjs')

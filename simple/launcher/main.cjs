@@ -39,7 +39,7 @@ function createWindow() {
     show: false,
     frame: false,
     title: 'simple',
-    backgroundColor: '#f3f3f1',
+    backgroundColor: '#ffffff',
     icon: path.join(__dirname, '..', 'build', 'icon.ico'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -67,9 +67,9 @@ function createWindow() {
 async function buildInfo() {
   try {
     const manifest = JSON.parse(await fs.readFile(path.join(__dirname, '..', 'modules', 'manifest.json'), 'utf8'))
-    return { version: app.getVersion(), packaged: app.isPackaged, manifest, extensions: EXTENSIONS_BY_MODE }
+    return { version: app.getVersion(), packaged: app.isPackaged, platform: process.platform, manifest, extensions: EXTENSIONS_BY_MODE }
   } catch {
-    return { version: app.getVersion(), packaged: app.isPackaged, manifest: null, extensions: EXTENSIONS_BY_MODE }
+    return { version: app.getVersion(), packaged: app.isPackaged, platform: process.platform, manifest: null, extensions: EXTENSIONS_BY_MODE }
   }
 }
 
@@ -164,7 +164,10 @@ function registerIpc() {
     return registerAssociations(path.resolve(portableExecutablePath()))
   })
   ipcMain.handle('launcher:unregister-file-types', unregisterAssociations)
-  ipcMain.handle('launcher:open-default-apps', () => shell.openExternal('ms-settings:defaultapps'))
+  ipcMain.handle('launcher:open-default-apps', () => {
+    if (process.platform !== 'win32') throw new Error('Choose default apps in your desktop settings.')
+    return shell.openExternal('ms-settings:defaultapps')
+  })
   ipcMain.on('window:minimize', (event) => BrowserWindow.fromWebContents(event.sender)?.minimize())
   ipcMain.on('window:close', (event) => BrowserWindow.fromWebContents(event.sender)?.close())
 }

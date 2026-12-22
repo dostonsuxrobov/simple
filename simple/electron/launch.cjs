@@ -30,9 +30,20 @@ function launchFailureMessage(error) {
     return `Simple couldn't start another window because ${name} was moved, renamed or deleted. Start Simple again from its new place.`
   }
   if (error && (error.code === 'EACCES' || error.code === 'EPERM')) {
-    return `Simple couldn't start another window because Windows blocked ${name}. Start Simple again, or check that it is allowed to run.`
+    return `Simple couldn't start another window because ${name} is not allowed to run. Start Simple again, or check its permissions.`
   }
   return `Simple couldn't start another window${error && error.code ? ` (${error.code})` : ''}. Try again.`
+}
+
+/** Set by the bootstrap in the shared process; see setInProcessOpener. */
+let inProcessOpener = null
+
+/**
+ * Lets the shared process open requests itself.
+ * @param {((args: string[]) => boolean) | null} opener true when it took the whole request
+ */
+function setInProcessOpener(opener) {
+  inProcessOpener = opener
 }
 
 /**
@@ -51,6 +62,9 @@ function launchFailureMessage(error) {
  * @throws {Error} code LAUNCH_FAILED (cause: the spawn error) when it could not start
  */
 function launchDetached(args, options = {}) {
+  // The shared process opens its own workspaces itself: starting another Simple only to
+  // pass the request back cost 0.25-0.6 s and a whole process start each time.
+  if (inProcessOpener && !options.spawn && inProcessOpener(args)) return Promise.resolve(process.pid)
   const command = portableExecutablePath()
   let launchArgs = launchArguments(args)
   let listFile = null
@@ -94,4 +108,4 @@ function launchDetached(args, options = {}) {
   })
 }
 
-module.exports = { launchDetached, launchFailureMessage, portableExecutablePath }
+module.exports = { launchDetached, launchFailureMessage, portableExecutablePath, setInProcessOpener }

@@ -961,7 +961,7 @@ test('toIoError maps errno codes by stage', () => {
   const serialize = core.toIoError(Object.assign(new Error('The chart could not be written.'), { code: 'SERIALIZE_FAILED', formatLabel: 'Excel workbook' }))
   assert.equal(serialize.reason, 'The chart could not be written.')
   assert.match(core.describeIoError(serialize).detail, /^The chart could not be written\. Your changes are still open\./)
-  const tooLarge = core.toIoResult(new core.IoError('TOO_LARGE', { context: 'open', path: 'C:\\x\\huge.pdf', limit: 2 * 1024 ** 3 }))
+  const tooLarge = core.toIoResult(new core.IoError('TOO_LARGE', { context: 'open', path: path.resolve('x', 'huge.pdf'), limit: 2 * 1024 ** 3 }))
   assert.equal(tooLarge.limit, '2 GB')
   assert.equal(core.describeIoError(tooLarge).message, '"huge.pdf" is larger than 2 GB, the most Simple can open.')
   assert.equal(at('UNKNOWN', 'replace'), 'FILE_UNAVAILABLE', 'the libuv "UNKNOWN" errno is a storage problem, not a code')
@@ -1073,7 +1073,7 @@ test('the manifest vendors every file safe-write needs into each workspace that 
 })
 
 test('messages and prompts fill their placeholders, with neutral wording when a value is missing', () => {
-  const locked = new core.IoError('LOCKED', { path: 'C:\\Work\\Budget.xlsx', technical: 'EBUSY open after 9 attempts' })
+  const locked = new core.IoError('LOCKED', { path: path.resolve('Work', 'Budget.xlsx'), technical: 'EBUSY open after 9 attempts' })
   assert.equal(locked.message, '"Budget.xlsx" is open in another program.')
   const prompt = core.describeIoError(locked)
   assert.deepEqual(prompt.buttons.map((button) => button.label), ['Try Again', 'Save As…', 'Cancel'])

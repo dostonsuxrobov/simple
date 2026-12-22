@@ -5,7 +5,7 @@ const path = require('node:path')
 const electron = require('electron')
 const { app, BrowserWindow, clipboard, Menu } = electron
 const { filterSecondInstanceArgv, keepOwnPaths, MODES, routeCommandLine } = require('./routing.cjs')
-const { launchDetached } = require('./launch.cjs')
+const { launchDetached, setInProcessOpener } = require('./launch.cjs')
 const { expandOpenLists } = require('./open-list.cjs')
 const { createHandOff } = require('./hand-off.cjs')
 const formats = require('../shared/electron/formats.cjs')
@@ -170,6 +170,17 @@ if (selfTest) {
       const openGroups = (groups, workingDirectory, flags = []) => {
         for (const [name, pathsForMode] of groups) host.open(name, pathsForMode, workingDirectory, flags).catch(() => {})
       }
+      // The start screen's requests for workspaces of this process (see launch.cjs).
+      setInProcessOpener((args) => {
+        const request = routeCommandLine(args)
+        const groups = [...request.groups].map(([name, pathsForMode]) => [name, pathsForMode.map((filePath) => path.resolve(filePath))])
+        if (!groups.length && request.mode !== 'launcher') groups.push([request.mode, []])
+        if (!groups.length || !groups.every(([name]) => isHosted(name))) return false
+        const files = groups.flatMap(([name, pathsForMode]) => pathsForMode.map((filePath) => ({ path: filePath, mode: name })))
+        if (files.length) require('./recent-files.cjs').recordRecent(stateRoot, files)
+        openGroups(groups, undefined, args.includes('--simple-new') ? ['--simple-new'] : [])
+        return true
+      })
       app.on('second-instance', (_event, _argv, workingDirectory, additionalData) => {
         const sent = additionalData && typeof additionalData === 'object' && additionalData.simpleHost ? additionalData.simpleHost.groups : null
         const groups = Array.isArray(sent)

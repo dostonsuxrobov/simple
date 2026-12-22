@@ -238,6 +238,9 @@ dropTarget.addEventListener('drop', (event) => {
 
 void window.simpleLauncher.info().then((info) => {
   document.documentElement.dataset.packaged = String(info.packaged)
+  // Registering file types and choosing defaults are Windows features; elsewhere the
+  // desktop's own settings (and the .desktop entry) do both.
+  $('#windows-file-types').hidden = info.platform !== 'win32'
 })
 
 // ---- Recent files and the More menu ----

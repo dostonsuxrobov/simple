@@ -128,8 +128,10 @@ test('write mode vendors byte-identical copies and one bridge block, then is ide
     }
     assert.equal(outside(text), outside(originals[name]), `${name} preload code outside the block must be kept.`)
     const block = text.slice(blocks[0].start, blocks[0].end)
-    assert.ok(block.startsWith(`${tree.manifest.preloadBlock.begin}\r\n${tree.manifest.header.replace('{source}', tree.manifest.preloadBlock.source)}\r\n`))
-    assert.ok(!/[^\r]\n/.test(block), 'The block must use the preload file\'s CRLF line endings.')
+    // A checkout has CRLF on Windows and LF elsewhere; the block follows its file.
+    const eol = originals[name].includes('\r\n') ? '\r\n' : '\n'
+    assert.ok(block.startsWith(`${tree.manifest.preloadBlock.begin}${eol}${tree.manifest.header.replace('{source}', tree.manifest.preloadBlock.source)}${eol}`))
+    assert.equal(/\r\n/.test(block) && !/[^\r]\n/.test(block), eol === '\r\n', 'The block must use the line endings of the preload file.')
   }
   assert.ok(!fs.existsSync(vendoredPath(tree, 'video', 'electron', 'office-engine.cjs')))
   assert.ok(!fs.existsSync(path.join(tree.targetRoot, tree.manifest.workspaces.video.folder, 'src')))
@@ -169,7 +171,7 @@ test('a duplicated preload block fails the check, and write mode keeps exactly o
   const { blocks } = findBridgeBlocks(text)
   const block = text.slice(blocks[0].start, blocks[0].end)
   const original = text.slice(0, blocks[0].start)
-  fs.writeFileSync(preload, `${text}\r\n${block}`)
+  fs.writeFileSync(preload, `${text}${text.includes('\r\n') ? '\r\n' : '\n'}${block}`)
 
   const result = syncShared({ ...tree.options, check: true })
   assert.equal(result.ok, false)
@@ -187,7 +189,7 @@ test('an edited bridge block is detected and replaced in place', (t) => {
   syncShared(tree.options)
   const preload = preloadPath(tree, 'image')
   const good = fs.readFileSync(preload, 'utf8')
-  fs.writeFileSync(preload, good.replace("'use strict'\r\n// stub", "'use strict'\r\nconsole.log('patched')\r\n// stub"))
+  fs.writeFileSync(preload, good.replace(/'use strict'(\r?\n)\/\/ stub/, "'use strict'$1console.log('patched')$1// stub"))
   const result = syncShared({ ...tree.options, check: true })
   assert.match(result.message, /simple_image_source \(electron\/preload\.cjs: bridge block differs/)
   syncShared(tree.options)

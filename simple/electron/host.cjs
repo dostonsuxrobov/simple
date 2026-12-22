@@ -325,6 +325,7 @@ function createHost({ appRoot, stateRoot, onOpenFailure = null, log = (text) => 
   function installRequireHook() {
     if (hookInstalled) return
     hookInstalled = true
+    watchExitListeners()
     const load = Module._load
     Module._load = function simpleHostLoad(request, parent, ...rest) {
       if (request === 'electron' && parent && parent.filename) {
@@ -370,11 +371,66 @@ function createHost({ appRoot, stateRoot, onOpenFailure = null, log = (text) => 
     else quitScope(scope)
   }
 
+  // ---- What a workspace leaves on the shared `process` object ----
+  //
+  // Bundled libraries patch the process they load into: graceful-fs (inside ExcelJS) wraps
+  // process.cwd and process.chdir, and tmp adds an 'exit' listener. A workspace is loaded
+  // again each time it opens, so without this every load wrapped the previous wrapper and
+  // kept a whole copy of that workspace's code alive (measured: Spreadsheets held 167 MB
+  // after 12 openings instead of 69 MB).
+  const processFunctions = { cwd: process.cwd, chdir: process.chdir }
+  /** 'exit' listeners added by a workspace's code: listener -> workspace. */
+  const exitListeners = new Map()
+
+  function restoreProcess() {
+    for (const [name, original] of Object.entries(processFunctions)) {
+      if (process[name] !== original) process[name] = original
+    }
+  }
+
+  /** The workspace whose code is running (the nearest one on the stack), or null. */
+  function callingMode() {
+    const stack = String(new Error().stack)
+    const root = path.join(appRoot, 'modules') + path.sep
+    const at = stack.indexOf(root)
+    return at === -1 ? null : stack.slice(at + root.length).split(/[\\/]/, 1)[0]
+  }
+
+  function watchExitListeners() {
+    process.on('newListener', (name, listener) => {
+      if (name !== 'exit') return
+      const scope = scopes.get(callingMode())
+      if (scope) exitListeners.set(listener, scope)
+    })
+  }
+
+  /** Runs and drops the 'exit' listeners of a workspace that ends: for it, this is the exit. */
+  function releaseExitListeners(scope) {
+    for (const [listener, owner] of exitListeners) {
+      if (owner !== scope) continue
+      exitListeners.delete(listener)
+      if (!process.listeners('exit').includes(listener)) continue
+      process.removeListener('exit', listener)
+      try { listener.call(process, 0) } catch (error) { log(`${scope.mode}: an 'exit' listener failed: ${error && error.stack}\n`) }
+    }
+  }
+
+  /** Forgets a workspace's modules, also as children of the modules that required them. */
+  function forgetModules(folders) {
+    const gone = (file) => typeof file === 'string' && folders.some((folder) => inside(folder, file))
+    for (const file of Object.keys(require.cache)) if (gone(file)) delete require.cache[file]
+    for (const loaded of [module, ...Object.values(require.cache)]) {
+      if (loaded?.children?.some((child) => gone(child.filename))) loaded.children = loaded.children.filter((child) => !gone(child.filename))
+    }
+  }
+
   function endScope(scope) {
     if (scope.ended) return
     scope.ended = true
     raise(scope, 'will-quit')
     raise(scope, 'quit', 0)
+    releaseExitListeners(scope)
+    restoreProcess()
     for (const [name, listener] of scope.appListeners) app.removeListener(name, listener)
     for (const scheme of scope.schemes) { try { scope.session.protocol.unhandle(scheme) } catch {} }
     scope.handlers.clear()
@@ -383,10 +439,7 @@ function createHost({ appRoot, stateRoot, onOpenFailure = null, log = (text) => 
     scope.markStarted()
     if (scopes.get(scope.mode) === scope) scopes.delete(scope.mode)
     // Forget the workspace's code, so the next start runs it from the top.
-    const folders = foldersFor(scope.mode)
-    for (const file of Object.keys(require.cache)) {
-      if (folders.some((folder) => inside(folder, file))) delete require.cache[file]
-    }
+    forgetModules(foldersFor(scope.mode))
     quitWhenEmpty()
   }
 
@@ -404,6 +457,7 @@ function createHost({ appRoot, stateRoot, onOpenFailure = null, log = (text) => 
     try {
       if (process.env.SIMPLE_HOST_DEBUG) log(`host: starting ${mode} from ${entryFor(mode)} with ${paths.length} path(s)\n`)
       require(entryFor(mode))
+      restoreProcess()
       if (process.env.SIMPLE_HOST_DEBUG) log(`host: loaded ${mode}\n`)
     } catch (error) {
       log(`Could not start ${mode}: ${error && error.stack}\n`)
