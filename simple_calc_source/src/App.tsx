@@ -4914,13 +4914,16 @@ export default function App() {
       const { workbook: recovered, details, recovery } = restored
       const name = entry.title || recovered.name || 'Untitled.xlsx'
       documentId = recovery.documentId
-      const { path } = await window.simpleCalc.restoreWorkbook({
+      const { path, packageLost } = await window.simpleCalc.restoreWorkbook({
         documentId,
         name,
         sourceFormat: details.sourceFormat,
         dialect: recovered.metadata?.dialect,
       })
-      applyPayload({ documentId, path, name, sourceFormat: details.sourceFormat, requiresSaveAs: !path, workbook: recovered, warnings: details.warnings })
+      const warnings = packageLost
+        ? [...details.warnings, 'The original file’s own data could not be kept with this recovery copy. The cells, formulas and formatting are restored; charts, pictures and other parts that only the original holds may be missing when you save. Save to a new file to keep the original.']
+        : details.warnings
+      applyPayload({ documentId, path, name, sourceFormat: details.sourceFormat, requiresSaveAs: packageLost || !path, workbook: recovered, warnings })
       // It goes on under the copy it came from. Nothing of it is in the file yet, so no
       // undo step leads back to a saved state.
       recoveryRef.current?.dispose()
@@ -4931,7 +4934,7 @@ export default function App() {
       if (details.selection) setSelection(details.selection)
       setRecoveries((current) => current.filter((item) => item.id !== entry.id))
       setRecoveryDialogOpen(false)
-      setToast(`Restored ${name}. Save it to keep the changes.`)
+      setToast(packageLost ? `Restored ${name} without the original file’s own data. Save it as a new file.` : `Restored ${name}. Save it to keep the changes.`)
     } catch (error) {
       setToast(errorMessage(error))
     } finally {

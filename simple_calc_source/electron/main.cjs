@@ -382,6 +382,7 @@ function registerIpc() {
       }
     }
     const mergeBase = recoveryBases.takeBase(input.documentId)
+    const packageLost = recoveryBases.lostBase(input.documentId)
     releaseReplacedDocuments(event)
     documentStore(event).set(input.documentId, {
       path: filePath,
@@ -391,7 +392,7 @@ function registerIpc() {
       mergeBase,
       dialect: input.dialect && typeof input.dialect === 'object' ? input.dialect : null,
     })
-    return { documentId: input.documentId, path: filePath }
+    return { documentId: input.documentId, path: filePath, ...(packageLost ? { packageLost } : {}) }
   })
 
   // What this machine can write: without the local document engine, XLS/ODS saves of edited

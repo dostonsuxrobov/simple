@@ -35,15 +35,17 @@ function sheet(id, rows, columns = 4) {
 const model = (...sheets) => ({ name: 'Budget.xlsx', activeSheetId: sheets[0].id, sheets, definedNames: [], metadata: { dialect: { delimiter: ';' } } })
 
 /** The bridge main would offer, over one store. `token` stands for one run of the app. */
-function bridge(directory, token, bases = new Map()) {
+function bridge(directory, token, bases = new Map(), options) {
   const store = stores.createRecoveryStore({ root: directory, processToken: token })
-  const wrapped = recoveryStoresWithBase({ recoveryStore: () => store }, (documentId) => bases.get(documentId) || null)
+  const wrapped = recoveryStoresWithBase({ recoveryStore: () => store }, (documentId) => bases.get(documentId) || null, options)
   const recovery = wrapped.stores.recoveryStore()
   const writes = []
   return {
     store,
     writes,
     takeBase: wrapped.takeBase,
+    lostBase: wrapped.lostBase,
+    recovery,
     io: {
       module: 'calc',
       recovery: {
@@ -178,6 +180,42 @@ test('after a crash the copy is offered, restored with its original package, and
   await tick(600)
   assert.equal((await after.store.list({ includeLive: true, markOffered: false })).length, 0)
   restored.recovery.dispose()
+})
+
+test('a large original package is kept once beside the copy; one that is lost is reported', async () => {
+  const directory = path.join(temporary, 'large')
+  const documentId = randomUUID()
+  const base = Buffer.alloc(5000, 'original package ')
+  const options = { maxPartBytes: 1000 }
+  const { recovery, store } = bridge(directory, 'run-1', new Map([[documentId, base]]), options)
+  const file = path.join(directory, documentId, BASE_PART)
+  const snapshot = (revision) => ({ docId: documentId, revision, parts: [{ name: 'workbook.json', data: `{"revision":${revision}}` }] })
+  assert.equal((await recovery.write(snapshot(1))).ok, true)
+  const written = fs.statSync(file)
+  assert.equal((await recovery.write(snapshot(2))).ok, true)
+  assert.equal(fs.statSync(file).ino, written.ino, 'the package is not written again')
+
+  const next = bridge(directory, 'run-2', new Map(), options)
+  assert.equal((await next.recovery.list()).length, 1)
+  assert.deepEqual((await next.recovery.read(documentId)).parts.map((part) => part.name), ['workbook.json'])
+  assert.equal(next.lostBase(documentId), false)
+  assert.deepEqual(next.takeBase(documentId), base)
+
+  for (const damage of [() => fs.writeFileSync(file, Buffer.alloc(5000, 'x')), () => fs.rmSync(file)]) {
+    damage()
+    assert.equal((await next.recovery.read(documentId)).ok, true, 'the cells still restore')
+    assert.equal(next.takeBase(documentId), null)
+    assert.equal(next.lostBase(documentId), true)
+  }
+
+  // A copy of edits that were saved meanwhile is dropped, and its package with it.
+  assert.equal((await recovery.write(snapshot(3))).ok, true)
+  assert.deepEqual(fs.readFileSync(file), base, 'written again after it went missing')
+  await store.discard(documentId, 5)
+  assert.equal((await recovery.write(snapshot(4))).dropped, 'discarded')
+  assert.equal(fs.existsSync(path.join(directory, documentId)), false)
+  assert.equal((await recovery.write(snapshot(6))).ok, true)
+  assert.deepEqual(fs.readFileSync(file), base)
 })
 
 test('a damaged copy is refused', async () => {
