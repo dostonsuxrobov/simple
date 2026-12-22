@@ -1342,6 +1342,7 @@ textarea:focus-visible {
 }
 
 .pdf-form-checkbox {
+  margin: 0;
   accent-color: var(--foreground);
 }
 

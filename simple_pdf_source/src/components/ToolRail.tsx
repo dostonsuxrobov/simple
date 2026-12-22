@@ -11,7 +11,7 @@ export type RailAction = ToolGroup | 'organize' | 'export' | 'combine' | 'protec
 export const GROUP_TOOLS: Record<ToolGroup, ToolMode[]> = {
   edit: ['edit', 'addText', 'link', 'crop'],
   comment: ['select', 'note', 'highlight', 'underline', 'strikeout', 'draw', 'rectangle', 'stamp'],
-  sign: ['sign', 'addText'],
+  sign: ['select', 'sign', 'addText'],
   redact: ['redact', 'redactText'],
   measure: ['measureDistance', 'measureArea'],
 }

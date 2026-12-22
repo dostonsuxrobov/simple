@@ -52,6 +52,7 @@ import {
   selectionClientRectsWithin,
   selectedTextSliceWithinSpan,
 } from '../lib/textSelection'
+import { turnedBox } from '../lib/turnedBox'
 import { clamp, cx } from '../lib/utils'
 
 interface ViewerRect {
@@ -287,6 +288,8 @@ interface PdfWidgetAnnotation {
   id: string
   fieldName: string
   fieldType?: string
+  /** The field's own turn, counterclockwise. */
+  rotation?: number
   fieldValue?: unknown
   fieldFlags?: number
   alternativeText?: string
@@ -2147,6 +2150,7 @@ export const PdfPage = memo(function PdfPage({
     const readOnly = Boolean(annotation.readOnly)
     const flags = Number(annotation.fieldFlags) || 0
     const label = annotation.alternativeText || name
+    box = turnedBox(box, displayRotation - (Number(annotation.rotation) || 0))
     const common = {
       'data-form-field': name,
       'aria-label': label,
