@@ -18,7 +18,7 @@ export const EXPECTED_COLORS = {
   iconGreen: '#2F9E44',
   sparklineGroup: '#376092',
   sparklineFormula: '#1A73E8',
-  checkbox: '#476B57',
+  checkbox: '#171717',
   negativeRed: '#FF0000',
 }
 

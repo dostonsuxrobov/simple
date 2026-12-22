@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import type { ChangeEvent, CSSProperties, DragEvent, KeyboardEvent, MouseEvent, MutableRefObject, PointerEvent as ReactPointerEvent, RefObject, SyntheticEvent as ReactSyntheticEvent } from 'react'
 import { applyPatches, enablePatches, produceWithPatches, setAutoFreeze } from 'immer'
 import type { Patch } from 'immer'
@@ -3353,7 +3354,7 @@ function SpreadsheetGrid({
 
   const renderSelection = (pane: CellPane) => selectionPanes.includes(pane) ? (
         <div
-          className={`selection-outline${pane === 'body' ? ' in-body-pane' : ''}`}
+          className={`selection-outline${pane === 'body' ? ' in-body-pane' : ''}${bounds === selectedMerge || (bounds.left === bounds.right && bounds.top === bounds.bottom) ? ' is-single-cell' : ''}`}
           data-selection-pane={pane}
           style={{ left: selectionLeft + (pane === 'body' ? HEADER_WIDTH : 0), top: selectionTop + (pane === 'body' ? HEADER_HEIGHT : 0), width: selectionWidth, height: selectionHeight }}
           aria-hidden="true"
@@ -3423,7 +3424,7 @@ function SpreadsheetGrid({
         <div
           className="active-cell-frame"
           data-active-cell={addressOf({ row: activeCellBounds.top, col: activeCellBounds.left })}
-          style={{ ...overlayRect(activeCellBounds, pane), position: 'absolute', pointerEvents: 'none', zIndex: 7, boxShadow: 'inset 0 0 0 1px var(--accent)' }}
+          style={{ ...overlayRect(activeCellBounds, pane), position: 'absolute', pointerEvents: 'none', zIndex: 7, boxShadow: 'inset 0 0 0 1px var(--selection-border)' }}
           aria-hidden="true"
         />
       )}
@@ -4244,6 +4245,13 @@ export default function App() {
   const [toolsOpen, setToolsOpen] = useState(false)
   const [textPrompt, setTextPrompt] = useState<TextPromptState | null>(null)
   const [nameBoxDraft, setNameBoxDraft] = useState<string | null>(null)
+  /** Go To (F5, Ctrl+G): the name box, shown first when the formula bar is hidden. */
+  const focusNameBox = useCallback(() => {
+    flushSync(() => setShowFormulaBar(true))
+    const nameBox = document.querySelector<HTMLInputElement>('.name-box')
+    nameBox?.focus()
+    nameBox?.select()
+  }, [])
   const [nameBoxInvalid, setNameBoxInvalid] = useState(false)
   const [statsSelection, setStatsSelection] = useState(selection)
   const [formulaInput, setFormulaInput] = useState<'cell' | 'bar' | null>(null)
@@ -8770,9 +8778,7 @@ export default function App() {
     }
     if ((event.key === 'F5' || (control && event.key.toLocaleLowerCase() === 'g')) && !event.shiftKey) {
       event.preventDefault()
-      const nameBox = document.querySelector<HTMLInputElement>('.name-box')
-      nameBox?.focus()
-      nameBox?.select()
+      focusNameBox()
       return
     }
     if (event.key === 'Home' && !control) {
@@ -8870,6 +8876,8 @@ export default function App() {
       if (event.shiftKey && event.key === 'F2' && !typing) { event.preventDefault(); void editAnnotation('note'); return }
       if (event.shiftKey && event.key === 'F11' && !typing) { event.preventDefault(); addSheet(); return }
       if (control && event.key === 'F3') { event.preventDefault(); setNameManagerOpen(true); return }
+      // Go To also from a toolbar button or a tab (the grid handles its own F5).
+      if (event.key === 'F5' && !control && !event.shiftKey && !event.altKey && !typing && !event.defaultPrevented) { event.preventDefault(); focusNameBox(); return }
       if (control && event.shiftKey && event.key.toLocaleLowerCase() === 'l' && !typing) { event.preventDefault(); toggleFilterRef.current(); return }
       if (event.altKey && event.key === 'F5' && !typing) { event.preventDefault(); refreshPivotsRef.current(control); return }
       if (control && !event.shiftKey && !event.altKey && ['t', 'l'].includes(event.key.toLocaleLowerCase()) && !typing) { event.preventDefault(); openCreateTableRef.current(); return }
@@ -9236,11 +9244,7 @@ export default function App() {
         { id: 'edit-replace', label: 'Find and replace', shortcut: 'Ctrl+H', icon: <Replace size={13} />, action: openReplace },
         {
           id: 'edit-go-to', label: 'Go to…', shortcut: 'Ctrl+G', action: () => {
-            window.requestAnimationFrame(() => {
-              const nameBox = document.querySelector<HTMLInputElement>('.name-box')
-              nameBox?.focus()
-              nameBox?.select()
-            })
+            window.requestAnimationFrame(focusNameBox)
           },
         },
       ],

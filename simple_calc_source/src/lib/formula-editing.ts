@@ -46,7 +46,7 @@ export interface FormulaReference {
   spill?: boolean
 }
 
-export const REFERENCE_COLORS = ['#1f6fd1', '#c0392b', '#7d3cb5', '#1e8449', '#b9770e', '#a93270', '#117a8b', '#6e4b2a']
+export const REFERENCE_COLORS = ['#1f6fd1', '#c0392b', '#7d3cb5', '#525252', '#b9770e', '#a93270', '#27348b', '#6e4b2a']
 
 const MAX_ROWS = 1_048_576
 const MAX_COLUMNS = 16_384
@@ -375,10 +375,9 @@ export function toggleAbsoluteReference(text: string, caret: number, selectionEn
 /** Colour class for a token in the highlighted editor layer. */
 export function tokenColor(token: EditorToken, references: ColoredReference[]): string | undefined {
   if (token.kind === 'reference') return references.find((reference) => reference.start === token.start)?.color
-  if (token.kind === 'string') return '#1c7a3c'
-  if (token.kind === 'number' || token.kind === 'boolean') return '#1d5fa8'
+  // Only references are coloured, to match their outlines in the grid.
+  if (token.kind === 'string') return '#666666'
   if (token.kind === 'error') return '#b3261e'
-  if (token.kind === 'function') return '#222421'
   return undefined
 }
 

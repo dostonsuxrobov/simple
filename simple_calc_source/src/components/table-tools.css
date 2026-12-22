@@ -6,8 +6,8 @@
 
 .table-style-group h4 {
   margin: 0 0 5px;
-  color: var(--muted, #6f746c);
-  font-size: 10.5px;
+  color: var(--muted-foreground);
+  font-size: 11px;
   font-weight: 650;
   letter-spacing: 0.02em;
   text-transform: uppercase;
@@ -22,19 +22,19 @@
 .table-style-option {
   aspect-ratio: 60 / 42;
   padding: 3px;
-  border: 1px solid var(--line, #e2e4de);
-  border-radius: 5px;
-  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--background);
   cursor: pointer;
 }
 
 .table-style-option:hover {
-  border-color: var(--accent, #476b57);
+  border-color: var(--primary);
 }
 
 .table-style-option.is-active {
-  border-color: var(--accent, #476b57);
-  box-shadow: 0 0 0 2px var(--accent-faint, rgba(71, 107, 87, 0.22));
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--selection);
 }
 
 .table-style-preview {
@@ -57,7 +57,7 @@
 }
 
 .create-table-label {
-  color: #3b3e39;
+  color: var(--foreground);
   font-size: 11px;
   font-weight: 600;
 }
@@ -90,7 +90,7 @@
   min-width: 0;
   min-height: 0;
   display: grid;
-  background: #f6f7f4;
+  background: var(--secondary);
 }
 
 .sheet-outline-frame > .sheet-viewport {
@@ -103,8 +103,8 @@
 .outline-corner {
   grid-row: 1;
   grid-column: 1;
-  border-right: 1px solid var(--line, #e2e4de);
-  border-bottom: 1px solid var(--line, #e2e4de);
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
 }
 
 .outline-strip {
@@ -116,13 +116,13 @@
 .outline-strip.is-rows {
   grid-row: 2;
   grid-column: 1;
-  border-right: 1px solid var(--line, #e2e4de);
+  border-right: 1px solid var(--border);
 }
 
 .outline-strip.is-columns {
   grid-row: 1;
   grid-column: 2;
-  border-bottom: 1px solid var(--line, #e2e4de);
+  border-bottom: 1px solid var(--border);
 }
 
 .outline-layer {
@@ -139,7 +139,7 @@
 
 .outline-line {
   position: absolute;
-  background: #8b9087;
+  background: var(--primary);
   pointer-events: none;
 }
 
@@ -149,10 +149,10 @@
   display: grid;
   place-items: center;
   padding: 0;
-  border: 1px solid #8b9087;
+  border: 1px solid var(--primary);
   border-radius: 2px;
-  color: #3f433d;
-  background: #fff;
+  color: var(--foreground);
+  background: var(--background);
   font: 600 10px/1 "Segoe UI", sans-serif;
   cursor: pointer;
 }
@@ -165,14 +165,14 @@
 .outline-level {
   width: 13px;
   height: 13px;
-  font-size: 9px;
+  font-size: 11px;
 }
 
 .outline-toggle:hover,
 .outline-level:hover {
-  border-color: var(--accent, #476b57);
-  color: var(--accent, #476b57);
-  background: var(--accent-soft, #e9f0eb);
+  border-color: var(--primary);
+  color: var(--primary);
+  background: var(--accent);
 }
 
 /* Pivot table editor ---------------------------------------------------------------------------- */
@@ -206,9 +206,9 @@
 .pivot-move {
   height: 24px;
   padding: 0 4px;
-  border: 1px solid var(--line-strong, #d3d6ce);
-  border-radius: 5px;
-  background: #fff;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--background);
   font-size: 11px;
 }
 
@@ -226,9 +226,9 @@
   flex-direction: column;
   gap: 5px;
   padding: 7px 8px;
-  border: 1px solid var(--line, #e2e4de);
-  border-radius: 7px;
-  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--background);
 }
 
 .pivot-card-head {
@@ -260,14 +260,14 @@
 }
 
 .pivot-filter-status {
-  color: var(--muted, #6f746c);
-  font-size: 10.5px;
+  color: var(--muted-foreground);
+  font-size: 11px;
 }
 
 .pivot-link {
   padding: 0;
   border: 0;
-  color: var(--accent, #476b57);
+  color: var(--primary);
   background: none;
   font-size: 11px;
   cursor: pointer;
@@ -282,8 +282,8 @@
 .pivot-filter-search {
   height: 26px;
   padding: 0 7px;
-  border: 1px solid var(--line-strong, #d3d6ce);
-  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
   font-size: 11px;
 }
 
@@ -302,7 +302,7 @@
 
 .pivot-filter-list .chart-toggle small {
   margin-left: auto;
-  color: var(--muted, #6f746c);
+  color: var(--muted-foreground);
 }
 
 .workspace-body > .pivot-editor {
@@ -338,7 +338,7 @@
 
 .sheet-tab-lock {
   margin-right: 4px;
-  color: #8a8e86;
+  color: var(--muted-foreground);
   vertical-align: -1px;
 }
 

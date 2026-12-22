@@ -125,7 +125,7 @@ async function drive() {
     assert.equal(await js("document.querySelector('[role=\"listbox\"]').getAttribute('aria-multiselectable')"), 'true')
     assert.deepEqual(await js("[...document.querySelectorAll('[role=\"option\"]')].map((item) => item.getAttribute('aria-checked'))"), ['true', 'false', 'false'], 'the current pick is ticked')
     assert.equal(await js("getComputedStyle(document.querySelector('[data-option=\"Done\"] .validation-chip')).backgroundColor"), 'rgb(183, 225, 205)', 'options wear their colours')
-    assert.equal(await js("getComputedStyle(document.querySelector('[data-option=\"Open\"] .validation-chip')).backgroundColor"), 'rgb(232, 234, 229)', 'an option without a colour is a grey chip')
+    assert.equal(await js("getComputedStyle(document.querySelector('[data-option=\"Open\"] .validation-chip')).backgroundColor"), 'oklch(0.955 0 0)', 'an option without a colour is a grey chip')
     await press('[data-option="Done"]')
     await press('[data-option="Open"]')
     assert.deepEqual(await js("[...document.querySelectorAll('[role=\"option\"]')].map((item) => item.getAttribute('aria-checked'))"), ['false', 'false', 'true'], 'clicks toggle')

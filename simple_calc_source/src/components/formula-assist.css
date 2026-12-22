@@ -5,13 +5,13 @@
   max-width: calc(100vw - 8px);
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--line-strong);
-  border-radius: 8px;
-  background: var(--paper);
-  box-shadow: 0 10px 30px rgba(36, 39, 34, 0.16);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--background);
+  box-shadow: 0 10px 30px rgb(0 0 0 / 0.16);
   overflow: hidden;
   font-size: 12px;
-  color: var(--ink);
+  color: var(--foreground);
   user-select: none;
 }
 
@@ -31,43 +31,43 @@
   gap: 8px;
   height: 28px;
   padding: 0 8px;
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
 }
 
 .fa-item.is-active {
-  background: var(--accent-soft);
+  background: var(--accent);
 }
 
 .fa-icon {
   display: inline-flex;
-  color: var(--muted);
+  color: var(--muted-foreground);
 }
 
 .fa-item.is-active .fa-icon {
-  color: var(--accent);
+  color: var(--primary);
 }
 
 .fa-label {
-  font-family: Consolas, "Cascadia Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
   letter-spacing: 0.01em;
 }
 
 .fa-detail {
   padding: 8px 12px 9px;
-  border-top: 1px solid var(--line);
-  background: var(--panel);
+  border-top: 1px solid var(--border);
+  background: var(--background);
 }
 
 .fa-detail p {
   margin: 0 0 4px;
   line-height: 1.4;
-  color: var(--ink);
+  color: var(--foreground);
 }
 
 .fa-hint {
-  color: var(--muted);
+  color: var(--muted-foreground);
   font-size: 11px;
 }
 
@@ -76,7 +76,7 @@
 }
 
 .fa-signature-line {
-  font-family: Consolas, "Cascadia Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.5;
   word-break: break-word;
@@ -84,21 +84,21 @@
 
 .fa-arg.is-active {
   font-weight: 700;
-  color: var(--accent);
+  color: var(--primary);
   text-decoration: underline;
   text-underline-offset: 2px;
 }
 
 .fa-signature-help {
   margin: 6px 0 0;
-  color: var(--muted);
+  color: var(--muted-foreground);
   line-height: 1.4;
 }
 
 .fa-signature-help span {
   font-weight: 600;
-  color: var(--ink);
-  font-family: Consolas, "Cascadia Mono", monospace;
+  color: var(--foreground);
+  font-family: var(--font-mono);
 }
 
 .fa-highlight {
@@ -106,7 +106,7 @@
   pointer-events: none;
   white-space: pre;
   overflow: hidden;
-  color: var(--ink);
+  color: var(--foreground);
 }
 
 .formula-input-shell {
@@ -123,11 +123,11 @@
 .is-formula-draft {
   color: transparent !important;
   -webkit-text-fill-color: transparent;
-  caret-color: var(--ink);
+  caret-color: var(--foreground);
 }
 
 .is-formula-draft::selection {
-  background: rgba(71, 107, 87, 0.28);
+  background: oklch(0.145 0 0 / 0.28);
   -webkit-text-fill-color: transparent;
 }
 
@@ -156,7 +156,7 @@
   pointer-events: none;
   z-index: 5;
   box-sizing: border-box;
-  border: 1px solid #1f6fd1;
+  border: 1px solid var(--foreground);
 }
 
 .cell-editor.fa-highlight-layer {
@@ -190,22 +190,22 @@
   align-items: center;
   gap: 4px;
   padding: 0 7px;
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   background: transparent;
-  color: #5d625a;
+  color: var(--muted-foreground);
   font-size: 11px;
   cursor: pointer;
   white-space: nowrap;
 }
 
 .status-stat strong {
-  color: #31523e;
+  color: var(--foreground);
   font-weight: 650;
   font-variant-numeric: tabular-nums;
 }
 
 .status-stat:hover {
-  background: #eceee8;
+  background: var(--accent);
 }
 
 .cell-cf-icon {
@@ -219,23 +219,23 @@
   display: grid;
   place-items: center;
   padding: 0;
-  border: 1px solid #c9cdc4;
-  border-radius: 4px;
-  background: linear-gradient(#ffffff, #f1f3ee);
-  color: #4f5a52;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: linear-gradient(var(--background), var(--accent));
+  color: var(--foreground);
   cursor: pointer;
-  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.05);
+  box-shadow: 0 1px 1px rgb(0 0 0 / 0.05);
 }
 
 .filter-button:hover {
-  border-color: var(--accent);
-  color: var(--accent);
+  border-color: var(--primary);
+  color: var(--primary);
 }
 
 .filter-button.is-active {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent);
+  border-color: var(--primary);
+  background: var(--accent);
+  color: var(--primary);
 }
 
 .invalid-circle {
@@ -243,7 +243,7 @@
   z-index: 7;
   pointer-events: none;
   box-sizing: border-box;
-  border: 2px solid #d62728;
+  border: 2px solid var(--destructive);
   border-radius: 50%;
   margin: -2px -4px;
   padding: 2px 4px;
@@ -258,11 +258,11 @@
   flex-direction: column;
   gap: 3px;
   padding: 7px 10px;
-  border: 1px solid #d8c98a;
-  border-radius: 6px;
-  background: #fffbe6;
-  color: #3d3a2a;
-  box-shadow: 0 6px 18px rgba(36, 39, 34, 0.14);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--popover);
+  color: var(--foreground);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 0.14);
   font-size: 12px;
   line-height: 1.35;
   pointer-events: none;
@@ -276,10 +276,10 @@
 .alert-card {
   width: min(430px, calc(100vw - 32px));
   padding: 18px 18px 14px;
-  border: 1px solid var(--line-strong);
-  border-radius: 12px;
-  background: var(--paper);
-  box-shadow: var(--shadow);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xl);
+  background: var(--background);
+  box-shadow: var(--shadow-lg);
 }
 
 .alert-body {
@@ -295,22 +295,22 @@
 
 .alert-body p {
   margin: 0;
-  color: var(--ink);
-  font-size: 12.5px;
+  color: var(--foreground);
+  font-size: 13px;
   line-height: 1.45;
   white-space: pre-wrap;
 }
 
-.alert-card.tone-stop .alert-icon { color: #c0392b; }
-.alert-card.tone-warning .alert-icon { color: #b9770e; }
-.alert-card.tone-information .alert-icon { color: #1f6fd1; }
+.alert-card.tone-stop .alert-icon { color: var(--destructive); }
+.alert-card.tone-warning .alert-icon { color: var(--warning); }
+.alert-card.tone-information .alert-icon { color: var(--foreground); }
 
 .cut-marquee {
   position: absolute;
   z-index: 8;
   pointer-events: none;
   box-sizing: border-box;
-  border: 2px dashed var(--accent);
+  border: 2px dashed var(--primary);
   /* A short pulse shows what was copied; the dashes then stay still, so an idle sheet paints nothing. */
   animation: cut-marquee 0.45s ease-in-out 2;
 }

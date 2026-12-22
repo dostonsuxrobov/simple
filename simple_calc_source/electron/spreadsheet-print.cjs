@@ -407,7 +407,7 @@ function borderDeclaration(side, themeColors) {
     double: '3px double', slantDashDot: '2px dashed',
   }
   const declaration = styles[side.style] || '1px solid'
-  return `${declaration} ${colorToCss(side.color, themeColors) || '#5f6361'}`
+  return `${declaration} ${colorToCss(side.color, themeColors) || '#616161'}`
 }
 
 function cellStyle(cell, themeColors, valueType) {
@@ -1025,8 +1025,8 @@ function sheetVisualsFor(input, sheet, icons, budget) {
 /** A printed checkbox, drawn like the grid's checkbox control. */
 function checkboxSvg(checked) {
   return checked
-    ? '<svg viewBox="0 0 14 14" width="13" height="13" role="img" aria-label="Checked"><rect x="0.75" y="0.75" width="12.5" height="12.5" rx="2.5" fill="#476b57" stroke="#476b57" stroke-width="1.5"/><path d="M3.6 7.3 L6 9.6 L10.5 4.7" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>'
-    : '<svg viewBox="0 0 14 14" width="13" height="13" role="img" aria-label="Not checked"><rect x="0.75" y="0.75" width="12.5" height="12.5" rx="2.5" fill="#ffffff" stroke="#6b756f" stroke-width="1.2"/></svg>'
+    ? '<svg viewBox="0 0 14 14" width="13" height="13" role="img" aria-label="Checked"><rect x="0.75" y="0.75" width="12.5" height="12.5" rx="2.5" fill="#171717" stroke="#171717" stroke-width="1.5"/><path d="M3.6 7.3 L6 9.6 L10.5 4.7" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+    : '<svg viewBox="0 0 14 14" width="13" height="13" role="img" aria-label="Not checked"><rect x="0.75" y="0.75" width="12.5" height="12.5" rx="2.5" fill="#ffffff" stroke="#6f6f6f" stroke-width="1.2"/></svg>'
 }
 
 function checkedValue(value) {
@@ -1251,7 +1251,7 @@ function createSpreadsheetPrintDocument(input) {
 @page { size: ${paper.css} ${primaryOptions.orientation}; margin: 0; }
 ${pageStyles}
 * { box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-html, body { margin: 0; min-height: 100%; padding: 0; color: #171a18; font-family: Aptos, Calibri, Arial, sans-serif; font-size: 10pt; }
+html, body { margin: 0; min-height: 100%; padding: 0; color: #171717; font-family: Aptos, Calibri, Arial, sans-serif; font-size: 10pt; }
 :root { --preview-zoom:1; }
 .print-page { position: relative; width: var(--page-width); height: var(--page-height); padding: var(--margin-top) var(--margin-right) var(--margin-bottom) var(--margin-left); overflow: hidden; background: #fff; break-after: page; page-break-after: always; }
 .print-page:last-child { break-after: auto; page-break-after: auto; }
@@ -1276,7 +1276,7 @@ html, body { margin: 0; min-height: 100%; padding: 0; color: #171a18; font-famil
 .sheet-table td > .print-accounting { display: flex; justify-content: space-between; gap: 4px; }
 .accounting-symbol { flex: none; }
 .accounting-amount { min-width: 0; overflow: hidden; text-align: right; }
-.sheet-table.show-gridlines td { border: 1px solid #c8ceca; }
+.sheet-table.show-gridlines td { border: 1px solid #cccccc; }
 .sheet-table td.has-sparkline { position: relative; }
 .sheet-table td > .print-sparkline { position: absolute; inset: 2px 3px; display: block; overflow: hidden; }
 .print-sparkline > svg { display: block; width: 100%; height: 100%; }
@@ -1287,14 +1287,14 @@ html, body { margin: 0; min-height: 100%; padding: 0; color: #171a18; font-famil
 .print-cf-text.print-accounting { display: flex; justify-content: space-between; gap: 4px; }
 .sheet-table td > .print-checkbox { display: flex; align-items: center; justify-content: center; }
 .print-checkbox > svg { display: block; flex: none; }
-.column-heading, .row-heading, .corner-heading { border: 1px solid #adb5b0; color: #47514b; background: #eef1ef; font-weight: 600; text-align: center; vertical-align: middle; }
+.column-heading, .row-heading, .corner-heading { border: 1px solid #b3b3b3; color: #4a4a4a; background: #f0f0f0; font-weight: 600; text-align: center; vertical-align: middle; }
 .column-heading { height: 24px; }
 .row-heading { width: 38px; padding: 1px 2px; }
 thead { display: table-header-group; }
 tr, td, th { break-inside: avoid; page-break-inside: avoid; }
 @media screen {
-  html { background: #dfe3e0; }
-  body { width: max-content; min-width: 100%; display: flex; flex-direction: column; align-items: center; gap: 24px; padding: 24px; background: #dfe3e0; zoom: var(--preview-zoom); }
+  html { background: #f0f0f0; }
+  body { width: max-content; min-width: 100%; display: flex; flex-direction: column; align-items: center; gap: 24px; padding: 24px; background: #f0f0f0; zoom: var(--preview-zoom); }
   .print-page { flex: 0 0 auto; box-shadow: 0 2px 14px rgba(31, 38, 34, 0.22); }
 }
 @media print {

@@ -43,13 +43,13 @@ export interface ChartEditorPanelProps {
 const SAMPLE: ResolvedChartData = {
   categories: ['A', 'B', 'C', 'D'],
   series: [
-    { name: 'One', values: [4, 6, 5, 8], x: [1, 2, 3, 4], color: '#476B57' },
-    { name: 'Two', values: [3, 4, 6, 5], x: [1.5, 2.5, 3.2, 4.4], color: '#8FB3A0' },
-    { name: 'Three', values: [2, 3, 2, 4], x: [0.8, 2.2, 3.6, 3.9], color: '#C9A227' },
+    { name: 'One', values: [4, 6, 5, 8], x: [1, 2, 3, 4], color: '#262626' },
+    { name: 'Two', values: [3, 4, 6, 5], x: [1.5, 2.5, 3.2, 4.4], color: '#8C8C8C' },
+    { name: 'Three', values: [2, 3, 2, 4], x: [0.8, 2.2, 3.6, 3.9], color: '#BFBFBF' },
   ],
 }
 
-const THUMB_PALETTE = ['#476B57', '#8FB3A0', '#C9A227']
+const THUMB_PALETTE = ['#262626', '#8C8C8C', '#BFBFBF']
 
 function thumbnailChart(option: ChartTypeOption): SheetChart {
   const series: ChartSeries[] = SAMPLE.series.map((item, index) => ({
@@ -79,7 +79,7 @@ const TypeThumbnail = memo(function TypeThumbnail({ option }: { option: ChartTyp
   const svg = useMemo(() => {
     const chart = thumbnailChart(option)
     const data: ResolvedChartData = option.type === 'pie' || option.type === 'doughnut'
-      ? { categories: SAMPLE.categories, series: [{ ...SAMPLE.series[0], pointColors: ['#476B57', '#8FB3A0', '#C9A227', '#5C7FA3'] }] }
+      ? { categories: SAMPLE.categories, series: [{ ...SAMPLE.series[0], pointColors: ['#262626', '#8C8C8C', '#BFBFBF', '#595959'] }] }
       : SAMPLE
     return renderChartThumbnail(chart, data, 58, 38)
   }, [option])

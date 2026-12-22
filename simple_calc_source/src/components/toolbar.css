@@ -18,30 +18,30 @@
 
 .command-bar .font-select {
   width: 118px;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .command-bar .toolbar-zoom-select {
   width: 70px;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .size-input {
   width: 40px;
   height: 30px;
   padding: 0 4px;
-  border: 1px solid var(--line-strong);
-  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
   outline: 0;
-  background: #fff;
-  font-size: 11.5px;
+  background: var(--background);
+  font-size: 12px;
   text-align: center;
   user-select: text;
 }
 
 .size-input:focus {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent-faint);
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--selection);
 }
 
 .size-input::-webkit-calendar-picker-indicator {
@@ -65,12 +65,12 @@
   display: inline-flex;
   align-items: stretch;
   height: 30px;
-  border-radius: 6px;
+  border-radius: var(--radius-md);
 }
 
 .toolbar-menu-button:hover,
 .toolbar-menu-button.is-active {
-  background: var(--accent-soft);
+  background: var(--accent);
 }
 
 .toolbar-menu-main,
@@ -81,8 +81,8 @@
   gap: 1px;
   height: 30px;
   padding: 0 5px;
-  border-radius: 6px;
-  color: #5d6159;
+  border-radius: var(--radius-md);
+  color: var(--muted-foreground);
   background: transparent;
   cursor: pointer;
 }
@@ -98,7 +98,7 @@
 }
 
 .toolbar-menu-button.is-split:hover .toolbar-menu-chevron-button {
-  box-shadow: inset 1px 0 0 rgba(71, 107, 87, 0.18);
+  box-shadow: inset 1px 0 0 oklch(0.145 0 0 / 0.18);
 }
 
 .toolbar-menu-main:disabled,
@@ -108,11 +108,11 @@
 }
 
 .toolbar-menu-chevron {
-  color: #8a8e86;
+  color: var(--muted-foreground);
 }
 
 .toolbar-menu-text {
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .toolbar-menu-list {
@@ -131,10 +131,10 @@
   gap: 8px;
   min-height: 29px;
   padding: 0 10px 0 8px;
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--ink);
-  font-size: 12.5px;
+  color: var(--foreground);
+  font-size: 13px;
   text-align: left;
   white-space: pre;
   cursor: pointer;
@@ -142,7 +142,7 @@
 
 .toolbar-menu-item:hover,
 .toolbar-menu-item:focus-visible {
-  background: var(--accent-soft);
+  background: var(--accent);
   outline: 0;
 }
 
@@ -152,7 +152,7 @@
 
 .toolbar-menu-item.is-checked .toolbar-menu-item-icon.is-empty::after {
   content: "✓";
-  color: var(--accent);
+  color: var(--primary);
 }
 
 .toolbar-menu-item.has-separator {
@@ -167,17 +167,17 @@
   left: 6px;
   right: 6px;
   height: 1px;
-  background: var(--line);
+  background: var(--border);
 }
 
 .toolbar-menu-item-icon {
   display: inline-flex;
   justify-content: center;
-  color: var(--muted);
+  color: var(--muted-foreground);
 }
 
 .toolbar-menu-item-shortcut {
-  color: var(--muted);
+  color: var(--muted-foreground);
   font-size: 11px;
 }
 
@@ -195,7 +195,7 @@
   align-items: center;
   gap: 1px;
   padding-right: 10px;
-  border-right: 1px solid var(--line);
+  border-right: 1px solid var(--border);
 }
 
 .command-more-panel .command-group:last-child {

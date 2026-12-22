@@ -35,7 +35,7 @@ export const TraceArrowLayer = memo(function TraceArrowLayer({ arrows, geometry 
       : { x: range ? box.left + 10 : first.left + Math.min(12, first.width / 3), y: range ? box.top + 10 : first.top + first.height / 2 }
     width = Math.max(width, box.right, target.left + target.width, start.x + 20) + 4
     height = Math.max(height, box.bottom, target.top + target.height, start.y + 20) + 4
-    const color = arrow.error ? '#c0392b' : '#1f5fbf'
+    const color = arrow.error ? '#c0392b' : '#262626'
     return (
       <g key={index} className="trace-arrow" stroke={color} fill={color}>
         {range && !arrow.external && <rect x={box.left + 1} y={box.top + 1} width={Math.max(0, box.right - box.left - 2)} height={Math.max(0, box.bottom - box.top - 2)} fill="none" strokeWidth={1.5} />}
@@ -59,7 +59,7 @@ export const TraceArrowLayer = memo(function TraceArrowLayer({ arrows, geometry 
       <defs>
         {(['normal', 'error'] as const).map((kind) => (
           <marker key={kind} id={`trace-head-${kind}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-            <path d="M 0 0 L 10 5 L 0 10 z" fill={kind === 'error' ? '#c0392b' : '#1f5fbf'} />
+            <path d="M 0 0 L 10 5 L 0 10 z" fill={kind === 'error' ? '#c0392b' : '#262626'} />
           </marker>
         ))}
       </defs>

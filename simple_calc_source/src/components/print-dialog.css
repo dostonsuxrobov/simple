@@ -11,12 +11,12 @@
   min-width: 0;
   height: 32px;
   padding: 0 8px;
-  border: 1px solid var(--line-strong);
-  border-radius: 6px;
-  color: var(--ink);
-  background: var(--paper);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  color: var(--foreground);
+  background: var(--background);
   font: inherit;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 450;
 }
 
@@ -24,15 +24,15 @@
 .print-settings-grid input:focus-visible,
 .print-advanced input:focus-visible,
 .print-advanced textarea:focus-visible {
-  outline: 2px solid rgba(63, 98, 78, 0.28);
+  outline: 2px solid var(--ring);
   outline-offset: 0;
-  border-color: #8aa596;
+  border-color: var(--primary);
 }
 
 .print-control-group input[aria-invalid="true"],
 .print-settings-grid input[aria-invalid="true"] {
-  border-color: #c9787b;
-  background: #fff7f7;
+  border-color: var(--destructive);
+  background: color-mix(in oklab, var(--destructive) 6%, var(--background));
 }
 
 .print-inline-fields {
@@ -47,8 +47,8 @@
   align-items: center;
   gap: 7px;
   min-height: 32px;
-  color: var(--ink);
-  font-size: 10.5px;
+  color: var(--foreground);
+  font-size: 11px;
   font-weight: 600;
   cursor: pointer;
 }
@@ -57,15 +57,15 @@
   width: 14px;
   height: 14px;
   margin: 0;
-  accent-color: var(--accent);
+  accent-color: var(--primary);
 }
 
 .print-range-field {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  color: var(--muted);
-  font-size: 10px;
+  color: var(--muted-foreground);
+  font-size: 11px;
   font-weight: 630;
 }
 
@@ -78,8 +78,8 @@
 
 .print-range-inputs > span,
 .print-fit-by {
-  color: var(--muted);
-  font-size: 10px;
+  color: var(--muted-foreground);
+  font-size: 11px;
   font-weight: 600;
 }
 
@@ -108,9 +108,9 @@
 
 /* Collapsed sheet page setup */
 .print-advanced {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--paper);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--background);
 }
 
 .print-advanced > summary {
@@ -118,9 +118,9 @@
   align-items: center;
   gap: 6px;
   padding: 10px 12px;
-  border-radius: 8px;
-  color: var(--ink);
-  font-size: 10.5px;
+  border-radius: var(--radius-lg);
+  color: var(--foreground);
+  font-size: 11px;
   font-weight: 650;
   list-style: none;
   cursor: pointer;
@@ -132,17 +132,17 @@
 }
 
 .print-advanced > summary:hover {
-  background: #f7faf8;
+  background: var(--background);
 }
 
 .print-advanced > summary:focus-visible {
-  outline: 2px solid rgba(63, 98, 78, 0.28);
+  outline: 2px solid var(--ring);
   outline-offset: -2px;
 }
 
 .print-advanced > summary svg {
   flex: none;
-  color: var(--muted);
+  color: var(--muted-foreground);
   transition: transform 120ms ease;
 }
 
@@ -183,22 +183,22 @@
 }
 
 .print-setup-label {
-  color: var(--muted);
-  font-size: 10px;
+  color: var(--muted-foreground);
+  font-size: 11px;
   font-weight: 630;
 }
 
 .print-setup-value {
   overflow: hidden;
-  color: var(--ink);
-  font-size: 10.5px;
+  color: var(--foreground);
+  font-size: 11px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .print-setup-note {
-  color: var(--muted);
-  font-size: 9.5px;
+  color: var(--muted-foreground);
+  font-size: 11px;
   line-height: 1.35;
 }
 
@@ -214,11 +214,11 @@
   display: inline-flex;
   align-items: center;
   padding: 0 9px;
-  border: 1px solid var(--line-strong);
-  border-radius: 6px;
-  color: var(--ink);
-  background: var(--paper);
-  font-size: 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  color: var(--foreground);
+  background: var(--background);
+  font-size: 11px;
   font-weight: 600;
   cursor: pointer;
 }
@@ -226,9 +226,9 @@
 .print-chip {
   height: 24px;
   padding: 0 6px;
-  border-radius: 12px;
-  color: #31523e;
-  background: #f4f7f5;
+  border-radius: var(--radius-xl);
+  color: var(--foreground);
+  background: var(--secondary);
 }
 
 .print-chip-row {
@@ -237,8 +237,8 @@
 
 .print-small-button:hover:not(:disabled),
 .print-chip:hover:not(:disabled) {
-  border-color: #a7bbb0;
-  background: #f1f5f2;
+  border-color: var(--border-strong);
+  background: var(--secondary);
 }
 
 .print-small-button:disabled,
@@ -267,8 +267,8 @@
 .print-settings-grid .print-margin-fields,
 .print-settings-grid .print-fit-fields,
 .print-settings-grid .print-span-field {
-  color: var(--muted);
-  font-size: 10.5px;
+  color: var(--muted-foreground);
+  font-size: 11px;
   font-weight: 600;
 }
 
