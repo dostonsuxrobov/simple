@@ -3,6 +3,7 @@ import type { DragEvent as ReactDragEvent, KeyboardEvent as ReactKeyboardEvent, 
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import {
   Bookmark as BookmarkIcon,
+  BookmarkPlus,
   CopyPlus,
   Download,
   ExternalLink,
@@ -20,7 +21,7 @@ import {
   X,
 } from 'lucide-react'
 import type { ActiveSearchMatch, Bookmark, SearchResult } from '../types'
-import { bookmarkTargetLabel } from '../lib/bookmarks'
+import { bookmarkTargetLabel, type BookmarkMove } from '../lib/bookmarks'
 import { getPageTextContent } from '../lib/pdf'
 import { isImportableTransferFile, pageIndicesForTransfer } from '../lib/pageTransfer'
 import { normalizeSearchValue } from '../lib/search'
@@ -33,6 +34,7 @@ type SidebarTab = 'pages' | 'bookmarks' | 'search'
 const THUMBNAIL_ROW_HEIGHT = 222
 const THUMBNAIL_OVERSCAN = 2
 const INTERNAL_PAGE_DRAG_TYPE = 'application/x-simple-pdf-page'
+const BOOKMARK_DRAG_TYPE = 'application/x-simple-pdf-bookmark'
 
 // Pages the search index read without any text: scans that may need recognising.
 const pagesWithoutText = new WeakMap<PDFDocumentProxy, Set<number>>()
@@ -265,6 +267,10 @@ interface SidebarProps {
   onOpenBookmark: (bookmark: Bookmark) => void
   onDeleteBookmark: (id: string) => void
   onRenameBookmark: (id: string, label: string) => void
+  /** Adds a bookmark for the current page and returns it, or null when that is not possible. */
+  onAddBookmark: () => Bookmark | null
+  onMoveBookmark: (id: string, move: BookmarkMove) => void
+  onDropBookmark: (id: string, targetId: string, where: 'before' | 'after' | 'inside') => void
   /** Opens Recognize text for the pages that need it. */
   onRecognizeText?: () => void
 }
@@ -273,13 +279,15 @@ export function Sidebar({
   pdf, pageIndex, selectedPages, pageRotations, bookmarks, searchRequestId, onClose, onPage, onSelectPage,
   onReorder, onInsertBlank, onAddPages, onDuplicatePages, onRotateLeft, onRotateRight,
   onDeletePages, onPageDragStart, onImportPagesAt, onExportPages,
-  bookmarksEditable, onOpenBookmark, onDeleteBookmark, onRenameBookmark, onActiveSearchMatch, onRecognizeText,
+  bookmarksEditable, onOpenBookmark, onDeleteBookmark, onRenameBookmark, onAddBookmark, onMoveBookmark, onDropBookmark, onActiveSearchMatch, onRecognizeText,
 }: SidebarProps) {
   const [tab, setTab] = useState<SidebarTab>('pages')
   // Bookmark being renamed in place (Electron has no window.prompt).
   const [renamingBookmarkId, setRenamingBookmarkId] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const renamingBookmarkRef = useRef<string | null>(null)
+  const draggedBookmarkRef = useRef<string | null>(null)
+  const [bookmarkDrop, setBookmarkDrop] = useState<{ id: string; where: 'before' | 'after' | 'inside' } | null>(null)
   const [draggedPage, setDraggedPage] = useState<number | null>(null)
   const draggedIndicesRef = useRef<number[]>([])
   const autoScrollRef = useRef({ velocity: 0, lastOver: 0, frame: 0 })
@@ -650,6 +658,13 @@ export function Sidebar({
 
       {tab === 'bookmarks' && (
         <div className="sidebar-pane">
+          {bookmarksEditable && (
+            <button
+              type="button"
+              className="ui-button ghost sm bookmark-add"
+              onClick={() => { const added = onAddBookmark(); if (added) startRename(added) }}
+            ><BookmarkPlus strokeWidth={1.8} aria-hidden="true" /><span>Add bookmark for page {pageIndex + 1}</span></button>
+          )}
           {bookmarks.length ? (
             <div className="bookmark-list">
               {bookmarks
@@ -662,7 +677,42 @@ export function Sidebar({
                       data-bookmark-id={bookmark.id}
                       className={cx('bookmark-row', bookmark.pageIndex === pageIndex && 'is-current')}
                       style={{ paddingLeft: Math.min(6, bookmark.depth || 0) * 13 }}
+                      data-drop={bookmarkDrop?.id === bookmark.id ? bookmarkDrop.where : undefined}
+                      draggable={bookmarksEditable && !renaming}
+                      onDragStart={(event) => {
+                        draggedBookmarkRef.current = bookmark.id
+                        event.dataTransfer.effectAllowed = 'move'
+                        event.dataTransfer.setData(BOOKMARK_DRAG_TYPE, bookmark.id)
+                      }}
+                      onDragOver={(event) => {
+                        if (!draggedBookmarkRef.current || !Array.from(event.dataTransfer.types).includes(BOOKMARK_DRAG_TYPE)) return
+                        event.preventDefault()
+                        event.dataTransfer.dropEffect = 'move'
+                        const bounds = event.currentTarget.getBoundingClientRect()
+                        const part = (event.clientY - bounds.top) / bounds.height
+                        const where = part < 0.3 ? 'before' : part > 0.7 ? 'after' : 'inside'
+                        setBookmarkDrop((current) => current?.id === bookmark.id && current.where === where ? current : { id: bookmark.id, where })
+                      }}
+                      onDrop={(event) => {
+                        const dragged = draggedBookmarkRef.current
+                        if (!dragged || !bookmarkDrop) return
+                        event.preventDefault()
+                        event.stopPropagation()
+                        onDropBookmark(dragged, bookmark.id, bookmarkDrop.where)
+                        draggedBookmarkRef.current = null
+                        setBookmarkDrop(null)
+                      }}
+                      onDragEnd={() => { draggedBookmarkRef.current = null; setBookmarkDrop(null) }}
                       onKeyDown={(event) => {
+                        const move = event.altKey && !renaming && bookmarksEditable
+                          ? ({ ArrowUp: 'up', ArrowDown: 'down', ArrowRight: 'in', ArrowLeft: 'out' } as const)[event.key as 'ArrowUp']
+                          : undefined
+                        if (move) {
+                          event.preventDefault()
+                          event.stopPropagation()
+                          onMoveBookmark(bookmark.id, move)
+                          return
+                        }
                         if (event.key !== 'F2' || renaming || !bookmarksEditable) return
                         event.preventDefault()
                         startRename(bookmark)
@@ -702,7 +752,7 @@ export function Sidebar({
                         <button
                           type="button"
                           className="bookmark-main"
-                          title={bookmark.url || undefined}
+                          title={bookmark.url || (bookmarksEditable ? 'Drag to move, or Alt+Arrow keys' : undefined)}
                           // The second click of a double-click renames; it must
                           // not open a web link a second time.
                           onClick={(event) => { if (event.detail <= 1) onOpenBookmark(bookmark) }}
@@ -740,7 +790,7 @@ export function Sidebar({
                 })}
             </div>
           ) : (
-            <EmptyState icon={BookmarkIcon} title="No bookmarks yet" detail="Use the bookmark button in the toolbar to save a page." />
+            <EmptyState icon={BookmarkIcon} title="No bookmarks yet" detail="Bookmarks are saved in the PDF and work in other readers." />
           )}
         </div>
       )}

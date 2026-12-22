@@ -50,8 +50,11 @@ import { convertImageToPng, isConvertibleImage } from './lib/imageTransfer'
 import { extractPdfText, renderPdfPageImage } from './lib/pdfExport'
 import {
   bookmarkSubtreeSize,
+  bookmarksAfterInsert,
   bookmarksAfterPageDelete,
   bookmarksFromOutline,
+  dropBookmark,
+  moveBookmark,
   remapBookmarkPages,
   toolbarBookmarkFor,
   withoutBookmark,
@@ -499,7 +502,6 @@ export default function App() {
   const [tool, setTool] = useState<ToolMode>('select')
   const [overlays, setOverlays] = useState<PdfOverlay[]>([])
   const [formValues, setFormValues] = useState<Record<string, PdfFormValue>>({})
-  const [hasInteractiveForms, setHasInteractiveForms] = useState<boolean | null>(null)
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([])
   const [bookmarksDirty, setBookmarksDirty] = useState(false)
   // bookmarksDirty means "write the bookmarks from this list" and stays on for the session.
@@ -758,21 +760,6 @@ export default function App() {
     if (!pdf || !binding) return
     pendingOcrBindingRef.current = null
     for (const [index, contentKey] of binding) bindOcrPage(pdf, index, contentKey)
-  }, [pdf])
-
-  useEffect(() => {
-    let cancelled = false
-    if (!pdf) {
-      setHasInteractiveForms(null)
-      return
-    }
-    setHasInteractiveForms(null)
-    pdf.getFieldObjects().then((fields) => {
-      if (!cancelled) setHasInteractiveForms(Boolean(fields && Object.keys(fields).length))
-    }).catch(() => {
-      if (!cancelled) setHasInteractiveForms(null)
-    })
-    return () => { cancelled = true }
   }, [pdf])
 
   useEffect(() => {
@@ -1196,7 +1183,6 @@ export default function App() {
     setSelectedPages(new Set([0]))
     setOverlays([])
     setFormValues({})
-    setHasInteractiveForms(null)
     setBookmarks([])
     setBookmarksDirty(false)
     setBookmarksReadOnly(false)
@@ -1282,7 +1268,6 @@ export default function App() {
     setSelectedPages(new Set([0]))
     setOverlays([])
     setFormValues({})
-    setHasInteractiveForms(null)
     setBookmarks([])
     setBookmarksDirty(false)
     setPageRotations({})
@@ -1796,29 +1781,15 @@ export default function App() {
     return scanned
   }
 
-  async function resolveHasInteractiveForms() {
-    if (hasInteractiveForms !== null) return hasInteractiveForms
-    if (!pdf) return false
-    try {
-      const fields = await pdf.getFieldObjects()
-      const detected = Boolean(fields && Object.keys(fields).length)
-      setHasInteractiveForms(detected)
-      return detected
-    } catch {
-      setHasInteractiveForms(null)
-      return null
-    }
-  }
-
-  async function confirmFormSensitiveOperation(action: string) {
-    const interactiveForms = await resolveHasInteractiveForms()
-    if (interactiveForms === null) {
-      showToast(`Could not verify this PDF's form structure, so ${action.toLocaleLowerCase()} is blocked to protect the document.`)
-      return false
-    }
-    if (!interactiveForms) return true
-    showToast(`${action} is blocked for fillable PDFs to protect form fields. Create a static copy from Print preview first.`)
-    return false
+  /**
+   * The document with the typed form values written into it, for page changes
+   * that add or remove fields: a value kept by name would lose its field.
+   */
+  async function bytesWithFormValues() {
+    const report: FlattenReport = await window.simple.flattenOverlays(bytes!, [], formValues, { report: true })
+    const blocking = blockingProblems({ warnings: report.warnings || [], failures: report.failures || [] })
+    if (blocking.length) throw new Error(`The pages were not changed. Some form values cannot be written first: ${summarizeProblems(blocking)}`)
+    return normalizeBytes(report.data)
   }
 
   function rotatePages(degrees = 90, indices = targetPages()) {
@@ -1851,7 +1822,6 @@ export default function App() {
 
   async function duplicatePages() {
     if (!pdf) return
-    if (!(await confirmFormSensitiveOperation('Duplicating pages'))) return
     const indices = targetPages()
     const captured = capturePageMutation()
     const sourceOverlays = captured.overlays
@@ -1873,16 +1843,16 @@ export default function App() {
         return next
       })
       setBookmarks((current) => remapBookmarkPages(current, (index) => index + before(index)))
+      setFormValues({})
       const duplicatedIndices = indices.map((index) => index + through(index))
       setPageIndex(duplicatedIndices[0])
       setSelectedPages(new Set(duplicatedIndices))
       showToast(`${indices.length === 1 ? 'Page duplicated' : `${indices.length} pages duplicated`}`)
-    }, captured.snapshot)) return
+    }, captured.snapshot, Object.keys(formValues).length ? bytesWithFormValues : undefined)) return
   }
 
   async function insertBlankPage() {
     if (!pdf) return
-    if (!(await confirmFormSensitiveOperation('Adding a blank page'))) return
     const currentPage = await pdf.getPage(pageIndex + 1)
     const baseViewport = currentPage.getViewport({ scale: 1 })
     const insertIndex = pageIndex + 1
@@ -1902,7 +1872,6 @@ export default function App() {
 
   async function deletePages() {
     if (!pdf) return
-    if (!(await confirmFormSensitiveOperation('Deleting pages'))) return
     const indices = targetPages()
     if (indices.length >= pdf.numPages) {
       showToast('A PDF must keep at least one page.')
@@ -1921,11 +1890,12 @@ export default function App() {
         const mapped = remapAfterDelete(Number(rawIndex), indices)
         return mapped === null ? [] : [[mapped, amount]]
       })))
+      setFormValues({})
       const nextPage = clamp(pageIndex - indices.filter((index) => index < pageIndex).length, 0, pdf.numPages - indices.length - 1)
       setPageIndex(nextPage)
       setSelectedPages(new Set([nextPage]))
       showToast(`${indices.length === 1 ? 'Page' : `${indices.length} pages`} deleted`, 'Undo', () => historyActionsRef.current.undo())
-    }, captured.snapshot)
+    }, captured.snapshot, Object.keys(formValues).length ? bytesWithFormValues : undefined)
   }
 
   async function reorderPages(indices: number[], insertIndex: number) {
@@ -1935,7 +1905,6 @@ export default function App() {
     const position = Math.max(0, Math.min(remaining.length, insertIndex - moving.filter((index) => index < insertIndex).length))
     const order = [...remaining.slice(0, position), ...moving, ...remaining.slice(position)]
     if (order.every((value, index) => value === index)) return
-    if (!(await confirmFormSensitiveOperation('Reordering pages'))) return
     const captured = capturePageMutation()
     await mutate({ type: 'reorder', order }, 'Reordering pages…', () => {
       const mapIndex = (oldIndex: number) => order.indexOf(oldIndex)
@@ -1975,7 +1944,6 @@ export default function App() {
       showToast('Password-protected PDFs are read-only in this version.')
       return
     }
-    if (!(await confirmFormSensitiveOperation('Adding pages'))) return
     const insertIndex = pageIndex + 1
     const { overlays: sourceOverlays, snapshot } = capturePageMutation()
     documentOperationRef.current = true
@@ -1993,7 +1961,8 @@ export default function App() {
             const index = Number(rawIndex)
             return [index >= insertIndex ? index + result.added : index, amount]
           })))
-          setBookmarks((current) => remapBookmarkPages(current, (index) => index >= insertIndex ? index + result.added : index))
+          setBookmarks((current) => bookmarksAfterInsert(current, insertIndex, result.added, bookmarksReadOnly ? [] : result.bookmarks, () => makeId('bookmark')))
+          if (result.bookmarks?.length && !bookmarksReadOnly) setBookmarksDirty(true)
           setPageIndex(insertIndex)
           const insertedPages = Array.from({ length: result.added }, (_, offset) => insertIndex + offset)
           setSelectedPages(new Set(insertedPages))
@@ -2029,7 +1998,6 @@ export default function App() {
       showToast('Password-protected PDFs are read-only in this version.')
       return
     }
-    if (!(await confirmFormSensitiveOperation('Adding pages'))) return
     const { overlays: sourceOverlays, snapshot } = capturePageMutation()
     documentOperationRef.current = true
     setDocumentUpdating(true)
@@ -2051,7 +2019,8 @@ export default function App() {
             const index = Number(rawIndex)
             return [index >= insertIndex ? index + result.added : index, amount]
           })))
-          setBookmarks((current) => remapBookmarkPages(current, (index) => index >= insertIndex ? index + result.added : index))
+          setBookmarks((current) => bookmarksAfterInsert(current, insertIndex, result.added, bookmarksReadOnly ? [] : result.bookmarks, () => makeId('bookmark')))
+          if (result.bookmarks?.length && !bookmarksReadOnly) setBookmarksDirty(true)
           setPageIndex(insertIndex)
           const insertedPages = Array.from({ length: result.added }, (_, offset) => insertIndex + offset)
           setSelectedPages(new Set(insertedPages))
@@ -2088,7 +2057,6 @@ export default function App() {
   async function startPageDrag(index: number, event: DragEvent<HTMLElement>) {
     if (!bytes || !documentFile) return
     event.preventDefault()
-    if (!(await confirmFormSensitiveOperation('Exporting pages'))) return
     try {
       const indices = pageIndicesForTransfer(selectedPages, index)
       if (!selectedPages.has(index)) {
@@ -2111,7 +2079,6 @@ export default function App() {
       showToast('Please wait for the current document operation to finish.')
       return
     }
-    if (!(await confirmFormSensitiveOperation('Exporting pages'))) return
     const indices = targetPages()
     documentOperationRef.current = true
     setBusy('Preparing export…')
@@ -2156,7 +2123,6 @@ export default function App() {
     }
     const fullDocument = job.pageIndices.length === pdf.numPages
       && job.pageIndices.every((index, position) => index === position)
-    if (job.format === 'pdf' && !fullDocument && !(await confirmFormSensitiveOperation('Exporting a page subset'))) return
     const pendingEdits = Boolean(dirty || textEdit?.modified || objectEdit?.modified)
     if (
       job.format === 'pdf'
@@ -2504,7 +2470,6 @@ export default function App() {
       () => {
         finishPageMutation(captured.overlays.filter((overlay) => !pages.has(overlay.pageIndex)))
         setFormValues({})
-        setHasInteractiveForms(null)
         setSelectedComment(null)
         setActiveSearchMatch(null)
         showToast(`${marks.length === 1 ? '1 area was' : `${marks.length} areas were`} removed. Save to keep this.`, 'Undo', () => historyActionsRef.current.undo())
@@ -2595,7 +2560,6 @@ export default function App() {
 
   async function splitDocument(parts: SplitPart[]) {
     setPageDialog(null)
-    if (!(await confirmFormSensitiveOperation('Splitting'))) return
     await withPreparedOutput('Splitting…', async (output, name) => {
       const result = await window.simple.splitPdf(output, parts, name)
       if (result) showToast(`${result.count} files saved`, 'Show files', () => window.simple.showItem(result.path))
@@ -3366,6 +3330,25 @@ export default function App() {
     setDirty(true)
   }
 
+  function addBookmark() {
+    if (!bookmarksEditable()) return null
+    const added: Bookmark = { id: makeId('bookmark'), pageIndex, label: `Page ${pageIndex + 1}`, depth: 0, source: 'simple' }
+    changeBookmarks((current) => [...current, added])
+    return added
+  }
+
+  /** Another order or nesting; null changes nothing. */
+  function changeBookmarks(change: (current: Bookmark[]) => Bookmark[] | null) {
+    if (!bookmarksEditable()) return
+    const next = change(bookmarks)
+    if (!next) return
+    const snapshot = currentSnapshot()
+    if (snapshot) addUndoSnapshot(snapshot)
+    setBookmarks(next)
+    setBookmarksDirty(true)
+    setDirty(true)
+  }
+
   // Bookmarks that do not go to a page: a web link opens in the browser
   // (http, https and mailto only); a heading only groups the ones below it.
   function openBookmark(bookmark: Bookmark) {
@@ -4101,6 +4084,9 @@ export default function App() {
             onOpenBookmark={openBookmark}
             onDeleteBookmark={deleteBookmark}
             onRenameBookmark={renameBookmark}
+            onAddBookmark={addBookmark}
+            onMoveBookmark={(id, move) => changeBookmarks((current) => moveBookmark(current, id, move))}
+            onDropBookmark={(id, targetId, where) => changeBookmarks((current) => dropBookmark(current, id, targetId, where))}
             onRecognizeText={passwordProtected ? undefined : () => openOcrDialog('needed')}
           />
         )}

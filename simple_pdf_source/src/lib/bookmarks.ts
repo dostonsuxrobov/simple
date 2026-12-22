@@ -1,4 +1,4 @@
-import type { Bookmark } from '../types'
+import type { Bookmark, InsertResult } from '../types'
 import type { PdfOutlineBookmark } from './pdf'
 
 /**
@@ -98,6 +98,68 @@ export function remapBookmarkPages(bookmarks: Bookmark[], mapIndex: (pageIndex: 
   ))
 }
 
+/** The list after `added` pages were put in at `insertIndex`, with the bookmarks those pages brought along. */
+export function bookmarksAfterInsert(bookmarks: Bookmark[], insertIndex: number, added: number, imported: InsertResult['bookmarks'], makeId: () => string): Bookmark[] {
+  const nodes = bookmarkTree(remapBookmarkPages(bookmarks, (index) => index >= insertIndex ? index + added : index))
+  if (!imported?.length) return flattenBookmarkTree(nodes)
+  const items = imported.map(({ title, color, ...entry }): Bookmark => ({
+    ...entry,
+    id: makeId(),
+    label: title,
+    source: 'imported',
+    ...(color?.length === 3 ? { color: color as [number, number, number] } : {}),
+  }))
+  // In reading order: before the first chapter that starts after the new pages.
+  const next = nodes.findIndex(({ bookmark }) => typeof bookmark.pageIndex === 'number' && bookmark.pageIndex >= insertIndex)
+  nodes.splice(next < 0 ? nodes.length : next, 0, ...bookmarkTree(items))
+  return flattenBookmarkTree(nodes)
+}
+
+export type BookmarkMove = 'up' | 'down' | 'in' | 'out'
+
+/** The siblings of a bookmark, its place among them, and the bookmark they are nested under. */
+function locate(nodes: BookmarkNode[], id: string, parent: BookmarkNode | null = null): { siblings: BookmarkNode[]; index: number; parent: BookmarkNode | null } | null {
+  const index = nodes.findIndex((node) => node.bookmark.id === id)
+  if (index >= 0) return { siblings: nodes, index, parent }
+  for (const node of nodes) {
+    const found = locate(node.children, id, node)
+    if (found) return found
+  }
+  return null
+}
+
+/** Move a bookmark, with those nested under it, one step; null when it cannot go there. */
+export function moveBookmark(bookmarks: Bookmark[], id: string, move: BookmarkMove): Bookmark[] | null {
+  const roots = bookmarkTree(bookmarks)
+  const place = locate(roots, id)
+  if (!place) return null
+  const { siblings, index, parent } = place
+  const [node] = siblings.splice(index, 1)
+  if (move === 'up' && index > 0) siblings.splice(index - 1, 0, node)
+  else if (move === 'down' && index < siblings.length) siblings.splice(index + 1, 0, node)
+  else if (move === 'in' && index > 0) siblings[index - 1].children.push(node)
+  else if (move === 'out' && parent) {
+    const outer = locate(roots, parent.bookmark.id)!
+    outer.siblings.splice(outer.index + 1, 0, node)
+  } else return null
+  return flattenBookmarkTree(roots)
+}
+
+/** Put a bookmark, with those nested under it, before, after or inside another one. */
+export function dropBookmark(bookmarks: Bookmark[], id: string, targetId: string, where: 'before' | 'after' | 'inside'): Bookmark[] | null {
+  const roots = bookmarkTree(bookmarks)
+  const place = locate(roots, id)
+  // Not into itself or something nested under it.
+  if (!place || findNode([place.siblings[place.index]], targetId)) return null
+  const [node] = place.siblings.splice(place.index, 1)
+  const target = locate(roots, targetId)
+  if (!target) return null
+  if (where === 'inside') target.siblings[target.index].children.unshift(node)
+  else target.siblings.splice(target.index + (where === 'after' ? 1 : 0), 0, node)
+  const next = flattenBookmarkTree(roots)
+  return next.every((bookmark, index) => bookmark.id === bookmarks[index].id && (bookmark.depth ?? 0) === (bookmarks[index].depth ?? 0)) ? null : next
+}
+
 /**
  * The list after `deleted` pages are removed, matching how the main process
  * prunes the document's outline: a bookmark that went to a deleted page is
@@ -125,7 +187,7 @@ export function bookmarksAfterPageDelete(bookmarks: Bookmark[], deleted: number[
  * document's outline that happens to start on the same page.
  */
 export function toolbarBookmarkFor(bookmarks: Bookmark[], pageIndex: number) {
-  return bookmarks.find((bookmark) => bookmark.source !== 'document' && bookmark.pageIndex === pageIndex)
+  return bookmarks.find((bookmark) => bookmark.source === 'simple' && bookmark.pageIndex === pageIndex)
 }
 
 /** What the sidebar shows under a bookmark's title. */

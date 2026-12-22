@@ -26,6 +26,8 @@ const {
   PDFString,
 } = require('pdf-lib')
 
+const { annotationRefs, attachFields, copyLayers, fieldsOnPages } = require('./page-copy.cjs')
+
 const name = (value) => PDFName.of(value)
 const MAX_DEPTH = 512
 // Arrays whose elements are independent members: a removed member is taken
@@ -577,6 +579,8 @@ function detachRemovedPages(pdfDoc, removedRefs, { compact = true } = {}) {
   if (!removedPages.size) return { ...(compact ? compactUnreachable(pdfDoc) : { deleted: 0, cut: 0 }), outlineItems: 0, links: 0, fields: 0 }
   const { context } = pdfDoc
   const resolveNamed = namedDestinations(pdfDoc)
+  // Read the names now: links that use one are checked after it is removed.
+  resolveNamed('')
   const pointsToRemoved = (destination) => {
     const page = destinationPage(context, destination, resolveNamed)
     return page instanceof PDFRef && removedPages.has(page.tag)
@@ -601,8 +605,11 @@ function detachRemovedPages(pdfDoc, removedRefs, { compact = true } = {}) {
  * Here references to selected pages resolve to their copies, and references to
  * every other source page resolve to `excludedRefs` placeholders that
  * detachRemovedPages() then cuts.
+ *
+ * Names of places are private to a document, so links that use one get the
+ * place itself. With `catalog`, form fields and layer settings come along too.
  */
-function copyPagesRemapped(destDoc, srcDoc, indices) {
+function copyPagesRemapped(destDoc, srcDoc, indices, { catalog = false } = {}) {
   const copier = PDFObjectCopier.for(srcDoc.context, destDoc.context)
   const leaves = pageLeaves(srcDoc)
   const reserved = new Map()
@@ -626,13 +633,63 @@ function copyPagesRemapped(destDoc, srcDoc, indices) {
     copier.traversedObjects.set(leaf.ref, placeholder)
     excludedRefs.push(placeholder)
   }
+  resolveNamedLinks(srcDoc, indices.map((index) => leaves[index].node))
+  const form = catalog ? fieldsOnPages(srcDoc, [...new Set(indices)].map((index) => leaves[index].node)) : null
+  // A widget's parent leads to the widgets of other pages; it is rebuilt below.
+  for (const ref of form?.ancestors || []) {
+    const placeholder = destDoc.context.nextRef()
+    copier.traversedObjects.set(ref, placeholder)
+    excludedRefs.push(placeholder)
+  }
   const pages = selected.map(({ leaf, destRef }) => {
     if (!(leaf.node instanceof PDFPageLeaf)) throw new Error('A page of the source document is malformed.')
     const copied = copier.copy(leaf.node)
     destDoc.context.assign(destRef, copied)
+    // Numbers into the tag tree of the source mean something else here.
+    copied.delete(name('StructParents'))
+    for (const ref of annotationRefs(copied)) destDoc.context.lookup(ref)?.delete?.(name('StructParent'))
     return PDFPage.of(copied, destRef, destDoc)
   })
-  return { pages, excludedRefs }
+  let renamedFields = 0
+  if (form) {
+    const copy = (value) => copier.copy(value)
+    renamedFields = attachFields(destDoc, {
+      fields: form.fields,
+      sourceForm: srcDoc.catalog.lookupMaybe(name('AcroForm'), PDFDict),
+      copy,
+      widgetRef: (ref) => copier.traversedObjects.get(ref),
+    })
+    copyLayers(destDoc, srcDoc, copy)
+  }
+  return { pages, excludedRefs, renamedFields }
+}
+
+/** Links to a named place get the place itself, because the name stays behind. */
+function resolveNamedLinks(pdfDoc, pageNodes) {
+  const { context } = pdfDoc
+  const resolveNamed = namedDestinations(pdfDoc)
+  const explicit = (value, depth = 0) => {
+    const resolved = context.lookup(value)
+    if (resolved instanceof PDFArray) return resolved
+    if (depth > 8) return undefined
+    if (resolved instanceof PDFDict) return explicit(resolved.get(name('D')), depth + 1)
+    const key = textOf(resolved)
+    return key === undefined ? undefined : explicit(resolveNamed(key), depth + 1)
+  }
+  for (const node of pageNodes) {
+    for (const value of node.lookupMaybe(name('Annots'), PDFArray)?.asArray() || []) {
+      const annotation = context.lookup(value)
+      if (!(annotation instanceof PDFDict)) continue
+      const action = annotation.lookup(name('A'))
+      for (const [holder, key] of [[annotation, 'Dest'], [goToDestination(context, action) === undefined ? null : action, 'D']]) {
+        const destination = holder?.get(name(key))
+        if (destination === undefined || context.lookup(destination) instanceof PDFArray) continue
+        const place = explicit(destination)
+        if (place) holder.set(name(key), place)
+        else holder.delete(name(key))
+      }
+    }
+  }
 }
 
 /** Drop annotations (already taken off their pages) with their form fields and every reference to them. */

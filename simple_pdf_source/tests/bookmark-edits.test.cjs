@@ -253,3 +253,68 @@ test('bookmarks edited after a page delete save without dangling destinations', 
   ])
   assert.ok(saved.every((item) => !String(item.target).includes('missing')))
 })
+
+test('bookmarks move up, down, in and out with what is nested under them, and only where they can', async () => {
+  const { moveBookmark } = await bookmarks
+  const list = [entry('a', 'A', 0, 0), entry('b', 'B', 0, 1), entry('b1', 'B1', 1, 2), entry('c', 'C', 0, 3)]
+  const moved = (id, move, from = list) => moveBookmark(from, id, move)?.map((item) => `${'-'.repeat(item.depth)}${item.id}`).join(' ') ?? null
+  assert.equal(moved('b', 'up'), 'b -b1 a c')
+  assert.equal(moved('b', 'down'), 'a c b -b1')
+  assert.equal(moved('b', 'in'), 'a -b --b1 c')
+  assert.equal(moved('b1', 'out'), 'a b b1 c')
+  assert.equal(moved('b1', 'up'), null)
+  assert.equal(moved('a', 'up'), null)
+  assert.equal(moved('a', 'in'), null)
+  assert.equal(moved('a', 'out'), null)
+  assert.equal(moved('c', 'down'), null)
+  assert.equal(moved('missing', 'up'), null)
+  assert.deepEqual(list.map((item) => item.depth), [0, 0, 1, 0], 'the list before the move is kept for undo')
+})
+
+test('a bookmark is dropped before, after or into another one, never into itself', async () => {
+  const { dropBookmark } = await bookmarks
+  const list = [entry('a', 'A', 0, 0), entry('b', 'B', 0, 1), entry('b1', 'B1', 1, 2), entry('c', 'C', 0, 3)]
+  const dropped = (...where) => dropBookmark(list, ...where)?.map((item) => `${'-'.repeat(item.depth)}${item.id}`).join(' ') ?? null
+  assert.equal(dropped('c', 'a', 'before'), 'c a b -b1')
+  assert.equal(dropped('a', 'b', 'after'), 'b -b1 a c')
+  assert.equal(dropped('c', 'b', 'inside'), 'a b -c -b1')
+  assert.equal(dropped('b', 'b1', 'after'), null)
+  assert.equal(dropped('b', 'b', 'inside'), null)
+  assert.equal(dropped('a', 'b', 'before'), null, 'the same place is no change')
+})
+
+test('moved bookmarks of the document keep their exact places and links in the saved file', async () => {
+  const { bookmarksFromOutline, dropBookmark, moveBookmark } = await bookmarks
+  const bytes = await outlineFixture()
+  let list = bookmarksFromOutline(await pdfjsOutline(bytes))
+  const id = (label) => list.find((item) => item.label === label).id
+  list = moveBookmark(list, id('Chapter 3'), 'up')
+  list = moveBookmark(list, id('Chapter 2'), 'out')
+  list = dropBookmark(list, id('Notes'), id('Chapter 1'), 'inside')
+  list = dropBookmark(list, id('Website'), id('Chapter 2'), 'after')
+  assert.deepEqual(await savedOutline(await saveWithBookmarks(bytes, list)), [
+    { title: 'Chapter 1', depth: 0, target: 'page1 XYZ 72 700 2' },
+    { title: 'Notes', depth: 1, target: 'GoTo:page5 Fit' },
+    { title: 'Part II', depth: 0, target: null },
+    { title: 'Chapter 3', depth: 1, target: 'page3 FitH 300' },
+    { title: 'Chapter 2', depth: 0, target: 'page2 XYZ 0 500 null' },
+    { title: 'Website', depth: 0, target: 'URI:https://example.com/guide' },
+  ])
+})
+
+test('bookmarks of added pages go where the pages are and are written with their exact places', async () => {
+  const { bookmarksAfterInsert, bookmarksFromOutline } = await bookmarks
+  const bytes = await outlineFixture()
+  const list = bookmarksFromOutline(await pdfjsOutline(bytes))
+  let next = 0
+  const imported = [
+    { title: 'Added', depth: 0, pageIndex: 3 },
+    { title: 'Detail', depth: 1, pageIndex: 4, view: ['XYZ', 10, 300, null] },
+  ]
+  // As if pages 4 and 5 of the fixture had just been added there.
+  const merged = bookmarksAfterInsert(list.map((item) => ({ ...item })), 3, 1, imported, () => `new-${next += 1}`)
+  assert.deepEqual(merged.map((item) => `${'-'.repeat(item.depth)}${item.label}@${item.pageIndex}`), ['Chapter 1@0', 'Website@null', 'Part II@null', '-Chapter 2@1', '-Chapter 3@2', 'Added@3', '-Detail@4', 'Notes@5'])
+  const saved = await savedOutline(await saveWithBookmarks(bytes, merged.filter((item) => item.label !== 'Notes')))
+  assert.deepEqual(saved.slice(-2), [{ title: 'Added', depth: 0, target: 'page4 Fit' }, { title: 'Detail', depth: 1, target: 'page5 XYZ 10 300 null' }])
+  assert.deepEqual(bookmarksAfterInsert(list, 0, 2, undefined, () => '').map((item) => item.pageIndex), [2, null, null, 3, 4, 6])
+})

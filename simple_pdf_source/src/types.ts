@@ -337,7 +337,10 @@ export interface Bookmark {
   pageIndex: number | null
   label: string
   depth?: number
-  source?: 'document' | 'simple'
+  /** 'imported' came with pages added from another file and is not in this PDF yet. */
+  source?: 'document' | 'simple' | 'imported'
+  /** Where on the page an imported bookmark goes: ['XYZ', left, top, zoom], ['Fit'] … */
+  view?: Array<string | number | null> | null
   expanded?: boolean
   bold?: boolean
   italic?: boolean
@@ -439,6 +442,8 @@ export interface InsertResult {
   added: number
   skipped?: Array<{ name: string; code?: string | null; reason: string }>
   warnings?: string[]
+  /** Bookmarks of the added files, with their new page numbers. */
+  bookmarks?: Array<{ title: string; depth: number; pageIndex: number | null; view?: Bookmark['view']; url?: string | null; bold?: boolean; italic?: boolean; color?: number[] | null; expanded?: boolean }>
 }
 
 /** The part of a text selection that lies on one page, ready to be marked. */

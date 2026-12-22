@@ -72,6 +72,7 @@ function replacePdfOutlines(pdfDoc, entries, pdfLib) {
       title,
       depth,
       pageIndex,
+      view: Array.isArray(entry.view) ? entry.view : null,
       url: typeof entry.url === 'string' && entry.url.trim() ? entry.url.trim() : null,
       bold: entry.bold === true,
       italic: entry.italic === true,
@@ -272,14 +273,78 @@ function retargetIfMoved(node, targets, pageRefs, pdfLib) {
   if (dict.get(PDFName.of('A')) !== undefined && targets.isGoTo(dict)) dict.delete(PDFName.of('A'))
 }
 
+/** The view of a destination as plain values: ['XYZ', left, top, zoom], ['Fit'] … */
+function validView(view) {
+  const values = { XYZ: 3, Fit: 0, FitH: 1, FitV: 1, FitR: 4, FitB: 0, FitBH: 1, FitBV: 1 }
+  if (!view || !Object.hasOwn(values, view[0])) return null
+  const numbers = Array.from({ length: values[view[0]] }, (_, index) => Number.isFinite(view[index + 1]) ? view[index + 1] : null)
+  return [view[0], ...numbers]
+}
+
+/**
+ * The outline as a flat pre-order list, for pages that move to another document.
+ * @returns {{ title: string, depth: number, pageIndex: number | null, view: (string | number | null)[] | null, url: string | null, bold: boolean, italic: boolean, color: number[] | null, expanded: boolean }[]}
+ */
+function outlineEntries(pdfDoc, pdfLib) {
+  const { PDFArray, PDFDict, PDFHexString, PDFName, PDFNumber, PDFString } = pdfLib
+  const targets = destinationResolver(pdfDoc, pdfLib, pdfDoc.getPages().map((page) => page.ref))
+  const entries = []
+  const visit = (nodes) => {
+    for (const { dict, title, depth, children } of nodes) {
+      const pageIndex = targets.pageOf(dict)
+      const place = pageIndex === null ? null : targets.arrayOf(dict)
+      const action = dict.lookup(PDFName.of('A'))
+      const address = action instanceof PDFDict ? action.lookup(PDFName.of('URI')) : undefined
+      const flags = dict.lookup(PDFName.of('F'))
+      const color = dict.lookup(PDFName.of('C'))
+      const count = dict.lookup(PDFName.of('Count'))
+      entries.push({
+        title,
+        depth,
+        pageIndex,
+        view: place ? place.asArray().slice(1).map((value) => { const item = pdfDoc.context.lookup(value); return item instanceof PDFName ? item.decodeText() : item instanceof PDFNumber ? item.asNumber() : null }) : null,
+        url: address instanceof PDFString || address instanceof PDFHexString ? address.decodeText() : null,
+        bold: flags instanceof PDFNumber && Boolean(flags.asNumber() & 2),
+        italic: flags instanceof PDFNumber && Boolean(flags.asNumber() & 1),
+        color: color instanceof PDFArray ? color.asArray().map((value) => value instanceof PDFNumber ? value.asNumber() : 0) : null,
+        expanded: !(count instanceof PDFNumber && count.asNumber() < 0),
+      })
+      visit(children)
+    }
+  }
+  visit(readOutlineTree(pdfDoc, pdfLib).top?.children || [])
+  return entries
+}
+
+/**
+ * The part of an outline that belongs to some of the pages. A bookmark of a
+ * page left behind stays only as the heading of bookmarks that are kept.
+ * @param {ReturnType<typeof outlineEntries>} entries
+ * @param {Map<number, number>} pages old page index to new page index
+ */
+function outlineForPages(entries, pages) {
+  const kept = []
+  let needed = -1 // the depth whose heading is still missing, reading backwards
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]
+    const page = entry.pageIndex === null ? undefined : pages.get(entry.pageIndex)
+    if (page === undefined && !entry.url && needed !== entry.depth) continue
+    kept.unshift({ ...entry, pageIndex: page ?? null, view: page === undefined ? null : entry.view })
+    needed = entry.depth - 1
+  }
+  return kept
+}
+
 function newOutlineItem(node, context, pageRefs, pdfLib) {
-  const { PDFArray, PDFDict, PDFHexString, PDFName, PDFNumber } = pdfLib
+  const { PDFArray, PDFDict, PDFHexString, PDFName, PDFNull, PDFNumber } = pdfLib
   const map = new Map()
   map.set(PDFName.of('Title'), PDFHexString.fromText(node.title))
   if (node.pageIndex !== null) {
     const destination = PDFArray.withContext(context)
     destination.push(pageRefs[node.pageIndex])
-    destination.push(PDFName.of('Fit'))
+    const view = validView(node.view)
+    destination.push(PDFName.of(view ? view[0] : 'Fit'))
+    for (const value of view?.slice(1) || []) destination.push(value === null ? PDFNull : PDFNumber.of(value))
     map.set(PDFName.of('Dest'), destination)
   } else if (node.url) {
     map.set(PDFName.of('A'), context.obj({ S: 'URI', URI: PDFHexString.fromText(node.url) }))
@@ -407,4 +472,4 @@ function normalizeColor(value) {
   return channels
 }
 
-module.exports = { replacePdfOutlines }
+module.exports = { outlineEntries, outlineForPages, replacePdfOutlines }

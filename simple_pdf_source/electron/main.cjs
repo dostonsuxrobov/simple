@@ -4,7 +4,8 @@ const path = require('node:path')
 const os = require('node:os')
 const crypto = require('node:crypto')
 const { pathToFileURL } = require('node:url')
-const { replacePdfOutlines } = require('./pdf-outlines.cjs')
+const { outlineEntries, outlineForPages, replacePdfOutlines } = require('./pdf-outlines.cjs')
+const { duplicatePage } = require('./page-copy.cjs')
 const { removePageImageDraws } = require('./pdf-content-edits.cjs')
 const { removeNativeText } = require('./text-removal.cjs')
 const {
@@ -355,6 +356,12 @@ function markHelpers(pdfDoc) {
 
 async function applyMutation(data, operation) {
   let pdfDoc = await loadPdf(data)
+  // An XFA layer lists its own pages and is shown in preference to the fields
+  // (which hold the same values), so it cannot stay when the pages change.
+  if (['delete', 'reorder', 'duplicate', 'blank'].includes(operation.type)) {
+    const { PDFDict, PDFName } = getPdfLib()
+    pdfDoc.catalog.lookupMaybe(PDFName.of('AcroForm'), PDFDict)?.delete(PDFName.of('XFA'))
+  }
   switch (operation.type) {
     case 'delete': {
       const indices = [...new Set(operation.indices || [])]
@@ -393,8 +400,7 @@ async function applyMutation(data, operation) {
       let inserted = 0
       for (const originalIndex of indices) {
         const sourceIndex = originalIndex + inserted
-        const [copy] = await pdfDoc.copyPages(pdfDoc, [sourceIndex])
-        pdfDoc.insertPage(sourceIndex + 1, copy)
+        duplicatePage(pdfDoc, sourceIndex, pageLeaves(pdfDoc))
         inserted += 1
       }
       break
@@ -499,7 +505,9 @@ function withoutNamePrefix(error, name) {
  * on its own: one that cannot be read is skipped and reported in `skipped`
  * (never silently, and never aborting the others).
  * @param {{name: string, sourcePath?: string, read: () => Promise<Buffer>}[]} sources
- * @returns {Promise<{data: Uint8Array, added: number, skipped: {name: string, code: string|null, reason: string}[], warnings: string[]}>}
+ * Bookmarks of the sources are returned, not written: the window keeps the
+ * list and its undo history, and writes it when the document is saved.
+ * @returns {Promise<{data: Uint8Array, added: number, skipped: {name: string, code: string|null, reason: string}[], warnings: string[], bookmarks: object[]}>}
  */
 async function insertSources(baseData, insertIndex, sources) {
   const baseDoc = await loadPdf(baseData)
@@ -508,18 +516,23 @@ async function insertSources(baseData, insertIndex, sources) {
   let targetIndex = start
   const skipped = []
   const warnings = []
+  const bookmarks = []
   let firstError = null
   for (const source of sources) {
     try {
       const converted = await importAsPdf(await source.read(), source.name, source.sourcePath)
       const sourceDoc = await loadSourcePdf(converted.data, source.name)
-      if (sourceDoc.getForm().getFields().length) {
-        throw new Error(`“${source.name}” contains interactive form fields. Flatten or print it to a static PDF before adding its pages.`)
-      }
       // Links between the inserted pages point at their inserted copies, not
       // at hidden duplicates of the source pages.
-      const { pages } = copyPagesRemapped(baseDoc, sourceDoc, sourceDoc.getPageIndices())
+      const { pages, renamedFields } = copyPagesRemapped(baseDoc, sourceDoc, sourceDoc.getPageIndices(), { catalog: true })
+      const firstPage = targetIndex
       for (const page of pages) baseDoc.insertPage(targetIndex++, page)
+      const outline = outlineEntries(sourceDoc, getPdfLib())
+      if (outline.length) {
+        bookmarks.push({ title: safeBaseName(source.name), depth: 0, pageIndex: firstPage })
+        for (const entry of outline) bookmarks.push({ ...entry, depth: entry.depth + 1, pageIndex: entry.pageIndex === null ? null : entry.pageIndex + firstPage })
+      }
+      if (renamedFields) warnings.push(`${source.name}: ${renamedFields === 1 ? '1 form field was' : `${renamedFields} form fields were`} renamed, because this document already has ${renamedFields === 1 ? 'one' : 'fields'} with the same name.`)
       for (const warning of converted.warnings) warnings.push(`${source.name}: ${warning}`)
     } catch (error) {
       firstError ||= error
@@ -537,6 +550,7 @@ async function insertSources(baseData, insertIndex, sources) {
     added: baseDoc.getPageCount() - originalCount,
     skipped,
     warnings,
+    bookmarks,
   }
 }
 
@@ -587,9 +601,11 @@ async function exportedPages(data, indices, suggestedName) {
   // pdf-lib's copyPages() also copied every page that a link, bookmark-like
   // destination or annotation of a selected page referred to, as hidden
   // content. Copy only the selected pages and cut references to the others.
-  const { pages, excludedRefs } = copyPagesRemapped(resultDoc, sourceDoc, validIndices)
+  const { pages, excludedRefs } = copyPagesRemapped(resultDoc, sourceDoc, validIndices, { catalog: true })
   pages.forEach((page) => resultDoc.addPage(page))
   detachRemovedPages(resultDoc, excludedRefs)
+  const outline = outlineForPages(outlineEntries(sourceDoc, getPdfLib()), new Map(validIndices.map((index, position) => [index, position])))
+  if (outline.length) replacePdfOutlines(resultDoc, outline, getPdfLib())
   resultDoc.setTitle(safeBaseName(suggestedName || 'Exported pages'))
   resultDoc.setProducer('simple')
   return resultDoc.save({ useObjectStreams: true })
