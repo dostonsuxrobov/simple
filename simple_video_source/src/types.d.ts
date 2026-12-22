@@ -28,6 +28,8 @@ declare global {
     path: string
     name: string
     openedAt: number
+    /** Where playback stopped, in seconds, when it is worth resuming there. */
+    position?: number
   }
 
   interface VideoExportResult {

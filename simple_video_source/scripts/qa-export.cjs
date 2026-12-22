@@ -72,15 +72,20 @@ async function main() {
   let stderr = ''
 
   try {
-    const generated = spawnSync('ffmpeg', [
-      '-hide_banner', '-loglevel', 'error', '-y',
-      '-f', 'lavfi', '-i', 'color=c=0x356a9f:s=320x180:d=1:r=12',
-      '-f', 'lavfi', '-i', 'color=c=0xe63020:s=320x180:d=1:r=12',
-      '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0[v]', '-map', '[v]',
-      '-c:v', 'libvpx-vp9', '-pix_fmt', 'yuv420p', '-an', fixturePath,
-    ], { encoding: 'utf8' })
-    if (generated.error || generated.status !== 0) {
-      throw new Error(`Could not generate the WebM QA fixture. ${generated.error?.message || generated.stderr || ''}`.trim())
+    // SIMPLE_VIDEO_QA_FIXTURE: a ready-made clip with the same properties, for computers without FFmpeg.
+    if (process.env.SIMPLE_VIDEO_QA_FIXTURE) {
+      await fs.copyFile(process.env.SIMPLE_VIDEO_QA_FIXTURE, fixturePath)
+    } else {
+      const generated = spawnSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-f', 'lavfi', '-i', 'color=c=0x356a9f:s=320x180:d=1:r=12',
+        '-f', 'lavfi', '-i', 'color=c=0xe63020:s=320x180:d=1:r=12',
+        '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0[v]', '-map', '[v]',
+        '-c:v', 'libvpx-vp9', '-pix_fmt', 'yuv420p', '-an', fixturePath,
+      ], { encoding: 'utf8' })
+      if (generated.error || generated.status !== 0) {
+        throw new Error(`Could not generate the WebM QA fixture. ${generated.error?.message || generated.stderr || ''}`.trim())
+      }
     }
     await fs.mkdir(printDirectory, { recursive: true })
     await fs.mkdir(qaArtifactDirectory, { recursive: true })
@@ -88,7 +93,8 @@ async function main() {
     child = spawn(electronPath, [
       `--remote-debugging-port=${port}`,
       `--user-data-dir=${profileDirectory}`,
-      projectDirectory,
+      ...(process.env.SIMPLE_VIDEO_QA_ARGUMENTS || '').split(' ').filter(Boolean),
+      process.env.SIMPLE_VIDEO_QA_APP || projectDirectory,
       fixturePath,
     ], {
       cwd: projectDirectory,
@@ -136,17 +142,11 @@ async function main() {
     }
 
     await waitFor(`document.querySelector('video')?.readyState >= 2 && document.querySelector('video')?.videoWidth === 320`, 'the decoded video frame')
-    const toolbar = await evaluate(`(() => {
-      const button = [...document.querySelectorAll('.top-toolbar button')].find((item) => item.textContent.includes('Export As'))
-      return { exists: Boolean(button), visible: Boolean(button && button.getBoundingClientRect().width && button.getBoundingClientRect().height), title: button?.title || '' }
-    })()`)
-    assert.deepEqual(toolbar, { exists: true, visible: true, title: 'Export As (Ctrl+Shift+E)' })
-
-    const printToolbar = await evaluate(`(() => {
-      const button = [...document.querySelectorAll('.top-toolbar button')].find((item) => item.textContent.includes('Print'))
-      return { exists: Boolean(button), visible: Boolean(button && button.getBoundingClientRect().width && button.getBoundingClientRect().height), title: button?.title || '' }
-    })()`)
-    assert.deepEqual(printToolbar, { exists: true, visible: true, title: 'Print current frame (Ctrl+P)' })
+    await evaluate(`document.querySelector('button[title="More"]').click()`)
+    await waitFor(`Boolean(document.querySelector('.compact-menu'))`, 'the More menu')
+    const menuItems = await evaluate(`[...document.querySelectorAll('.compact-menu [role="menuitem"]')].map((item) => item.innerText.replace(/\\s+/g, ' ').trim())`)
+    assert.ok(menuItems.includes('Export As Ctrl Shift E'), `Export As is missing: ${menuItems}`)
+    assert.ok(menuItems.includes('Print current frame Ctrl P'), `Print is missing: ${menuItems}`)
 
     await evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', code: 'KeyP', ctrlKey: true, bubbles: true, cancelable: true }))`)
     await waitFor(`Boolean(document.querySelector('.video-print-dialog'))`, 'the current-frame print dialog')
@@ -164,7 +164,7 @@ async function main() {
       controlWidth: Math.round(document.querySelector('.video-print-controls').getBoundingClientRect().width),
       previewWidth: Math.round(document.querySelector('.video-print-preview').getBoundingClientRect().width),
       actionDisabled: document.querySelector('.video-print-action')?.disabled,
-      source: document.querySelector('.video-print-source')?.textContent.replace(/\s+/g, ' ').trim(),
+      source: document.querySelector('#video-print-description')?.textContent.replace(/\s+/g, ' ').trim(),
     }))()`)
     assert.equal(printDialog.paper, 'letter')
     assert.equal(printDialog.orientation, 'landscape')
@@ -340,8 +340,7 @@ async function main() {
     assert.equal(await evaluate(`document.querySelector('video').currentTime`),0.2)
 
     const result = {
-      toolbar,
-      printToolbar,
+      menuItems,
       printPreview: { paper: 'Letter', twoPane: true, capturedResolution: '320 × 180', finalPdfBytes: printPdf.length },
       options: options.map((option) => option.text),
       pngBytes: png.length,

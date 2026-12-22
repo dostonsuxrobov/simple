@@ -29,7 +29,7 @@ app.whenReady().then(async()=>{
     assert.equal(fitGeometry.mode,'contain')
     assert.ok(fitGeometry.width<=fitGeometry.stageWidth+1&&fitGeometry.height<=fitGeometry.stageHeight+1,`Fit must show the entire portrait frame without overflowing its stage: ${JSON.stringify(fitGeometry)}`)
     const capture=async(seconds,format='PNG image')=>{
-      await evaluate(`document.querySelector('[title="Export As (Ctrl+Shift+E)"]').click()`)
+      await evaluate(`window.dispatchEvent(new KeyboardEvent('keydown',{key:'E',code:'KeyE',ctrlKey:true,shiftKey:true,bubbles:true}))`)
       await until(`Boolean(document.querySelector('.export-modal'))`,'export dialog')
       const began=performance.now(),before=saveChoices.length
       await evaluate(`(()=>{const v=document.querySelector('video');for(const time of [60.25,.25,33.75,${seconds}])v.currentTime=time;[...document.querySelectorAll('.export-options button')].find(b=>b.textContent.includes(${JSON.stringify(format)})).click()})()`)
@@ -55,7 +55,7 @@ app.whenReady().then(async()=>{
     cases.push(await capture(15.25,'JPEG image'))
 
     // Changing the playhead during decoding must fail rather than label a wrong frame.
-    await evaluate(`document.querySelector('[title="Export As (Ctrl+Shift+E)"]').click()`)
+    await evaluate(`window.dispatchEvent(new KeyboardEvent('keydown',{key:'E',code:'KeyE',ctrlKey:true,shiftKey:true,bubbles:true}))`)
     await until(`Boolean(document.querySelector('.export-modal'))`,'race export dialog')
     const beforeRace=saveChoices.length
     await evaluate(`(()=>{const v=document.querySelector('video');v.currentTime=62.25;[...document.querySelectorAll('.export-options button')].find(b=>b.textContent.includes('PNG image')).click();setTimeout(()=>{v.currentTime=4.25},0)})()`)

@@ -122,8 +122,9 @@ html, body { margin: 0; min-height: 100%; padding: 0; font-family: Arial, sans-s
 .frame-metadata strong { max-width:65%; font-weight:650; }
 .frame-metadata span { color:#555; }
 @media screen {
-  html { background:#e5e5e5; }
-  body { width:max-content; min-width:100%; display:flex; justify-content:center; padding:24px; background:#e5e5e5; zoom:var(--preview-zoom); }
+  html, body { background:transparent; }
+  html { scrollbar-width:thin; scrollbar-color:#8a8a8a transparent; }
+  body { width:max-content; min-width:100%; display:flex; justify-content:center; padding:24px; zoom:var(--preview-zoom); }
   .print-page { flex:none; box-shadow:0 3px 18px rgba(0,0,0,.24); }
 }
 @media print {

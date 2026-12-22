@@ -81,19 +81,25 @@ async function main() {
   let stderr = ''
 
   try {
-    const generated = spawnSync('ffmpeg', [
-      '-hide_banner', '-loglevel', 'error', '-y',
-      '-f', 'lavfi', '-i', 'color=c=0x356a9f:s=320x180:d=2:r=12',
-      '-c:v', 'libvpx-vp9', '-pix_fmt', 'yuv420p', '-an', fixturePath,
-    ], { encoding: 'utf8' })
-    if (generated.error || generated.status !== 0) {
-      throw new Error(`Could not generate the WebM QA fixture. ${generated.error?.message || generated.stderr || ''}`.trim())
+    // SIMPLE_VIDEO_QA_FIXTURE: a ready-made clip with the same properties, for computers without FFmpeg.
+    if (process.env.SIMPLE_VIDEO_QA_FIXTURE) {
+      await fs.copyFile(process.env.SIMPLE_VIDEO_QA_FIXTURE, fixturePath)
+    } else {
+      const generated = spawnSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-f', 'lavfi', '-i', 'color=c=0x356a9f:s=320x180:d=2:r=12',
+        '-c:v', 'libvpx-vp9', '-pix_fmt', 'yuv420p', '-an', fixturePath,
+      ], { encoding: 'utf8' })
+      if (generated.error || generated.status !== 0) {
+        throw new Error(`Could not generate the WebM QA fixture. ${generated.error?.message || generated.stderr || ''}`.trim())
+      }
     }
 
     child = spawn(electronPath, [
       `--remote-debugging-port=${port}`,
       `--user-data-dir=${profileDirectory}`,
-      projectDirectory,
+      ...(process.env.SIMPLE_VIDEO_QA_ARGUMENTS || '').split(' ').filter(Boolean),
+      process.env.SIMPLE_VIDEO_QA_APP || projectDirectory,
       fixturePath,
     ], {
       cwd: projectDirectory,

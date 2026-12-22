@@ -77,7 +77,7 @@ function createWindow(openPath = null) {
     minHeight: 500,
     show: false,
     frame: false,
-    backgroundColor: '#111111',
+    backgroundColor: openPath ? '#0a0a0a' : '#ffffff',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,

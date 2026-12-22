@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
-import { CircleAlert, FileVideo2, LoaderCircle, Printer, X } from 'lucide-react'
+import { CircleAlert, Printer, X } from 'lucide-react'
+import { formatTime } from './format'
 
 interface PrintDialogProps {
   session: VideoPrintSession
@@ -185,24 +186,20 @@ export function PrintDialog({ session, onClose }: PrintDialogProps) {
   const scalePercent = preview ? Math.round(preview.placement.scale * 100) : null
 
   return (
-    <div className="modal-backdrop video-print-backdrop" onMouseDown={(event) => event.currentTarget === event.target && !printing && onClose()}>
-      <section ref={dialogRef} className="video-print-dialog" role="dialog" aria-modal="true" aria-labelledby="video-print-title" aria-describedby="video-print-description" tabIndex={-1} onKeyDown={handleKeyDown}>
+    <div className="modal-backdrop ui-overlay" onMouseDown={(event) => event.currentTarget === event.target && !printing && onClose()}>
+      <section ref={dialogRef} className="video-print-dialog ui-dialog" role="dialog" aria-modal="true" aria-labelledby="video-print-title" aria-describedby="video-print-description" tabIndex={-1} onKeyDown={handleKeyDown}>
         <header className="video-print-heading">
-          <span className="modal-mark"><Printer /></span>
-          <div><h2 id="video-print-title">Print current frame</h2><p id="video-print-description">Choose the page setup on the left and check the exact printed page on the right.</p></div>
-          <button type="button" aria-label="Close print dialog" disabled={printing} onClick={onClose}><X /></button>
+          <div><h2 id="video-print-title">Print current frame</h2><p id="video-print-description">{session.sourceName} · {formatTime(session.seconds)} · {session.width} × {session.height}px</p></div>
+          <button className="ui-button ghost icon sm" type="button" aria-label="Close print dialog" disabled={printing} onClick={onClose}><X /></button>
         </header>
 
         <div className="video-print-columns">
           <aside className="video-print-controls" aria-label="Print options">
             <div className="video-print-controls-scroll">
-              <div className="video-print-source"><FileVideo2 /><span><strong>{session.sourceName}</strong><small>Frame at {formatFrameTime(session.seconds)} · {session.width} × {session.height}px</small></span></div>
-
               <fieldset className="video-print-group" disabled={printing}>
                 <legend>Printer</legend>
                 <label>
-                  <span>Print on</span>
-                  <select ref={firstControlRef} aria-label="Printer" disabled={!printers?.length} value={deviceName} onChange={(event) => setDeviceName(event.target.value)}>
+                  <select className="ui-input" ref={firstControlRef} aria-label="Printer" disabled={!printers?.length} value={deviceName} onChange={(event) => setDeviceName(event.target.value)}>
                     {!printers?.length && <option value="">{printers ? 'No printer found' : 'Looking for printers…'}</option>}
                     {printers?.map((item) => <option key={item.name} value={item.name}>{item.displayName}{item.isDefault && item.name ? ' (default)' : ''}{item.available ? '' : ' (paused)'}</option>)}
                   </select>
@@ -211,42 +208,42 @@ export function PrintDialog({ session, onClose }: PrintDialogProps) {
 
               <fieldset className="video-print-group" disabled={printing}>
                 <legend>Page setup</legend>
-                <label><span>Paper</span><select aria-label="Print paper size" value={options.paperSize} onChange={(event) => setOptions((current) => ({ ...current, paperSize: event.target.value as VideoPrintOptions['paperSize'] }))}><option value="letter">Letter — 8.5 × 11 in</option><option value="a4">A4 — 210 × 297 mm</option><option value="legal">Legal — 8.5 × 14 in</option></select></label>
-                <label><span>Orientation</span><select aria-label="Print orientation" value={options.orientation} onChange={(event) => setOptions((current) => ({ ...current, orientation: event.target.value as VideoPrintOptions['orientation'] }))}><option value="landscape">Landscape</option><option value="portrait">Portrait</option></select></label>
-                <label><span>Margins</span><select aria-label="Print margins" value={options.margins} onChange={(event) => setOptions((current) => ({ ...current, margins: event.target.value as VideoPrintOptions['margins'] }))}><option value="normal">Normal — 0.5 in</option><option value="narrow">Narrow — 0.25 in</option><option value="wide">Wide — 0.75 in</option></select></label>
+                <label><span>Paper</span><select className="ui-input" aria-label="Print paper size" value={options.paperSize} onChange={(event) => setOptions((current) => ({ ...current, paperSize: event.target.value as VideoPrintOptions['paperSize'] }))}><option value="letter">Letter — 8.5 × 11 in</option><option value="a4">A4 — 210 × 297 mm</option><option value="legal">Legal — 8.5 × 14 in</option></select></label>
+                <label><span>Orientation</span><select className="ui-input" aria-label="Print orientation" value={options.orientation} onChange={(event) => setOptions((current) => ({ ...current, orientation: event.target.value as VideoPrintOptions['orientation'] }))}><option value="landscape">Landscape</option><option value="portrait">Portrait</option></select></label>
+                <label><span>Margins</span><select className="ui-input" aria-label="Print margins" value={options.margins} onChange={(event) => setOptions((current) => ({ ...current, margins: event.target.value as VideoPrintOptions['margins'] }))}><option value="normal">Normal — 0.5 in</option><option value="narrow">Narrow — 0.25 in</option><option value="wide">Wide — 0.75 in</option></select></label>
               </fieldset>
 
               <fieldset className="video-print-group" disabled={printing}>
                 <legend>Frame placement</legend>
-                <label><span>Size</span><select aria-label="Print scaling" value={options.scaleMode} onChange={(event) => setOptions((current) => ({ ...current, scaleMode: event.target.value as VideoPrintOptions['scaleMode'] }))}><option value="fit">Fit — show the whole frame</option><option value="fill">Fill — crop to the paper</option><option value="actual">Actual pixels at 96 PPI</option><option value="custom">Custom scale</option></select></label>
+                <label><span>Size</span><select className="ui-input" aria-label="Print scaling" value={options.scaleMode} onChange={(event) => setOptions((current) => ({ ...current, scaleMode: event.target.value as VideoPrintOptions['scaleMode'] }))}><option value="fit">Fit — show the whole frame</option><option value="fill">Fill — crop to the paper</option><option value="actual">Actual pixels at 96 PPI</option><option value="custom">Custom scale</option></select></label>
                 <div className={`video-custom-scale${options.scaleMode === 'custom' ? '' : ' is-disabled'}`}>
                   <label htmlFor="video-print-custom-scale">Custom scale</label>
                   <input id="video-print-custom-scale" aria-label="Custom print scale" type="range" min="10" max="400" step="5" disabled={options.scaleMode !== 'custom'} value={options.customScale} onChange={(event) => setOptions((current) => ({ ...current, customScale: Number(event.target.value) }))} />
-                  <label className="video-scale-number"><input aria-label="Custom scale percentage" type="number" min="10" max="400" step="5" disabled={options.scaleMode !== 'custom'} value={options.customScale} onChange={(event) => setOptions((current) => ({ ...current, customScale: Math.max(10, Math.min(400, Number(event.target.value) || 10)) }))} /><span>%</span></label>
+                  <label className="video-scale-number"><input className="ui-input" aria-label="Custom scale percentage" type="number" min="10" max="400" step="5" disabled={options.scaleMode !== 'custom'} value={options.customScale} onChange={(event) => setOptions((current) => ({ ...current, customScale: Math.max(10, Math.min(400, Number(event.target.value) || 10)) }))} /><span>%</span></label>
                 </div>
               </fieldset>
 
               <fieldset className="video-print-group video-output-options" disabled={printing}>
                 <legend>Output</legend>
-                <label><span>Color</span><select aria-label="Print color mode" value={options.colorMode} onChange={(event) => setOptions((current) => ({ ...current, colorMode: event.target.value as VideoPrintOptions['colorMode'] }))}><option value="color">Color</option><option value="grayscale">Black and white</option></select></label>
+                <label><span>Color</span><select className="ui-input" aria-label="Print color mode" value={options.colorMode} onChange={(event) => setOptions((current) => ({ ...current, colorMode: event.target.value as VideoPrintOptions['colorMode'] }))}><option value="color">Color</option><option value="grayscale">Black and white</option></select></label>
                 <label className="video-print-check"><input type="checkbox" checked={options.metadata} onChange={(event) => setOptions((current) => ({ ...current, metadata: event.target.checked }))} /><span><strong>Frame details</strong><small>Print filename, time, and resolution below the image.</small></span></label>
               </fieldset>
 
               {preview?.placement.cropped && <p className="video-print-warning"><CircleAlert /> Parts of the frame are outside the printable area. Choose Fit to show the complete image.</p>}
               {error && <p className="video-print-error" role="alert">{error}</p>}
             </div>
-            <footer className="video-print-actions"><span>{printers && !printers.length ? 'No printer is set up on this computer. Add one in the system printer settings, then open Print again.' : printer && !printer.available ? 'This printer is paused: the job waits until it is resumed.' : 'Prints right away, without another dialog.'}</span><div><button type="button" className="video-print-cancel" disabled={printing} onClick={onClose}>Cancel</button><button type="button" className="video-print-action" disabled={!canPrint} onClick={() => void submit()}><Printer />{printing ? 'Printing…' : 'Print'}</button></div></footer>
+            <footer className="video-print-actions"><span>{printers && !printers.length ? 'No printer is set up on this computer. Add one in the system printer settings, then open Print again.' : printer && !printer.available ? 'This printer is paused: the job waits until it is resumed.' : 'Prints right away, without another dialog.'}</span><div><button type="button" className="ui-button outline video-print-cancel" disabled={printing} onClick={onClose}>Cancel</button><button type="button" className="ui-button video-print-action" disabled={!canPrint} onClick={() => void submit()}><Printer />{printing ? 'Printing…' : 'Print'}</button></div></footer>
           </aside>
 
           <section className="video-print-preview" aria-label="Live print preview" aria-busy={previewing}>
             <div className="video-print-preview-toolbar">
               <div><strong>{preview ? `${preview.page.label} · ${options.orientation === 'landscape' ? 'Landscape' : 'Portrait'}` : 'Preparing page…'}</strong>{preview && <small>{scalePercent}% frame scale{preview.placement.cropped ? ' · cropped' : ''}</small>}</div>
-              <label><span>Preview</span><select aria-label="Preview zoom" disabled={printing} value={previewZoom} onChange={(event) => setPreviewZoom(Number(event.target.value))}><option value="0.5">50%</option><option value="0.75">75%</option><option value="1">100%</option></select></label>
+              <label><span>Preview</span><select className="ui-input" aria-label="Preview zoom" disabled={printing} value={previewZoom} onChange={(event) => setPreviewZoom(Number(event.target.value))}><option value="0.5">50%</option><option value="0.75">75%</option><option value="1">100%</option></select></label>
             </div>
             <div className="video-print-preview-surface">
               {preview && <iframe key={`${previewFor}-${previewZoom}`} className="video-print-preview-frame" title="Printed video frame page" tabIndex={-1} sandbox="allow-same-origin" srcDoc={previewHtml} onLoad={(event) => bindPreviewKeyboard(event.currentTarget)} />}
-              {!preview && !error && <div className="video-print-preview-empty"><LoaderCircle /><span>Capturing the paper layout…</span></div>}
-              {previewing && preview && <div className="video-print-preview-updating"><LoaderCircle />Updating preview…</div>}
+              {!preview && !error && <div className="video-print-preview-empty">Preparing the page…</div>}
+              {previewing && preview && <div className="video-print-preview-updating ui-popover">Updating preview…</div>}
               {!preview && error && <div className="video-print-preview-empty is-error"><CircleAlert /><span>The preview could not be generated.</span></div>}
             </div>
           </section>
@@ -254,12 +251,4 @@ export function PrintDialog({ session, onClose }: PrintDialogProps) {
       </section>
     </div>
   )
-}
-
-function formatFrameTime(seconds: number) {
-  const total = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0))
-  const hours = Math.floor(total / 3600)
-  const minutes = Math.floor((total % 3600) / 60)
-  const remainder = total % 60
-  return hours ? `${hours}:${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}` : `${minutes}:${String(remainder).padStart(2, '0')}`
 }

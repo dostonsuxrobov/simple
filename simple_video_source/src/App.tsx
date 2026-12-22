@@ -1,19 +1,17 @@
 import {
+  Captions,
   Check,
   CircleAlert,
-  ChevronDown,
   Copy,
   Download,
-  Expand,
   FileVideo2,
   FolderOpen,
-  Gauge,
-  Info,
   Image as ImageIcon,
+  Info,
   Keyboard,
-  LoaderCircle,
-  Maximize2,
-  Minimize2,
+  Maximize,
+  Minimize,
+  Minus,
   MoreHorizontal,
   Pause,
   Play,
@@ -23,13 +21,13 @@ import {
   SkipBack,
   SkipForward,
   Square,
-  Captions,
   Volume1,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type DragEvent } from 'react'
+import brandIcon from '../public/brand-icon.png'
 import { PrintDialog } from './PrintDialog'
 import { Timeline } from './Timeline'
 import { formatTime } from './format'
@@ -41,6 +39,7 @@ const SUPPORTED_EXTENSIONS = ['mp4', 'm4v', 'webm', 'ogv', 'mov', 'mkv']
 const SUBTITLE_EXTENSIONS = ['srt', 'vtt']
 const PLAYBACK_RATES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
 type FitMode = 'contain' | 'cover' | 'actual'
+const FIT_MODES: [FitMode, string][] = [['contain', 'Fit'], ['cover', 'Fill'], ['actual', 'Actual size']]
 type FrameFormat = 'png' | 'jpeg'
 type ExportOperation = FrameFormat | 'copy'
 type FrameContextMenu = { x: number; y: number }
@@ -95,7 +94,8 @@ function canvasBlob(canvas: HTMLCanvasElement, type: 'image/png' | 'image/jpeg',
 
 function App() {
   const videoRef = useRef<HTMLVideoElement>(null)
-  const frameContextMenuRef = useRef<HTMLDivElement>(null)
+  /** The frame menu or the More menu; only one is open at a time. */
+  const menuRef = useRef<HTMLDivElement>(null)
   const hideControlsTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const dragDepth = useRef(0)
   const printOpeningRef = useRef(false)
@@ -467,10 +467,6 @@ function App() {
     if (videoRef.current) videoRef.current.playbackRate = safeRate
   }, [])
 
-  const cycleFit = useCallback(() => {
-    setFit((value) => value === 'contain' ? 'cover' : value === 'cover' ? 'actual' : 'contain')
-  }, [])
-
   // An open menu or panel belongs to the controls: they stay until it is closed.
   const controlsMayHide = playing && Boolean(file) && !moreOpen && !infoOpen && !frameContextMenu
 
@@ -563,22 +559,30 @@ function App() {
     for (const track of videoRef.current?.textTracks || []) track.mode = subtitlesOn ? 'showing' : 'hidden'
   }, [subtitleUrl, subtitlesOn])
 
+  const menuOpen = Boolean(frameContextMenu) || moreOpen
+  const closeMenus = useCallback(() => {
+    setFrameContextMenu(null)
+    setMoreOpen(false)
+  }, [])
+
   useEffect(() => {
-    if (!frameContextMenu) return
+    if (!menuOpen) return
+    const previouslyFocused = document.activeElement
     const closeOutside = (event: PointerEvent) => {
-      if (!(event.target instanceof Element) || !event.target.closest('.video-context-menu')) setFrameContextMenu(null)
+      if (!(event.target instanceof Element) || !event.target.closest('.player-menu, .menu-anchor')) closeMenus()
     }
-    const close = () => setFrameContextMenu(null)
     document.addEventListener('pointerdown', closeOutside)
-    window.addEventListener('blur', close)
-    window.addEventListener('resize', close)
-    window.requestAnimationFrame(() => frameContextMenuRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus())
+    window.addEventListener('blur', closeMenus)
+    window.addEventListener('resize', closeMenus)
+    const frame = window.requestAnimationFrame(() => menuRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus())
     return () => {
+      window.cancelAnimationFrame(frame)
       document.removeEventListener('pointerdown', closeOutside)
-      window.removeEventListener('blur', close)
-      window.removeEventListener('resize', close)
+      window.removeEventListener('blur', closeMenus)
+      window.removeEventListener('resize', closeMenus)
+      if (previouslyFocused instanceof HTMLButtonElement && previouslyFocused.isConnected) previouslyFocused.focus()
     }
-  }, [frameContextMenu])
+  }, [closeMenus, menuOpen])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -594,29 +598,28 @@ function App() {
         event.preventDefault()
         return
       }
-      if (frameContextMenu) {
-        const menu = frameContextMenuRef.current
-        const buttons = [...menu?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? []]
-        const current = Math.max(0, buttons.indexOf(document.activeElement as HTMLButtonElement))
-        if ((event.ctrlKey || event.metaKey) && key === 'c') {
+      if (menuOpen) {
+        const buttons = [...menuRef.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? []]
+        const current = buttons.indexOf(document.activeElement as HTMLButtonElement)
+        if (key === 'escape') {
           event.preventDefault()
-          setFrameContextMenu(null)
-          void copyCurrentFrame()
-        } else if (key === 'escape') {
-          event.preventDefault()
-          setFrameContextMenu(null)
-        } else if (key === 'arrowdown' || key === 'arrowup' || key === 'home' || key === 'end' || key === 'tab') {
-          event.preventDefault()
-          const next = key === 'home'
-            ? 0
-            : key === 'end'
-              ? buttons.length - 1
-              : (current + (key === 'arrowup' || (key === 'tab' && event.shiftKey) ? -1 : 1) + buttons.length) % buttons.length
-          buttons[next]?.focus()
-        } else if (!target?.closest('.video-context-menu') || (event.ctrlKey || event.metaKey)) {
-          event.preventDefault()
+          closeMenus()
+          return
         }
-        return
+        if (key === 'arrowdown' || key === 'arrowup' || key === 'home' || key === 'end' || key === 'tab') {
+          event.preventDefault()
+          const back = key === 'arrowup' || (key === 'tab' && event.shiftKey)
+          const next = key === 'home' ? 0 : key === 'end' ? buttons.length - 1 : (current + (back ? -1 : 1) + buttons.length) % buttons.length
+          buttons[current < 0 && back ? buttons.length - 1 : next]?.focus()
+          return
+        }
+        if (key === 'enter' || event.code === 'Space') {
+          if (!target?.closest('.player-menu')) event.preventDefault()
+          return
+        }
+        if (key === 'shift' || key === 'control' || key === 'alt' || key === 'meta') return
+        // Any shortcut shown in the menu works from inside it too.
+        closeMenus()
       }
       if (key === 'escape' && exportOpen) {
         event.preventDefault()
@@ -676,6 +679,10 @@ function App() {
         return
       }
       if (!file) return
+      if (key === 'i') {
+        setInfoOpen((value) => !value)
+        return
+      }
       if (key === 'tab') revealControls()
       if (event.code === 'Space' || key === 'k') {
         event.preventDefault()
@@ -733,7 +740,7 @@ function App() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [changeVolume, chooseFile, closePrintDialog, copyCurrentFrame, exportBusy, exportOpen, file, frameContextMenu, fullscreen, loop, openAdjacent, openExportDialog, openPrintDialog, printOpening, printSession, rate, revealControls, seekBy, selectRate, setToast, shortcutsOpen, stepOneFrame, togglePlay, toggleSubtitles, volume])
+  }, [changeVolume, chooseFile, closeMenus, closePrintDialog, copyCurrentFrame, exportBusy, exportOpen, file, fullscreen, loop, menuOpen, openAdjacent, openExportDialog, openPrintDialog, printOpening, printSession, rate, revealControls, seekBy, selectRate, setToast, shortcutsOpen, stepOneFrame, togglePlay, toggleSubtitles, volume])
 
   /** A click on a player button must not leave Space bound to that button; Tab still focuses it. */
   const keepKeyboardOnPlayer = (event: React.MouseEvent) => {
@@ -810,13 +817,12 @@ function App() {
     void refreshRecents()
   }
 
-  const fitLabel = fit === 'contain' ? 'Fit' : fit === 'cover' ? 'Fill' : 'Actual size'
   const volumeIcon = muted || volume === 0 ? <VolumeX /> : volume < 0.55 ? <Volume1 /> : <Volume2 />
   const volumeProgress = muted ? 0 : volume * 100
 
   return (
     <main
-      className={`app-shell${fullscreen ? ' is-fullscreen' : ''}`}
+      className={`app-shell${file ? ' dark' : ''}${fullscreen ? ' is-fullscreen' : ''}`}
       onDragEnter={handleDragEnter}
       onDragOver={(event) => event.preventDefault()}
       onDragLeave={handleDragLeave}
@@ -824,18 +830,18 @@ function App() {
     >
       {!fullscreen && (
         <header className="titlebar">
-          <div className="title-identity drag-region">
-            <span className="app-mark"><img src="./brand-icon.png" alt="" /></span>
+          <div className="title-identity">
+            <img className="app-mark" src={brandIcon} alt="" />
             <span className="app-name">simple</span>
-            {file && <><span className="title-divider" /><span className="document-title">{file.name}</span></>}
+            {file && <><span className="title-divider">/</span><span className="document-title" title={file.path}>{file.name}</span></>}
           </div>
           <div className="title-actions">
-            <button type="button" onClick={() => void chooseFile()} title="Open video (Ctrl+O)"><FolderOpen /></button>
-            <button type="button" onClick={() => window.simpleVideo.newWindow()} title="New window"><Plus /></button>
+            <button type="button" onClick={() => void chooseFile()} title="Open video (Ctrl+O)" aria-label="Open video"><FolderOpen /></button>
+            <button type="button" onClick={() => window.simpleVideo.newWindow()} title="New window" aria-label="New window"><Plus /></button>
           </div>
           <div className="window-actions">
-            <button type="button" onClick={() => window.simpleVideo.minimize()} aria-label="Minimize"><Minimize2 /></button>
-            <button type="button" onClick={() => window.simpleVideo.toggleMaximize()} aria-label={maximized ? 'Restore' : 'Maximize'}>{maximized ? <Square /> : <Maximize2 />}</button>
+            <button type="button" onClick={() => window.simpleVideo.minimize()} aria-label="Minimize"><Minus /></button>
+            <button type="button" onClick={() => window.simpleVideo.toggleMaximize()} aria-label={maximized ? 'Restore' : 'Maximize'}>{maximized ? <Copy /> : <Square />}</button>
             <button className="close-button" type="button" onClick={() => window.simpleVideo.close()} aria-label="Close"><X /></button>
           </div>
         </header>
@@ -863,13 +869,13 @@ function App() {
               className="video-stage"
               onDoubleClick={() => window.simpleVideo.toggleFullscreen()}
               onContextMenu={(event) => {
-                if (event.target instanceof Element && event.target.closest('.video-context-menu')) return
+                if (event.target instanceof Element && event.target.closest('.player-menu')) return
                 event.preventDefault()
                 setInfoOpen(false)
                 setMoreOpen(false)
                 setFrameContextMenu({
-                  x: Math.max(8, Math.min(event.clientX, window.innerWidth - 226)),
-                  y: Math.max(8, Math.min(event.clientY, window.innerHeight - 250)),
+                  x: Math.max(8, Math.min(event.clientX, window.innerWidth - 248)),
+                  y: Math.max(8, Math.min(event.clientY, window.innerHeight - 196)),
                 })
               }}
             >
@@ -933,28 +939,25 @@ function App() {
                 )}
               </video>
               {frameContextMenu && (
-                <div ref={frameContextMenuRef} className="video-context-menu" role="menu" aria-label="Video frame menu" style={{ left: frameContextMenu.x, top: frameContextMenu.y }}>
-                  <button role="menuitem" disabled={copyingFrame || loading || Boolean(mediaError)} onClick={() => { setFrameContextMenu(null); void copyCurrentFrame() }}><Copy /><span>{copyingFrame ? 'Copying frame…' : 'Copy current frame'}</span><kbd>Ctrl C</kbd></button>
-                  <div role="separator" />
-                  <button role="menuitem" onClick={() => { setFrameContextMenu(null); togglePlay() }}>{playing ? <Pause /> : <Play />}<span>{playing ? 'Pause' : 'Play'}</span><kbd>Space</kbd></button>
-                  <button role="menuitem" onClick={() => { setFrameContextMenu(null); setMuted((value) => !value) }}>{muted ? <Volume2 /> : <VolumeX />}<span>{muted ? 'Unmute' : 'Mute'}</span><kbd>M</kbd></button>
-                  <div role="separator" />
-                  <button role="menuitem" onClick={() => { setFrameContextMenu(null); openExportDialog() }}><Download /><span>Export As</span></button>
-                  <button role="menuitem" disabled={printOpening} onClick={() => { setFrameContextMenu(null); void openPrintDialog() }}><Printer /><span>Print current frame</span><kbd>Ctrl P</kbd></button>
+                <div ref={menuRef} className="video-context-menu player-menu ui-menu" role="menu" aria-label="Video frame menu" style={{ left: frameContextMenu.x, top: frameContextMenu.y }}>
+                  <button className="ui-menu-item" role="menuitem" disabled={copyingFrame || loading || Boolean(mediaError)} onClick={() => { closeMenus(); void copyCurrentFrame() }}><Copy /><span>{copyingFrame ? 'Copying frame…' : 'Copy current frame'}</span><kbd className="ui-kbd">Ctrl C</kbd></button>
+                  <div className="ui-separator" role="separator" />
+                  <button className="ui-menu-item" role="menuitem" onClick={() => { closeMenus(); togglePlay() }}>{playing ? <Pause /> : <Play />}<span>{playing ? 'Pause' : 'Play'}</span><kbd className="ui-kbd">Space</kbd></button>
+                  <button className="ui-menu-item" role="menuitem" onClick={() => { closeMenus(); setMuted((value) => !value) }}>{muted ? <Volume2 /> : <VolumeX />}<span>{muted ? 'Unmute' : 'Mute'}</span><kbd className="ui-kbd">M</kbd></button>
+                  <div className="ui-separator" role="separator" />
+                  <button className="ui-menu-item" role="menuitem" onClick={() => { closeMenus(); openExportDialog() }}><Download /><span>Export As</span><kbd className="ui-kbd">Ctrl Shift E</kbd></button>
+                  <button className="ui-menu-item" role="menuitem" disabled={printOpening} onClick={() => { closeMenus(); void openPrintDialog() }}><Printer /><span>Print current frame</span><kbd className="ui-kbd">Ctrl P</kbd></button>
                 </div>
               )}
               {loading && (
-                <div className="loading-indicator" aria-live="polite">
-                  <span className="spinner" />
-                  <strong>Opening video</strong>
-                </div>
+                <div className="loading-indicator" role="status">Opening video…</div>
               )}
               {mediaError && (
                 <div className="media-error" role="alert">
                   <CircleAlert />
                   <strong>Couldn’t play this video</strong>
                   <span>{mediaError}</span>
-                  <button type="button" onClick={() => void chooseFile()}>Open another video</button>
+                  <button className="ui-button" type="button" onClick={() => void chooseFile()}>Open another video</button>
                 </div>
               )}
               {!playing && !loading && !mediaError && (
@@ -962,38 +965,9 @@ function App() {
               )}
             </div>
 
-            <div className="player-toolbar top-toolbar">
-              <div className="file-chip"><FileVideo2 /><span>{file.name}</span></div>
-              <div className="toolbar-spacer" />
-              <button type="button" className="export-toolbar-button" onClick={openExportDialog} title="Export As (Ctrl+Shift+E)"><Download /><span>Export As</span></button>
-              <button type="button" className="print-toolbar-button" disabled={printOpening} onClick={() => void openPrintDialog()} title="Print current frame (Ctrl+P)">{printOpening ? <LoaderCircle className="export-spinner" /> : <Printer />}<span>{printOpening ? 'Capturing…' : 'Print'}</span></button>
-              <button type="button" className={fit !== 'contain' ? 'is-active' : ''} onClick={cycleFit} title="Cycle fit mode"><Expand /><span>{fitLabel}</span></button>
-              <button type="button" className={infoOpen ? 'is-active' : ''} onClick={() => { setInfoOpen((value) => !value); setMoreOpen(false) }} title="Video information"><Info /></button>
-              <div className="menu-anchor">
-                <button type="button" className={moreOpen ? 'is-active' : ''} onClick={() => { setMoreOpen((value) => !value); setInfoOpen(false) }} title="More"><MoreHorizontal /></button>
-                {moreOpen && (
-                  <div className="popup-menu compact-menu">
-                    <button type="button" onClick={() => void chooseFile()}><FolderOpen /><span>Open another video</span><kbd>Ctrl O</kbd></button>
-                    <button type="button" onClick={openExportDialog}><Download /><span>Export As</span><kbd>Ctrl Shift E</kbd></button>
-                    <button type="button" onClick={() => void openPrintDialog()}><Printer /><span>Print current frame</span><kbd>Ctrl P</kbd></button>
-                    <button type="button" onClick={() => { setMoreOpen(false); void chooseSubtitles() }}><Captions /><span>Load subtitles…</span></button>
-                    {subtitles && <button type="button" onClick={() => { setMoreOpen(false); toggleSubtitles() }}><Captions /><span>{subtitlesOn ? 'Hide subtitles' : 'Show subtitles'}</span><kbd>C</kbd></button>}
-                    <button type="button" onClick={() => { setMoreOpen(false); setLoop(!loop) }} aria-pressed={loop}><Repeat /><span>{loop ? 'Stop looping' : 'Loop video'}</span><kbd>R</kbd></button>
-                    <button type="button" onClick={() => window.simpleVideo.openInNewWindow(file.path)}><Plus /><span>Open in new window</span></button>
-                    <button type="button" onClick={() => window.simpleVideo.revealFile(file.path)}><FileVideo2 /><span>Show in folder</span></button>
-                    <button type="button" onClick={() => setShortcutsOpen(true)}><Keyboard /><span>Keyboard shortcuts</span><kbd>?</kbd></button>
-                    <div className="menu-divider" />
-                    <button type="button" onClick={clearCurrent}><X /><span>Close video</span></button>
-                  </div>
-                )}
-              </div>
-            </div>
-
             {infoOpen && (
-              <aside className="info-panel">
-                <div className="info-heading"><span><Info /> Video information</span><button type="button" onClick={() => setInfoOpen(false)}><X /></button></div>
-                <div className="info-preview"><FileVideo2 /><span>{file.extension}</span></div>
-                <h2 title={file.name}>{file.name}</h2>
+              <aside className="info-panel ui-popover" aria-label="Video information">
+                <div className="info-heading"><h2 title={file.name}>{file.name}</h2><button className="ui-button ghost icon sm" type="button" aria-label="Close video information" onClick={() => setInfoOpen(false)}><X /></button></div>
                 <dl>
                   <div><dt>Duration</dt><dd>{formatTime(duration)}</dd></div>
                   <div><dt>Resolution</dt><dd>{resolution.width ? `${resolution.width} × ${resolution.height}` : 'Reading…'}</dd></div>
@@ -1001,7 +975,7 @@ function App() {
                   <div><dt>Format</dt><dd>{file.extension}</dd></div>
                   <div><dt>Modified</dt><dd>{new Date(file.modifiedAt).toLocaleString()}</dd></div>
                 </dl>
-                <button className="reveal-button" type="button" onClick={() => window.simpleVideo.revealFile(file.path)}><FolderOpen /> Show in folder</button>
+                <button className="ui-button outline sm" type="button" onClick={() => window.simpleVideo.revealFile(file.path)}><FolderOpen /> Show in folder</button>
               </aside>
             )}
 
@@ -1028,7 +1002,8 @@ function App() {
                   onChange={(event) => changeVolume(Number(event.target.value))}
                 />
                 <span className="control-spacer" />
-                <label className="rate-control" title="Playback speed"><Gauge /><select
+                <label className="rate-control" title="Playback speed ([ and ])"><select
+                  aria-label="Playback speed"
                   value={rate}
                   onPointerDown={() => { ratePickedByPointer.current = true }}
                   onKeyDown={() => { ratePickedByPointer.current = false }}
@@ -1036,9 +1011,33 @@ function App() {
                     selectRate(Number(event.target.value))
                     if (ratePickedByPointer.current) event.currentTarget.blur()
                   }}
-                >{PLAYBACK_RATES.map((value) => <option key={value} value={value}>{value}×</option>)}</select><ChevronDown /></label>
-                <button type="button" onClick={cycleFit} title={`Display: ${fitLabel}`}><Expand /></button>
-                <button type="button" onClick={() => window.simpleVideo.toggleFullscreen()} title="Fullscreen (F)"><Maximize2 /></button>
+                >{PLAYBACK_RATES.map((value) => <option key={value} value={value}>{value}×</option>)}</select></label>
+                {subtitles && <button type="button" aria-pressed={subtitlesOn} aria-label="Subtitles" title={`Subtitles: ${subtitles.name} (C)`} onClick={toggleSubtitles}><Captions /></button>}
+                <div className="menu-anchor">
+                  <button type="button" aria-haspopup="menu" aria-expanded={moreOpen} aria-label="More" title="More" onClick={() => { setMoreOpen((value) => !value); setInfoOpen(false) }}><MoreHorizontal /></button>
+                  {moreOpen && (
+                    <div ref={menuRef} className="compact-menu player-menu ui-menu" role="menu" aria-label="More">
+                      <button className="ui-menu-item" role="menuitem" type="button" onClick={() => { closeMenus(); void chooseFile() }}><FolderOpen /><span>Open another video…</span><kbd className="ui-kbd">Ctrl O</kbd></button>
+                      <button className="ui-menu-item" role="menuitem" type="button" onClick={() => { closeMenus(); void chooseSubtitles() }}><Captions /><span>Load subtitles…</span>{!subtitles && <kbd className="ui-kbd">C</kbd>}</button>
+                      <div className="ui-separator" role="separator" />
+                      <div className="fit-row"><span>Picture</span><span className="ui-tabs" role="group" aria-label="Picture size">
+                        {FIT_MODES.map(([mode, label]) => <button key={mode} className={`ui-tab${fit === mode ? ' active' : ''}`} role="menuitemradio" aria-checked={fit === mode} type="button" onClick={() => setFit(mode)}>{label}</button>)}
+                      </span></div>
+                      <button className="ui-menu-item" role="menuitemcheckbox" aria-checked={loop} type="button" onClick={() => { closeMenus(); setLoop(!loop) }}>{loop ? <Check /> : <Repeat />}<span>Loop</span><kbd className="ui-kbd">R</kbd></button>
+                      <div className="ui-separator" role="separator" />
+                      <button className="ui-menu-item" role="menuitem" type="button" onClick={() => { closeMenus(); openExportDialog() }}><Download /><span>Export As</span><kbd className="ui-kbd">Ctrl Shift E</kbd></button>
+                      <button className="ui-menu-item" role="menuitem" type="button" disabled={printOpening} onClick={() => { closeMenus(); void openPrintDialog() }}><Printer /><span>Print current frame</span><kbd className="ui-kbd">Ctrl P</kbd></button>
+                      <div className="ui-separator" role="separator" />
+                      <button className="ui-menu-item" role="menuitem" type="button" onClick={() => { closeMenus(); setInfoOpen(true) }}><Info /><span>Video information</span><kbd className="ui-kbd">I</kbd></button>
+                      <button className="ui-menu-item" role="menuitem" type="button" onClick={() => { closeMenus(); void window.simpleVideo.openInNewWindow(file.path) }}><Plus /><span>Open in new window</span></button>
+                      <button className="ui-menu-item" role="menuitem" type="button" onClick={() => { closeMenus(); void window.simpleVideo.revealFile(file.path) }}><FileVideo2 /><span>Show in folder</span></button>
+                      <button className="ui-menu-item" role="menuitem" type="button" onClick={() => { closeMenus(); setShortcutsOpen(true) }}><Keyboard /><span>Keyboard shortcuts</span><kbd className="ui-kbd">?</kbd></button>
+                      <div className="ui-separator" role="separator" />
+                      <button className="ui-menu-item" role="menuitem" type="button" onClick={clearCurrent}><X /><span>Close video</span></button>
+                    </div>
+                  )}
+                </div>
+                <button type="button" onClick={() => window.simpleVideo.toggleFullscreen()} aria-label={fullscreen ? 'Leave fullscreen' : 'Fullscreen'} title={fullscreen ? 'Leave fullscreen (F or Esc)' : 'Fullscreen (F)'}>{fullscreen ? <Minimize /> : <Maximize />}</button>
               </div>
             </div>
           </div>
@@ -1046,7 +1045,7 @@ function App() {
 
         {dragging && (
           <div className="drop-overlay">
-            <div><FileVideo2 /><strong>Drop to open</strong><span>Additional videos open in their own windows</span></div>
+            <div><FileVideo2 /><strong>Drop to open</strong><span>Videos, or SRT and VTT subtitles for the open one. More videos open in their own windows.</span></div>
           </div>
         )}
       </section>
@@ -1065,7 +1064,7 @@ function App() {
       )}
       {file && printSession && <PrintDialog session={printSession} onClose={closePrintDialog} />}
       {shortcutsOpen && <Shortcuts onClose={() => setShortcutsOpen(false)} />}
-      {toast && <div className="toast" role="status">{toast.text}{toast.action && <button className="toast-action" type="button" onClick={() => { toast.action?.run(); showToast(null) }}>{toast.action.label}</button>}<button type="button" aria-label="Dismiss" onClick={() => showToast(null)}><X /></button></div>}
+      {toast && <div className={`toast ui-popover${file ? ' above-controls' : ''}`} role="status"><span>{toast.text}</span>{toast.action && <button className="ui-button outline sm" type="button" onClick={() => { toast.action?.run(); showToast(null) }}>{toast.action.label}</button>}<button className="ui-button ghost icon sm" type="button" aria-label="Dismiss" onClick={() => showToast(null)}><X /></button></div>}
     </main>
   )
 }
@@ -1123,15 +1122,14 @@ function ExportDialog({ file, seconds, resolution, frameReady, busy, onExportFra
   }
 
   return (
-    <div className="modal-backdrop export-backdrop" onMouseDown={(event) => event.currentTarget === event.target && !busy && onClose()}>
-      <section ref={dialogRef} className="export-modal" role="dialog" aria-modal="true" aria-labelledby="export-title" aria-describedby="export-description" tabIndex={-1} onKeyDown={trapFocus}>
-        <div className="modal-heading export-heading">
-          <span className="modal-mark"><Download /></span>
+    <div className="modal-backdrop ui-overlay" onMouseDown={(event) => event.currentTarget === event.target && !busy && onClose()}>
+      <section ref={dialogRef} className="export-modal ui-dialog" role="dialog" aria-modal="true" aria-labelledby="export-title" aria-describedby="export-description" tabIndex={-1} onKeyDown={trapFocus}>
+        <div className="modal-heading">
           <div>
             <h2 id="export-title">Export As</h2>
-            <p id="export-description">Create a real image from the current frame or save an unchanged copy.</p>
+            <p id="export-description">Save the current frame as a picture, or an unchanged copy of the video.</p>
           </div>
-          <button type="button" onClick={onClose} disabled={Boolean(busy)} aria-label="Close Export As"><X /></button>
+          <button className="ui-button ghost icon sm" type="button" onClick={onClose} disabled={Boolean(busy)} aria-label="Close Export As"><X /></button>
         </div>
 
         <div className="export-source">
@@ -1141,28 +1139,24 @@ function ExportDialog({ file, seconds, resolution, frameReady, busy, onExportFra
 
         <div className="export-options">
           <button type="button" onClick={() => onExportFrame('png')} disabled={!frameReady || Boolean(busy)}>
-            <span className="export-option-icon"><ImageIcon /></span>
+            <ImageIcon />
             <span className="export-option-copy"><strong>PNG image</strong><small>Current frame at native resolution · lossless</small></span>
-            <span className="export-format">.PNG</span>
-            {busy === 'png' && <LoaderCircle className="export-spinner" />}
+            <span className="ui-badge">{busy === 'png' ? 'Saving…' : '.PNG'}</span>
           </button>
           <button type="button" onClick={() => onExportFrame('jpeg')} disabled={!frameReady || Boolean(busy)}>
-            <span className="export-option-icon"><ImageIcon /></span>
+            <ImageIcon />
             <span className="export-option-copy"><strong>JPEG image</strong><small>Current frame at native resolution · smaller file</small></span>
-            <span className="export-format">.JPG</span>
-            {busy === 'jpeg' && <LoaderCircle className="export-spinner" />}
+            <span className="ui-badge">{busy === 'jpeg' ? 'Saving…' : '.JPG'}</span>
           </button>
           <button type="button" onClick={onExportCopy} disabled={Boolean(busy)}>
-            <span className="export-option-icon"><Copy /></span>
+            <Copy />
             <span className="export-option-copy"><strong>Original video copy</strong><small>Copies every byte without changing quality or format</small></span>
-            <span className="export-format">.{file.extension}</span>
-            {busy === 'copy' && <LoaderCircle className="export-spinner" />}
+            <span className="ui-badge">{busy === 'copy' ? 'Copying…' : `.${file.extension}`}</span>
           </button>
         </div>
 
         {!frameReady && <p className="export-status" role="status">PNG and JPEG become available after a frame has decoded.</p>}
-        <p className="export-limitation"><Info /> Video and audio format changes are not offered because this build does not bundle a media encoder. Your original is never modified.</p>
-        <div className="export-footer"><span>Shortcut</span><kbd>Ctrl Shift E</kbd></div>
+        <p className="export-limitation">Changing the video or audio format is not possible here. Your original is never modified.</p>
       </section>
     </div>
   )
@@ -1171,39 +1165,38 @@ function ExportDialog({ file, seconds, resolution, frameReady, busy, onExportFra
 function Welcome({ recents, onOpen, onOpenRecent, onRemoveRecent, onClearRecents, onShowShortcuts }: WelcomeProps) {
   return (
     <div className="welcome">
-      <div className="welcome-card">
-        <div className="welcome-brand">
-          <div className="welcome-mark"><FileVideo2 /></div>
-          <div><h1>simple</h1><p>Watch videos privately, right on this computer.</p></div>
-        </div>
+      <div className="welcome-content">
+        <h1>Videos</h1>
+        <p className="welcome-lead">Open a video, or drop one anywhere in this window. MP4, M4V, WebM, OGV, MOV and MKV play right from this computer.</p>
         <div className="start-actions">
-          <button className="start-card primary-start" type="button" onClick={onOpen}>
-            <span className="start-icon"><FolderOpen /></span><span><strong>Open a video</strong><small>Choose a file from this computer</small></span>
-          </button>
-          <button className="start-card" type="button" onClick={onShowShortcuts}>
-            <span className="start-icon"><Keyboard /></span><span><strong>Playback shortcuts</strong><small>Play, seek, volume, speed and fullscreen</small></span>
-          </button>
+          <button className="ui-button" type="button" onClick={onOpen}><FolderOpen /> Open a video</button>
+          <button className="ui-button ghost" type="button" onClick={onShowShortcuts}><Keyboard /> Keyboard shortcuts</button>
         </div>
         <section className="welcome-section">
-          <div className="section-heading"><h2>Recent videos</h2>{recents.length > 0 && <button type="button" onClick={onClearRecents}>Clear list</button>}</div>
-          <div className="recent-list">
-            {recents.length ? recents.map((item) => (
-              <button className="recent-row" type="button" key={item.path} onClick={() => onOpenRecent(item.path)}>
-                <span className="recent-icon"><FileVideo2 /></span>
-                <span className="recent-copy"><strong>{item.name}</strong><small>{item.path}</small></span>
-                <time>{friendlyDate(item.openedAt)}</time>
-                <span className="remove-recent" role="button" tabIndex={0} title="Remove from recent videos" onClick={(event) => onRemoveRecent(event, item.path)} onKeyDown={(event) => { if (event.key === 'Enter') onRemoveRecent(event as unknown as React.MouseEvent, item.path) }}><X /></span>
-              </button>
-            )) : <div className="empty-recents"><FileVideo2 /><strong>No recent videos yet</strong><span>Open a video or drop one anywhere in this window.</span></div>}
-          </div>
+          <div className="section-heading"><h2>Recent</h2>{recents.length > 0 && <button className="ui-button ghost sm" type="button" onClick={onClearRecents}>Clear list</button>}</div>
+          {recents.length ? (
+            <ul className="recent-list ui-card">
+              {recents.map((item) => (
+                <li key={item.path}>
+                  <button className="recent-row" type="button" onClick={() => onOpenRecent(item.path)}>
+                    <FileVideo2 />
+                    <span className="recent-copy"><strong>{item.name}</strong><small>{item.position ? `Stopped at ${formatTime(item.position)} · ` : ''}{item.path.slice(0, -item.name.length - 1) || item.path}</small></span>
+                    <time>{friendlyDate(item.openedAt)}</time>
+                  </button>
+                  <button className="remove-recent ui-button ghost icon sm" type="button" title="Remove from recent videos" aria-label={`Remove ${item.name} from recent videos`} onClick={(event) => onRemoveRecent(event, item.path)}><X /></button>
+                </li>
+              ))}
+            </ul>
+          ) : <p className="empty-recents ui-card">Videos you open appear here.</p>}
         </section>
-        <p className="drop-hint">Drop MP4, M4V, WebM, OGV, MOV or MKV files anywhere to open them.</p>
       </div>
     </div>
   )
 }
 
 function Shortcuts({ onClose }: { onClose: () => void }) {
+  const closeRef = useRef<HTMLButtonElement>(null)
+  useEffect(() => closeRef.current?.focus(), [])
   const rows = [
     ['Play or pause', 'Space / K'],
     ['Seek 5 seconds', '← / →'],
@@ -1214,7 +1207,8 @@ function Shortcuts({ onClose }: { onClose: () => void }) {
     ['Playback speed', '[ / ]'],
     ['Beginning / end', 'Home / End'],
     ['Loop', 'R'],
-    ['Subtitles', 'C'],
+    ['Subtitles on or off', 'C'],
+    ['Video information', 'I'],
     ['Previous / next in folder', 'P / N'],
     ['Fullscreen', 'F'],
     ['Copy current frame', 'Ctrl C'],
@@ -1224,11 +1218,10 @@ function Shortcuts({ onClose }: { onClose: () => void }) {
     ['This list', '?'],
   ]
   return (
-    <div className="modal-backdrop" onMouseDown={(event) => event.currentTarget === event.target && onClose()}>
-      <section className="shortcuts-modal" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
-        <div className="modal-heading"><span className="modal-mark"><Keyboard /></span><div><h2 id="shortcuts-title">Keyboard shortcuts</h2><p>Control playback without reaching for the mouse.</p></div><button type="button" onClick={onClose}><X /></button></div>
+    <div className="modal-backdrop ui-overlay" onMouseDown={(event) => event.currentTarget === event.target && onClose()}>
+      <section className="shortcuts-modal ui-dialog" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
+        <div className="modal-heading"><h2 id="shortcuts-title">Keyboard shortcuts</h2><button className="ui-button ghost icon sm" type="button" aria-label="Close keyboard shortcuts" onClick={onClose} ref={closeRef}><X /></button></div>
         <div className="shortcut-list">{rows.map(([action, keys]) => <div key={action}><span>{action}</span><kbd>{keys}</kbd></div>)}</div>
-        <button className="done-button" type="button" onClick={onClose}><Check /> Done</button>
       </section>
     </div>
   )
