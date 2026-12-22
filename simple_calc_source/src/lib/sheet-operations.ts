@@ -20,7 +20,7 @@ import { relocateMovedFormula } from './clipboard'
 import { moveReferencesInFormula, renameSheetInFormula, tokenizeFormulaText } from './formula-editing'
 import type { ReferenceMove } from './formula-editing'
 import { renameTablesInCopiedSheet, tableRegions, transformTablesForStructure } from './tables'
-import { attachMovedRules, detachMovedRules, normalizeConditionalFormattings } from './conditional-format'
+import { attachMovedRules, detachMovedRules, normalizeConditionalFormattings, shiftConditionalFormula } from './conditional-format'
 import type { ConditionalFormattingBlock } from './conditional-format'
 import { shiftValidation, validationAnchor, withValidation } from './validation'
 import type { DataValidationModel } from './validation'
@@ -2100,6 +2100,15 @@ export function transferCellBlock(workbook: WorkbookModel, transfer: CellBlockTr
     }
     // Sparklines sit in cells: they travel, and those landed on give way.
     moveSparklines(sheet, landing, source, target)
+  } else {
+    // Copied cells bring their conditional formats, which replace those of the cells landed on.
+    const taken = detachMovedRules(sheet.conditionalFormattings, source, null)?.detached || []
+    const replaced = detachMovedRules(landing.conditionalFormattings, null, target)
+    if (replaced || taken.length) {
+      landing.conditionalFormattings = attachMovedRules(replaced?.kept || normalizeConditionalFormattings(landing.conditionalFormattings), taken, {
+        rowDelta, colDelta, sameSheet: !crossSheet, rewrite: (formula) => shiftConditionalFormula(formula, rowDelta, colDelta),
+      })
+    }
   }
   landValidation?.()
 

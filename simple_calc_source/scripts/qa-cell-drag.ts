@@ -215,6 +215,17 @@ const A1B2 = { top: 0, bottom: 1, left: 0, right: 1 }
   const down = drop(model, { source: block, destination: { row: 1, col: 0 }, mode: 'move' }).next.sheets[0]
   assert.deepEqual(refs(down)[0], ['A4:A5 A2:A3', 'expression', 'A4>$A$3'], 'an overlapping move restates a fixed reference once')
 
+  // Ctrl-drag copies them: the source keeps its rules and a rule that says the same stays one.
+  const copied = drop(model, { source: block, destination: { row: 0, col: 3 }, mode: 'copy' }).next.sheets[0]
+  assert.deepEqual(refs(copied), [['A1:A5 D1:D2', 'expression', 'A1>$A$2'], ['A1:A5 D1:D2', 'colorScale', undefined], ['D3:D4', 'cellIs', '5']])
+  const overlapping = drop(model, { source: block, destination: { row: 1, col: 0 }, mode: 'copy' }).next.sheets[0]
+  assert.deepEqual(refs(overlapping).slice(0, 2), [['A1 A4:A5 A2:A3', 'expression', 'A1>$A$2'], ['A1 A4:A5 A2:A3', 'colorScale', undefined]])
+  const plain = drop(model, { source: { top: 8, bottom: 9, left: 0, right: 0 }, destination: { row: 0, col: 3 }, mode: 'copy' }).next.sheets[0]
+  assert.deepEqual(refs(plain).map(([ref]) => ref), ['A1:A5', 'A1:A5', 'D3:D4'], 'copied cells without rules clear those they land on')
+  const elsewhere = drop(model, { source: block, destination: { row: 1, col: 1 }, destinationSheetId: 'other', mode: 'copy' }).next
+  assert.deepEqual(refs(elsewhere.sheets[0]).map(([ref]) => ref), ['A1:A5', 'A1:A5', 'D1:D4'])
+  assert.deepEqual(refs(elsewhere.sheets[1]).slice(1), [['B2:B3', 'expression', 'B2>$A$2'], ['B2:B3', 'colorScale', undefined]])
+
   const across = drop(model, { source: block, destination: { row: 1, col: 1 }, destinationSheetId: 'other', mode: 'move' }).next
   assert.deepEqual(refs(across.sheets[0]).map(([ref]) => ref), ['A3:A5', 'A3:A5', 'D1:D4'])
   assert.deepEqual(refs(across.sheets[1]).map(([ref, type]) => [ref, type]), [['B1 B4:B9', 'duplicateValues'], ['B2:B3', 'expression'], ['B2:B3', 'colorScale']])
