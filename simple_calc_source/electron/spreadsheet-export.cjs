@@ -1,5 +1,10 @@
-const { createSpreadsheetPrintDocument } = require('./spreadsheet-print.cjs')
-const { serializeWorkbook, nativeExportLosses } = require('./workbooks.cjs')
+const { nativeExportLosses } = require('./workbook-formats.cjs')
+
+/** The writers, loaded when an export needs them; the app passes the workbook worker's instead. */
+const inProcess = {
+  createSpreadsheetPrintDocument: (input) => require('./spreadsheet-print.cjs').createSpreadsheetPrintDocument(input),
+  serializeWorkbook: (...args) => require('./workbooks.cjs').serializeWorkbook(...args),
+}
 
 const EXPORT_FORMATS = new Set(['xlsx', 'xls', 'ods', 'csv', 'tsv', 'pdf', 'html'])
 const TABULAR_FORMATS = new Set(['xlsx', 'xls', 'ods', 'csv', 'tsv'])
@@ -37,16 +42,16 @@ function exportLosses(workbook, format, options = {}) {
   return nativeExportLosses(workbook, normalized)
 }
 
-async function createSpreadsheetExport(input, format, serializationOptions = {}) {
+async function createSpreadsheetExport(input, format, serializationOptions = {}, { createSpreadsheetPrintDocument, serializeWorkbook } = inProcess) {
   if (!input || typeof input !== 'object' || !input.workbook || typeof input.workbook !== 'object') {
     throw new Error('Invalid spreadsheet export request.')
   }
   const normalized = normalizeExportFormat(format)
   if (normalized === 'pdf') {
-    return { format: normalized, printDocument: createSpreadsheetPrintDocument(input), bytes: null }
+    return { format: normalized, printDocument: await createSpreadsheetPrintDocument(input), bytes: null }
   }
   if (normalized === 'html') {
-    const printDocument = createSpreadsheetPrintDocument(input)
+    const printDocument = await createSpreadsheetPrintDocument(input)
     return { format: normalized, printDocument, bytes: Buffer.from(printDocument.html, 'utf8') }
   }
   const bytes = await serializeWorkbook(input.workbook, normalized, serializationOptions)

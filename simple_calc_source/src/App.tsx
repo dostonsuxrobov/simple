@@ -1467,9 +1467,10 @@ interface GridCellViewProps {
   selectionRef: MutableRefObject<Selection>
   viewportRef: RefObject<HTMLDivElement | null>
   fillDraggingRef: RefObject<boolean>
-  displayValue: GridProps['displayValue']
-  resolvedValue: GridProps['resolvedValue']
-  staleValue: GridProps['staleValue']
+  /** What the cell shows, read by its row: a cell renders again only when this changed. */
+  rawValue: CellScalar | undefined
+  formattedValue: string
+  stale: boolean
   onSelection: GridProps['onSelection']
   onBeginEdit: GridProps['onBeginEdit']
   onCellValue: GridProps['onCellValue']
@@ -1529,9 +1530,9 @@ const GridCellView = memo(function GridCellView({
   selectionRef,
   viewportRef,
   fillDraggingRef,
-  displayValue,
-  resolvedValue,
-  staleValue,
+  rawValue,
+  formattedValue,
+  stale,
   onSelection,
   onBeginEdit,
   onCellValue,
@@ -1555,7 +1556,6 @@ const GridCellView = memo(function GridCellView({
     ? axisOffset(merge.bottom + 1, defaultRow, rowMetrics) - axisOffset(merge.top, defaultRow, rowMetrics)
     : axisSize(row, defaultRow, rowMetrics)
   const cell = mergedDisplayCell(sheet, merge, sheet.cells[address])
-  const rawValue = resolvedValue(sheet.id, address)
   const pixelRatio = window.devicePixelRatio || 1
   const pixel = (value: number) => Math.round(value * pixelRatio) / pixelRatio
   const paintedLeft = pixel(left), paintedTop = pixel(top)
@@ -1656,8 +1656,8 @@ const GridCellView = memo(function GridCellView({
     if (row > 0 && !sheet.hiddenRows?.includes(row) && cell.style.border.top && aboveBottom && borderCss(cell.style.border.top) === borderCss(aboveBottom)) paintedStyle.borderTop = 'none'
     if (col > 0 && !sheet.hiddenCols?.includes(col) && cell.style.border.left && previousRight && borderCss(cell.style.border.left) === borderCss(previousRight)) paintedStyle.borderLeft = 'none'
   }
-  const formattedText = conditional?.numFmt && typeof rawValue === 'number' ? formatScalar(rawValue, conditional.numFmt) : displayValue(sheet.id, address)
-  const staleResult = Boolean(cell?.formula) && staleValue(sheet.id, address)
+  const formattedText = conditional?.numFmt && typeof rawValue === 'number' ? formatScalar(rawValue, conditional.numFmt) : formattedValue
+  const staleResult = Boolean(cell?.formula) && stale
   const cellFont = cell?.style?.font
   const cellNumFmt = cell?.numFmt || cell?.style?.numFmt
   // Numbers never truncate: General numbers drop precision to fit, others show "####".
@@ -1832,23 +1832,76 @@ const GridCellView = memo(function GridCellView({
       )}
     </div>
   )
-})
+}, gridCellPropsEqual)
 
-type GridCellRowProps = Omit<GridCellViewProps, 'row' | 'col' | 'merge' | 'conditional'> & {
+/**
+ * After an edit every visible row gets a new sheet and new value readers, but nearly all cells
+ * look the same. Anything drawn from more than the cell itself (merges, conditional formats,
+ * validation, sparklines, neighbours it overflows or shares a border with) is compared or
+ * simply rendered again. Event handlers are stable (see `cellActions`).
+ */
+function gridCellPropsEqual(previous: GridCellViewProps, next: GridCellViewProps) {
+  if (
+    previous.row !== next.row || previous.col !== next.col || previous.pane !== next.pane || previous.zoom !== next.zoom || previous.columns !== next.columns ||
+    previous.frozenRowCount !== next.frozenRowCount || previous.frozenColumnCount !== next.frozenColumnCount || previous.defaultColumn !== next.defaultColumn ||
+    previous.defaultRow !== next.defaultRow || previous.columnMetrics !== next.columnMetrics || previous.rowMetrics !== next.rowMetrics ||
+    previous.mergeRanges !== next.mergeRanges || previous.merge !== next.merge || previous.conditional !== next.conditional ||
+    !Object.is(previous.rawValue, next.rawValue) || previous.formattedValue !== next.formattedValue || previous.stale !== next.stale ||
+    previous.selectionRef !== next.selectionRef || previous.viewportRef !== next.viewportRef || previous.fillDraggingRef !== next.fillDraggingRef ||
+    previous.pointDraggingRef !== next.pointDraggingRef ||
+    previous.onSelection !== next.onSelection || previous.onBeginEdit !== next.onBeginEdit || previous.onCellValue !== next.onCellValue ||
+    previous.onOpenHyperlink !== next.onOpenHyperlink || previous.onPointCell !== next.onPointCell || previous.onOpenDropdown !== next.onOpenDropdown
+  ) return false
+  const { row, col } = next
+  const address = addressOf({ row, col })
+  if (previous.sparklineFor !== next.sparklineFor && (previous.sparklineFor?.(address) || next.sparklineFor?.(address))) return false
+  const before = previous.sheet
+  const after = next.sheet
+  if (before === after) return previous.listOptionsFor === next.listOptionsFor || !after.dataValidations || !validationForCell(after, address, { row, col })
+  const cell = after.cells[address]
+  if (
+    next.merge || before.id !== after.id || before.cells[address] !== cell || before.tables !== after.tables ||
+    before.dataValidations !== after.dataValidations || before.hiddenRows !== after.hiddenRows || before.hiddenCols !== after.hiddenCols ||
+    (after.dataValidations && validationForCell(after, address, { row, col }))
+  ) return false
+  if (cell?.style?.border) {
+    const above = addressOf({ row: row - 1, col })
+    const left = addressOf({ row, col: col - 1 })
+    if (before.cells[above] !== after.cells[above] || before.cells[left] !== after.cells[left]) return false
+  }
+  if (typeof next.rawValue === 'string') {
+    // Text runs over the empty cells to its right.
+    for (let nextCol = col + 1; nextCol < next.columns && nextCol <= col + 50; nextCol += 1) {
+      const neighbour = addressOf({ row, col: nextCol })
+      const occupant = after.cells[neighbour]
+      if (before.cells[neighbour] !== occupant) return false
+      if (occupant?.formula || (occupant?.value !== null && occupant?.value !== undefined && occupant?.value !== '')) break
+    }
+  }
+  return true
+}
+
+type GridCellRowProps = Omit<GridCellViewProps, 'row' | 'col' | 'merge' | 'conditional' | 'rawValue' | 'formattedValue' | 'stale'> & Pick<GridProps, 'displayValue' | 'resolvedValue' | 'staleValue'> & {
   coordinates: Array<{ row: number; col: number }>
   mergeMap: ReadonlyMap<string, ReturnType<typeof mergeBounds>>
   conditionalMap: Map<string, ConditionalCellFormat> | null
 }
 
-const GridCellRow = memo(function GridCellRow({ coordinates, mergeMap, conditionalMap, ...cellProps }: GridCellRowProps) {
+const GridCellRow = memo(function GridCellRow({ coordinates, mergeMap, conditionalMap, displayValue, resolvedValue, staleValue, ...cellProps }: GridCellRowProps) {
+  const { sheet } = cellProps
   return <>{coordinates.map(({ row, col }) => {
     const address = addressOf({ row, col })
+    const cell = sheet.cells[address]
+    const rawValue = resolvedValue(sheet.id, address)
     return (
       <GridCellView
         key={address}
         {...cellProps}
         row={row}
         col={col}
+        rawValue={rawValue}
+        formattedValue={cell || (rawValue !== null && rawValue !== undefined) ? displayValue(sheet.id, address) : ''}
+        stale={Boolean(cell?.formula) && staleValue(sheet.id, address)}
         merge={mergeMap.get(address) ?? undefined}
         conditional={conditionalMap?.get(address)}
       />
@@ -2456,13 +2509,19 @@ function SpreadsheetGrid({
       syncPinnedOverlays(lock.scrollLeft, lock.scrollTop)
     }
     pin()
-    // setSelectionRange / caret scroll can land after the focus handler returns.
-    // Keep pinning for the life of the edit so Chromium cannot yank the virtual grid.
-    let frame = window.requestAnimationFrame(function tick() {
-      pin()
-      frame = window.requestAnimationFrame(tick)
-    })
-    return () => window.cancelAnimationFrame(frame)
+    // setSelectionRange / caret scroll can land after the focus handler returns. Chromium says so
+    // with a scroll event (before it paints) or a selection change, so nothing runs in between.
+    const pinUnlessScrolling = () => {
+      if (!scrollbarDragRef.current && performance.now() >= userScrollUntilRef.current) pin()
+    }
+    const frame = window.requestAnimationFrame(pinUnlessScrolling)
+    element.addEventListener('scroll', pinUnlessScrolling, { passive: true })
+    document.addEventListener('selectionchange', pinUnlessScrolling)
+    return () => {
+      window.cancelAnimationFrame(frame)
+      element.removeEventListener('scroll', pinUnlessScrolling)
+      document.removeEventListener('selectionchange', pinUnlessScrolling)
+    }
   }, [editing, syncPinnedOverlays])
 
   /** Scrolls the least distance that brings a cell into view (outside the frozen panes). */
@@ -3263,6 +3322,20 @@ function SpreadsheetGrid({
 
   // Unchanged rows reuse last render's element, so React skips them without even creating
   // (and, in development, validating) a new element.
+  const cellActionsRef = useRef({ onSelection, onBeginEdit, onCellValue, onOpenHyperlink, onPointCell, onOpenDropdown })
+  cellActionsRef.current = { onSelection, onBeginEdit, onCellValue, onOpenHyperlink, onPointCell, onOpenDropdown }
+  // The cells' handlers never change identity, so new ones do not make every cell render again.
+  const cellActions = useMemo(() => {
+    type Actions = typeof cellActionsRef.current
+    return {
+      onSelection: (...args: Parameters<Actions['onSelection']>) => cellActionsRef.current.onSelection(...args),
+      onBeginEdit: (...args: Parameters<Actions['onBeginEdit']>) => cellActionsRef.current.onBeginEdit(...args),
+      onCellValue: (...args: Parameters<Actions['onCellValue']>) => cellActionsRef.current.onCellValue(...args),
+      onOpenHyperlink: (...args: Parameters<Actions['onOpenHyperlink']>) => cellActionsRef.current.onOpenHyperlink(...args),
+      onPointCell: (...args: Parameters<Actions['onPointCell']>) => cellActionsRef.current.onPointCell(...args),
+      onOpenDropdown: (...args: Parameters<NonNullable<Actions['onOpenDropdown']>>) => cellActionsRef.current.onOpenDropdown?.(...args),
+    }
+  }, [])
   const rowElementCacheRef = useRef(new Map<string, { props: GridCellRowProps; element: JSX.Element }>())
   const nextRowElements = new Map<string, { props: GridCellRowProps; element: JSX.Element }>()
   const renderGridRows = (pane: CellPane) => rowsByPane[pane].map((coordinates) => {
@@ -3270,7 +3343,7 @@ function SpreadsheetGrid({
     const props: GridCellRowProps = {
       coordinates, mergeMap, conditionalMap, sheet, pane, zoom, columns, frozenRowCount, frozenColumnCount, defaultColumn, defaultRow,
       columnMetrics, rowMetrics, mergeRanges, selectionRef, viewportRef, fillDraggingRef, displayValue, resolvedValue, staleValue,
-      onSelection, onBeginEdit, onCellValue, onOpenHyperlink, onPointCell, pointDraggingRef, listOptionsFor, onOpenDropdown, sparklineFor,
+      ...cellActions, pointDraggingRef, listOptionsFor, sparklineFor,
     }
     const cached = rowElementCacheRef.current.get(key)
     const entry = cached && gridRowPropsEqual(cached.props, props) ? cached : { props, element: <GridCellRow key={key} {...props} /> }

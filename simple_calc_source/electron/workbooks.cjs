@@ -50,6 +50,9 @@ const { importPivotDefinitions, writePivotPackage } = require('./pivot-xlsx.cjs'
 const { importSparklineGroups, writeSparklinesToPackage } = require('./sparkline-xlsx.cjs')
 const { readDelimited, writeDelimited } = require('./delimited-text.cjs')
 const { officeEngineAvailable } = require('./office-converter.cjs')
+const {
+  SUPPORTED_EXTENSIONS, extensionFromName, supportedOrExtensionless, unwrapWorkbookModel, delimitedDialectFor, nativeExportLosses, anySheet,
+} = require('./workbook-formats.cjs')
 installHyperlinkPatches()
 
 // Formula cells that also carry a hyperlink: ExcelJS 4.4 turns them into plain hyperlink
@@ -74,48 +77,6 @@ function installHyperlinkPatches() {
   }
   CellXform.prototype.__simpleCalcHyperlinkPatch = true
 }
-
-// SheetJS is deliberately used for the long tail of spreadsheet formats.  The
-// model itself is format-neutral and JSON serializable, so it can cross an
-// Electron IPC boundary without retaining library-specific objects.
-const SUPPORTED_EXTENSIONS = new Set([
-  '.xlsx',
-  '.xlsm',
-  '.xlsb',
-  '.xls',
-  '.xltx',
-  '.xltm',
-  '.xlt',
-  '.xlam',
-  '.xla',
-  '.xml',
-  '.ods',
-  '.fods',
-  '.csv',
-  '.tsv',
-  '.tab',
-  '.txt',
-  '.numbers',
-  '.slk',
-  '.sylk',
-  '.dif',
-  '.dbf',
-  '.prn',
-  '.wk1',
-  '.wk2',
-  '.wk3',
-  '.wk4',
-  '.wks',
-  '.wq1',
-  '.wq2',
-  '.wb1',
-  '.wb2',
-  '.wb3',
-  '.123',
-  '.qpw',
-  '.html',
-  '.htm',
-])
 
 const MODERN_FORMAT = 'xlsx'
 const RICH_OOXML_FORMATS = new Set(['xlsx', 'xlsm', 'xltx', 'xltm', 'xlam'])
@@ -148,13 +109,6 @@ const ERROR_CODE_TO_TEXT = Object.freeze({
 const ERROR_TEXT_TO_CODE = Object.freeze(
   Object.fromEntries(Object.entries(ERROR_CODE_TO_TEXT).map(([code, text]) => [text, Number(code)])),
 )
-
-function extensionFromName(name) {
-  if (typeof name !== 'string' || !name.trim()) {
-    throw new TypeError('A spreadsheet file name is required.')
-  }
-  return path.extname(name.trim()).toLowerCase()
-}
 
 function ensureSupportedExtension(name) {
   const extension = extensionFromName(name)
@@ -2440,12 +2394,6 @@ async function workbookPayloadFromBytes(name, data, options = {}) {
   return (await importWorkbookBytes(name, data, options)).payload
 }
 
-/** Kept for callers that only need the extension check (SUPPORTED_EXTENSIONS or no extension). */
-function supportedOrExtensionless(name) {
-  const extension = extensionFromName(name)
-  return !extension || SUPPORTED_EXTENSIONS.has(extension)
-}
-
 const CFB_SIGNATURE = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])
 const ENCRYPTED_STREAM_MARKERS = [Buffer.from('EncryptedPackage', 'utf16le'), Buffer.from('EncryptionInfo', 'utf16le')]
 const ENCRYPTED_WORKBOOK_MESSAGE = 'This workbook is password-protected; encrypted files are not supported.'
@@ -2477,11 +2425,6 @@ async function importWorkbookPath(filePath, options = {}) {
   const data = await fs.promises.readFile(resolvedPath)
   const imported = await importWorkbookBytes(path.basename(resolvedPath), data, options)
   return { ...imported, bytes: data, stat }
-}
-
-function unwrapWorkbookModel(model) {
-  if (model && model.workbook && Array.isArray(model.workbook.sheets)) return model.workbook
-  return model
 }
 
 function validateWorkbookModel(input) {
@@ -3749,43 +3692,6 @@ function workbookToSheetJS(model, targetFormat) {
 // XLS and ODS without the document engine (SheetJS writers)
 // ---------------------------------------------------------------------------
 
-function countWhere(model, predicate) {
-  let count = 0
-  for (const sheet of model.sheets) for (const cell of Object.values(sheet.cells || {})) if (cell && predicate(cell)) count += 1
-  return count
-}
-
-function anySheet(model, predicate) {
-  return model.sheets.some((sheet) => predicate(sheet))
-}
-
-/**
- * What a workbook loses when written by the basic XLS (values only) or ODS writer. Only the
- * features this workbook actually uses are listed, in plain words.
- */
-function nativeExportLosses(input, format) {
-  const model = unwrapWorkbookModel(input)
-  if (!model || !Array.isArray(model.sheets)) return []
-  const losses = []
-  const formulas = countWhere(model, (cell) => Boolean(cell.formula))
-  if (format === 'xls' && formulas) losses.push(`${formulas.toLocaleString('en-US')} ${formulas === 1 ? 'formula' : 'formulas'} (their current results are kept as values)`)
-  if (countWhere(model, (cell) => Boolean(cell.style && (cell.style.font || cell.style.fill || cell.style.border || cell.style.alignment)))) losses.push('fonts, fills, borders and alignment')
-  if (countWhere(model, (cell) => Array.isArray(cell.richText) && cell.richText.length > 1)) losses.push('mixed text formatting inside cells')
-  if (format === 'xls' && anySheet(model, (sheet) => Object.keys(sheet.rowHeights || {}).length || (sheet.hiddenRows || []).length)) losses.push('row heights and hidden rows')
-  if (anySheet(model, (sheet) => sheet.frozen && (Number(sheet.frozen.rows) > 0 || Number(sheet.frozen.columns) > 0))) losses.push('frozen panes')
-  if (format === 'xls' && (Array.isArray(model.definedNames) ? model.definedNames : []).some((item) => item && item.name && !/^_xlnm\./.test(item.name))) losses.push('named ranges')
-  if (anySheet(model, (sheet) => sheet.dataValidations && Object.keys(sheet.dataValidations).length)) losses.push('dropdowns and data validation')
-  if (anySheet(model, (sheet) => Array.isArray(sheet.conditionalFormattings) && sheet.conditionalFormattings.length)) losses.push('conditional formatting')
-  if (anySheet(model, (sheet) => Array.isArray(sheet.tables) && sheet.tables.length)) losses.push('tables (their cells are kept)')
-  if (anySheet(model, (sheet) => Array.isArray(sheet.charts) && sheet.charts.length)) losses.push('charts')
-  if (anySheet(model, (sheet) => (Array.isArray(sheet.images) && sheet.images.length) || (sheet.requiresSourcePackage || []).includes('images'))) losses.push('pictures')
-  if (anySheet(model, (sheet) => Array.isArray(sheet.sparklineGroups) && sheet.sparklineGroups.length)) losses.push('sparklines')
-  if (anySheet(model, (sheet) => Array.isArray(sheet.pivots) && sheet.pivots.length)) losses.push('pivot table settings (their cells are kept)')
-  if (anySheet(model, (sheet) => Boolean(sheet.sheetProtection))) losses.push('sheet protection')
-  if (anySheet(model, (sheet) => sheet.pageSetup && (sheet.pageSetup.printArea || sheet.pageSetup.printTitlesRow || sheet.pageSetup.orientation === 'landscape'))) losses.push('print settings')
-  return losses
-}
-
 function lossyExportError(format, losses) {
   const label = format === 'xls' ? 'Excel 97-2003 (.xls)' : 'OpenDocument (.ods)'
   const error = new Error(`${label} without the document engine keeps values and basic formatting only. This workbook would lose: ${losses.join('; ')}. Confirm to export anyway, or choose XLSX to keep everything.`)
@@ -3972,21 +3878,6 @@ async function serializeWorkbook(input, format = MODERN_FORMAT, options = {}) {
   // its format (options.dialect), else Excel-friendly UTF-8 with BOM.
   const activeSheet = model.sheets.find((sheet) => sheet.id === model.activeSheetId) || model.sheets[0]
   return writeDelimited(activeSheet, { format: normalizedFormat, dialect: options.dialect, warnings: options.warnings })
-}
-
-/**
- * The dialect to keep when a delimited document is saved in its own format: the one recorded
- * at open (model metadata), else the one main kept on the document record.
- */
-function delimitedDialectFor(input, format, fallback) {
-  const model = unwrapWorkbookModel(input)
-  const recorded = model && model.metadata && model.metadata.dialect
-  const dialect = recorded && typeof recorded === 'object' ? recorded : fallback
-  if (!dialect || typeof dialect !== 'object') return undefined
-  const source = String(dialect.format || '').toLowerCase()
-  const family = (value) => (value === 'tsv' || value === 'tab' ? 'tsv' : value)
-  if (source && family(source) !== family(String(format || '').toLowerCase())) return undefined
-  return dialect
 }
 
 module.exports = {

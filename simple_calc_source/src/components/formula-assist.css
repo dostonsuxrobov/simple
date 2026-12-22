@@ -311,11 +311,16 @@
   pointer-events: none;
   box-sizing: border-box;
   border: 2px dashed var(--accent);
-  animation: cut-marquee 0.9s linear infinite;
+  /* A short pulse shows what was copied; the dashes then stay still, so an idle sheet paints nothing. */
+  animation: cut-marquee 0.45s ease-in-out 2;
 }
 
 @keyframes cut-marquee {
-  50% { border-color: rgba(71, 107, 87, 0.35); }
+  50% { opacity: 0.35; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cut-marquee { animation: none; }
 }
 
 .workspace-body {

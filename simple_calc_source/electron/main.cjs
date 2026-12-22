@@ -1,3 +1,8 @@
+const workbookWorker = require('./workbook-worker.cjs')
+// The bundled backend is one file, which is also what the workbook worker runs: nothing below
+// is for that thread.
+if (workbookWorker.isWorkbookWorker) return
+
 const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron')
 const { registerClipboardHandlers } = require('./clipboard-bridge.cjs')
 const { registerProtectionHandlers } = require('./protection.cjs')
@@ -5,15 +10,8 @@ const crypto = require('node:crypto')
 const fs = require('node:fs/promises')
 const os = require('node:os')
 const path = require('node:path')
-const {
-  SUPPORTED_EXTENSIONS,
-  importWorkbookPath,
-  importWorkbookBytes,
-  serializeWorkbook,
-  delimitedDialectFor,
-  supportedOrExtensionless,
-} = require('./workbooks.cjs')
-const { createSpreadsheetPrintDocument } = require('./spreadsheet-print.cjs')
+const { SUPPORTED_EXTENSIONS, delimitedDialectFor, supportedOrExtensionless } = require('./workbook-formats.cjs')
+const { importWorkbookPath, importWorkbookBytes, serializeWorkbook, createSpreadsheetPrintDocument } = workbookWorker
 const { createSpreadsheetExport, exportFilter, normalizeExportFormat, exportLosses } = require('./spreadsheet-export.cjs')
 const { ensurePrinterInstalled, printFailureMessage, printOptionsForDocument, registerPrinterHandlers } = require('./default-printer.cjs')
 const { saveFilters, hasOriginalBytes, unchangedSourceBytes, assertSourceUnchanged, saveDocument } = require('./workbook-save.cjs')
@@ -184,7 +182,7 @@ function printPreviewResult(printDocument) {
 }
 
 async function printSpreadsheet(input, owner) {
-  const printDocument = createSpreadsheetPrintDocument(input)
+  const printDocument = await createSpreadsheetPrintDocument(input)
   if (printDocument.mixedPaperSizes) throw new Error('This workbook uses different paper sizes. Print each sheet separately so the printer keeps its saved page layout.')
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'simple-calc-print-'))
   const htmlPath = path.join(directory, 'spreadsheet.html')
@@ -434,7 +432,7 @@ function registerIpc() {
           officeEngine,
           acceptLoss,
           warnings: notes,
-        })
+        }, workbookWorker)
     let bytes = generated.bytes
     let temporaryDirectory = null
     try {
@@ -467,7 +465,7 @@ function registerIpc() {
     assertTrustedSender(event)
     if (!input || typeof input.documentId !== 'string' || !input.workbook) throw new Error('Invalid print request.')
     if (!documentStore(event).has(input.documentId)) throw new Error('This workbook is no longer attached to this window.')
-    return printPreviewResult(createSpreadsheetPrintDocument(input))
+    return printPreviewResult(await createSpreadsheetPrintDocument(input))
   })
 
   ipcMain.handle('workbook:print', async (event, input) => {
