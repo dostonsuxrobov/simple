@@ -1,5 +1,6 @@
 'use strict'
 
+const { execFile } = require('node:child_process')
 const path = require('node:path')
 const { validateFrameBytes } = require('./video-export.cjs')
 
@@ -121,8 +122,8 @@ html, body { margin: 0; min-height: 100%; padding: 0; font-family: Arial, sans-s
 .frame-metadata strong { max-width:65%; font-weight:650; }
 .frame-metadata span { color:#555; }
 @media screen {
-  html { background:#d8dbd9; }
-  body { width:max-content; min-width:100%; display:flex; justify-content:center; padding:24px; background:#d8dbd9; zoom:var(--preview-zoom); }
+  html { background:#e5e5e5; }
+  body { width:max-content; min-width:100%; display:flex; justify-content:center; padding:24px; background:#e5e5e5; zoom:var(--preview-zoom); }
   .print-page { flex:none; box-shadow:0 3px 18px rgba(0,0,0,.24); }
 }
 @media print {
@@ -149,30 +150,76 @@ html, body { margin: 0; min-height: 100%; padding: 0; font-family: Arial, sans-s
   }
 }
 
-function assertPrintersInstalled(printers) {
-  if (!Array.isArray(printers) || printers.length === 0) {
-    throw new Error('No printers are installed. Add a printer in Windows Settings, set it as the default, and try again.')
-  }
-  return printers.length
+const NO_PRINTER = 'No printer is set up on this computer. Add one in the system printer settings, then try again.'
+/** CUPS marks the server's default printer with this bit of "printer-type". */
+const CUPS_DEFAULT_BIT = 0x20000
+const CUPS_STOPPED = '5'
+
+/**
+ * The installed printers for the print dialog. Electron does not say which one is
+ * the default: with CUPS (Linux, macOS) it is found, and there may be none; on
+ * Windows leaving the name empty means the default, so that is offered as a choice.
+ * @param {string} [defaultName] the user's default printer as the system reports it
+ */
+function describePrinters(printers, defaultName = '', platform = process.platform) {
+  const installed = (Array.isArray(printers) ? printers : [])
+    .filter((printer) => typeof printer?.name === 'string' && printer.name.trim())
+    .map((printer) => {
+      const options = printer.options || {}
+      return {
+        name: printer.name,
+        displayName: printer.displayName || printer.name,
+        isDefault: defaultName ? printer.name === defaultName : Boolean(Number(options['printer-type']) & CUPS_DEFAULT_BIT),
+        available: String(options['printer-state']) !== CUPS_STOPPED && String(options['printer-is-accepting-jobs']) !== 'false',
+      }
+    })
+  if (platform !== 'win32' || !installed.length) return installed
+  return [{ name: '', displayName: 'System default printer', isDefault: true, available: true }, ...installed]
 }
 
-async function ensurePrinterAvailable(webContents) {
+/** The printer to start with: the default, or else one that is ready to print. */
+function preferredPrinter(described) {
+  return described.find((printer) => printer.isDefault) || described.find((printer) => printer.available) || described[0] || null
+}
+
+async function installedPrinters(webContents, { platform = process.platform, readDefault = systemDefaultPrinter } = {}) {
   if (!webContents || typeof webContents.getPrintersAsync !== 'function') {
     throw new Error('Simple cannot read the printers available on this computer.')
   }
   let printers
+  let defaultName
   try {
-    printers = await webContents.getPrintersAsync()
+    [printers, defaultName] = await Promise.all([webContents.getPrintersAsync(), readDefault(platform)])
   } catch {
-    throw new Error('Simple could not read the installed printers. Check Windows printer settings and try again.')
+    throw new Error('Simple could not read the installed printers. Check the system printer settings and try again.')
   }
-  return assertPrintersInstalled(printers)
+  return describePrinters(printers, defaultName, platform)
 }
 
-function nativePrintOptions(printDocument) {
+/** The CUPS default, which can be the user's own choice rather than the server's. Empty when there is none. */
+function systemDefaultPrinter(platform = process.platform) {
+  if (platform === 'win32') return Promise.resolve('')
+  return new Promise((resolve) => {
+    execFile('lpstat', ['-d'], { env: { ...process.env, LC_ALL: 'C' }, timeout: 2_000 }, (error, stdout) => {
+      resolve(error ? '' : /default destination: (\S+)/.exec(stdout)?.[1] || '')
+    })
+  })
+}
+
+/** The printer for a job. @throws when there is none, or the chosen one has gone */
+function resolvePrinter(described, requestedName) {
+  if (!described.length) throw new Error(NO_PRINTER)
+  if (typeof requestedName !== 'string') return preferredPrinter(described)
+  const selected = described.find((printer) => printer.name === requestedName)
+  if (!selected) throw new Error('The selected printer is no longer available. Choose another printer and try again.')
+  return selected
+}
+
+function nativePrintOptions(printDocument, deviceName = '') {
   const paperSize = printDocument.options.paperSize === 'a4' ? 'A4' : printDocument.options.paperSize === 'legal' ? 'Legal' : 'Letter'
   return {
     silent: true,
+    ...(deviceName ? { deviceName } : {}),
     printBackground: true,
     color: printDocument.options.colorMode === 'color',
     landscape: printDocument.options.orientation === 'landscape',
@@ -184,11 +231,11 @@ function nativePrintOptions(printDocument) {
   }
 }
 
-function runSilentPrintJob(webContents, printDocument, { timeoutMs = 120_000 } = {}) {
+function runSilentPrintJob(webContents, printDocument, { deviceName = '', timeoutMs = 120_000 } = {}) {
   if (!webContents || typeof webContents.print !== 'function') {
     return Promise.reject(new Error('Direct printing is unavailable in this window.'))
   }
-  const options = nativePrintOptions(printDocument)
+  const options = nativePrintOptions(printDocument, deviceName)
   return new Promise((resolve, reject) => {
     let settled = false
     let timer
@@ -201,11 +248,11 @@ function runSilentPrintJob(webContents, printDocument, { timeoutMs = 120_000 } =
       if (error) reject(error)
       else resolve({ printed: true, canceled: false })
     }
-    const onStopped = () => finish(new Error('The print renderer stopped before Windows confirmed the job. Check the print queue before trying again.'))
+    const onStopped = () => finish(new Error('The print renderer stopped before the job was confirmed. Check the print queue before trying again.'))
     if (webContents.isDestroyed?.()) { onStopped(); return }
     webContents.once?.('destroyed', onStopped)
     webContents.once?.('render-process-gone', onStopped)
-    timer = setTimeout(() => finish(new Error('Windows did not confirm the print job within two minutes. Check the print queue before trying again to avoid a duplicate copy.')), Math.max(1, timeoutMs))
+    timer = setTimeout(() => finish(new Error('The print system did not confirm the job within two minutes. Check the print queue before trying again to avoid a duplicate copy.')), Math.max(1, timeoutMs))
     try { webContents.print(options, (success, failureReason) => {
       if (success) {
         finish()
@@ -213,8 +260,8 @@ function runSilentPrintJob(webContents, printDocument, { timeoutMs = 120_000 } =
       }
       const reason = String(failureReason || '').trim()
       finish(new Error(reason
-        ? `The default printer did not accept the print job: ${reason}`
-        : 'The default printer did not accept the print job. Make sure a default printer is configured and online, then try again.'))
+        ? `The printer did not accept the print job: ${reason}`
+        : 'The printer did not accept the print job. Make sure it is switched on and connected, then try again.'))
     }) } catch (error) { finish(error) }
   })
 }
@@ -222,12 +269,14 @@ function runSilentPrintJob(webContents, printDocument, { timeoutMs = 120_000 } =
 module.exports = {
   MARGINS,
   PAPER_SIZES,
-  assertPrintersInstalled,
   createVideoPrintDocument,
-  ensurePrinterAvailable,
+  describePrinters,
   formatTimestamp,
+  installedPrinters,
   nativePrintOptions,
   pngDimensions,
+  preferredPrinter,
+  resolvePrinter,
   runSilentPrintJob,
   safePrintOptions,
 }

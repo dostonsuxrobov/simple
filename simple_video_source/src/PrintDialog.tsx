@@ -26,6 +26,9 @@ export function PrintDialog({ session, onClose }: PrintDialogProps) {
   const [previewing, setPreviewing] = useState(true)
   const [printing, setPrinting] = useState(false)
   const [error, setError] = useState('')
+  /** null while the system is still being asked. */
+  const [printers, setPrinters] = useState<VideoPrinter[] | null>(null)
+  const [deviceName, setDeviceName] = useState('')
   const [previewZoom, setPreviewZoom] = useState(0.75)
   const dialogRef = useRef<HTMLElement>(null)
   const firstControlRef = useRef<HTMLSelectElement>(null)
@@ -33,16 +36,35 @@ export function PrintDialog({ session, onClose }: PrintDialogProps) {
   const requestRef = useRef(0)
   const optionsKey = useMemo(() => JSON.stringify(options), [options])
   const previewReady = Boolean(preview && previewFor === optionsKey && !previewing)
+  const printer = printers?.find((item) => item.name === deviceName)
+  const canPrint = previewReady && Boolean(printer) && !printing
 
   useEffect(() => {
     previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    const frame = requestAnimationFrame(() => firstControlRef.current?.focus())
+    dialogRef.current?.focus()
     return () => {
-      cancelAnimationFrame(frame)
       const previous = previousFocusRef.current
       if (previous?.isConnected) previous.focus()
     }
   }, [])
+
+  useEffect(() => {
+    let active = true
+    window.simpleVideo.listPrinters().then((result) => {
+      if (!active) return
+      setPrinters(result.printers)
+      setDeviceName(result.selected ?? '')
+    }, (reason) => {
+      if (!active) return
+      setPrinters([])
+      setError(reason instanceof Error ? reason.message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '') : String(reason))
+    })
+    return () => { active = false }
+  }, [])
+
+  useEffect(() => {
+    if (printers?.length && document.activeElement === dialogRef.current) firstControlRef.current?.focus()
+  }, [printers])
 
   useEffect(() => {
     const requestId = ++requestRef.current
@@ -70,11 +92,11 @@ export function PrintDialog({ session, onClose }: PrintDialogProps) {
   const previewHtml = useMemo(() => preview?.html.replace('--preview-zoom:1;', `--preview-zoom:${previewZoom};`) || '', [preview, previewZoom])
 
   const submit = async () => {
-    if (!previewReady || printing) return
+    if (!canPrint) return
     setPrinting(true)
     setError('')
     try {
-      const result = await window.simpleVideo.printFrame({ sessionId: session.sessionId, options })
+      const result = await window.simpleVideo.printFrame({ sessionId: session.sessionId, options, deviceName })
       if (result.printed) {
         onClose()
         return
@@ -97,12 +119,12 @@ export function PrintDialog({ session, onClose }: PrintDialogProps) {
       } else if (control && key === 'p') {
         event.preventDefault()
         event.stopPropagation()
-        if (previewReady && !printing) void submit()
+        if (canPrint) void submit()
       }
     }
     window.addEventListener('keydown', guardPrintShortcuts, true)
     return () => window.removeEventListener('keydown', guardPrintShortcuts, true)
-  }, [onClose, previewReady, printing])
+  }, [canPrint, onClose, printing, submit])
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
     const control = event.ctrlKey || event.metaKey
@@ -116,7 +138,7 @@ export function PrintDialog({ session, onClose }: PrintDialogProps) {
     if (control && key === 'p') {
       event.preventDefault()
       event.stopPropagation()
-      if (previewReady && !printing) void submit()
+      if (canPrint) void submit()
       return
     }
     if (control && ['o', 'e', 'n', 's'].includes(key)) {
@@ -149,7 +171,7 @@ export function PrintDialog({ session, onClose }: PrintDialogProps) {
         onClose()
       } else if (control && key === 'p') {
         event.preventDefault()
-        if (previewReady && !printing) void submit()
+        if (canPrint) void submit()
       } else if (event.key === 'Tab' && dialogRef.current) {
         event.preventDefault()
         const focusable = [...dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE)]
@@ -164,7 +186,7 @@ export function PrintDialog({ session, onClose }: PrintDialogProps) {
 
   return (
     <div className="modal-backdrop video-print-backdrop" onMouseDown={(event) => event.currentTarget === event.target && !printing && onClose()}>
-      <section ref={dialogRef} className="video-print-dialog" role="dialog" aria-modal="true" aria-labelledby="video-print-title" aria-describedby="video-print-description" onKeyDown={handleKeyDown}>
+      <section ref={dialogRef} className="video-print-dialog" role="dialog" aria-modal="true" aria-labelledby="video-print-title" aria-describedby="video-print-description" tabIndex={-1} onKeyDown={handleKeyDown}>
         <header className="video-print-heading">
           <span className="modal-mark"><Printer /></span>
           <div><h2 id="video-print-title">Print current frame</h2><p id="video-print-description">Choose the page setup on the left and check the exact printed page on the right.</p></div>
@@ -177,8 +199,19 @@ export function PrintDialog({ session, onClose }: PrintDialogProps) {
               <div className="video-print-source"><FileVideo2 /><span><strong>{session.sourceName}</strong><small>Frame at {formatFrameTime(session.seconds)} · {session.width} × {session.height}px</small></span></div>
 
               <fieldset className="video-print-group" disabled={printing}>
+                <legend>Printer</legend>
+                <label>
+                  <span>Print on</span>
+                  <select ref={firstControlRef} aria-label="Printer" disabled={!printers?.length} value={deviceName} onChange={(event) => setDeviceName(event.target.value)}>
+                    {!printers?.length && <option value="">{printers ? 'No printer found' : 'Looking for printers…'}</option>}
+                    {printers?.map((item) => <option key={item.name} value={item.name}>{item.displayName}{item.isDefault && item.name ? ' (default)' : ''}{item.available ? '' : ' (paused)'}</option>)}
+                  </select>
+                </label>
+              </fieldset>
+
+              <fieldset className="video-print-group" disabled={printing}>
                 <legend>Page setup</legend>
-                <label><span>Paper</span><select ref={firstControlRef} aria-label="Print paper size" value={options.paperSize} onChange={(event) => setOptions((current) => ({ ...current, paperSize: event.target.value as VideoPrintOptions['paperSize'] }))}><option value="letter">Letter — 8.5 × 11 in</option><option value="a4">A4 — 210 × 297 mm</option><option value="legal">Legal — 8.5 × 14 in</option></select></label>
+                <label><span>Paper</span><select aria-label="Print paper size" value={options.paperSize} onChange={(event) => setOptions((current) => ({ ...current, paperSize: event.target.value as VideoPrintOptions['paperSize'] }))}><option value="letter">Letter — 8.5 × 11 in</option><option value="a4">A4 — 210 × 297 mm</option><option value="legal">Legal — 8.5 × 14 in</option></select></label>
                 <label><span>Orientation</span><select aria-label="Print orientation" value={options.orientation} onChange={(event) => setOptions((current) => ({ ...current, orientation: event.target.value as VideoPrintOptions['orientation'] }))}><option value="landscape">Landscape</option><option value="portrait">Portrait</option></select></label>
                 <label><span>Margins</span><select aria-label="Print margins" value={options.margins} onChange={(event) => setOptions((current) => ({ ...current, margins: event.target.value as VideoPrintOptions['margins'] }))}><option value="normal">Normal — 0.5 in</option><option value="narrow">Narrow — 0.25 in</option><option value="wide">Wide — 0.75 in</option></select></label>
               </fieldset>
@@ -202,7 +235,7 @@ export function PrintDialog({ session, onClose }: PrintDialogProps) {
               {preview?.placement.cropped && <p className="video-print-warning"><CircleAlert /> Parts of the frame are outside the printable area. Choose Fit to show the complete image.</p>}
               {error && <p className="video-print-error" role="alert">{error}</p>}
             </div>
-            <footer className="video-print-actions"><span>Prints directly to your default printer.</span><div><button type="button" className="video-print-cancel" disabled={printing} onClick={onClose}>Cancel</button><button type="button" className="video-print-action" disabled={!previewReady || printing} onClick={() => void submit()}><Printer />{printing ? 'Printing…' : 'Print'}</button></div></footer>
+            <footer className="video-print-actions"><span>{printers && !printers.length ? 'No printer is set up on this computer. Add one in the system printer settings, then open Print again.' : printer && !printer.available ? 'This printer is paused: the job waits until it is resumed.' : 'Prints right away, without another dialog.'}</span><div><button type="button" className="video-print-cancel" disabled={printing} onClick={onClose}>Cancel</button><button type="button" className="video-print-action" disabled={!canPrint} onClick={() => void submit()}><Printer />{printing ? 'Printing…' : 'Print'}</button></div></footer>
           </aside>
 
           <section className="video-print-preview" aria-label="Live print preview" aria-busy={previewing}>

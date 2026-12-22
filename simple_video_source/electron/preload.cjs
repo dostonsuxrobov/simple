@@ -29,6 +29,7 @@ contextBridge.exposeInMainWorld('simpleVideo', {
   copyFrame: (bytes) => ipcRenderer.invoke('clipboard:write-frame', bytes),
   startPrint: (payload) => ipcRenderer.invoke('print:start', payload),
   renderPrintPreview: (payload) => ipcRenderer.invoke('print:preview', payload),
+  listPrinters: () => ipcRenderer.invoke('print:list-printers'),
   printFrame: (payload) => ipcRenderer.invoke('print:run', payload),
   endPrint: (sessionId) => ipcRenderer.invoke('print:end', sessionId),
   pathForFile: (file) => {

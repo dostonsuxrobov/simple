@@ -20,8 +20,10 @@ const {
 } = require('./video-export.cjs')
 const {
   createVideoPrintDocument,
-  ensurePrinterAvailable,
+  installedPrinters,
   pngDimensions,
+  preferredPrinter,
+  resolvePrinter,
   runSilentPrintJob,
 } = require('./video-print.cjs')
 
@@ -185,7 +187,7 @@ function publicPrintPreview(printDocument) {
   }
 }
 
-async function printVideoFrame(printDocument, owner) {
+async function printVideoFrame(printDocument, owner, printer) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'simple-video-print-'))
   const htmlPath = path.join(directory, 'video-frame.html')
   let printWindow = null
@@ -228,10 +230,9 @@ async function printVideoFrame(printDocument, owner) {
       })
       const targetPath = path.join(targetDirectory, 'video-frame-print.pdf')
       await fs.writeFile(targetPath, pdf)
-      return { printed: true, canceled: false, path: targetPath }
+      return { printed: true, canceled: false, path: targetPath, deviceName: printer.name }
     }
 
-    await ensurePrinterAvailable(printWindow.webContents)
     const outcome = await new Promise((resolve, reject) => {
       let settled = false
       const finish = (callback) => {
@@ -240,7 +241,7 @@ async function printVideoFrame(printDocument, owner) {
         callback()
       }
       printWindow.once('closed', () => finish(() => reject(new Error('The print window closed before the job was started.'))))
-      runSilentPrintJob(printWindow.webContents, printDocument)
+      runSilentPrintJob(printWindow.webContents, printDocument, { deviceName: printer.name })
         .then((result) => finish(() => resolve(result)))
         .catch((error) => finish(() => reject(error)))
     })
@@ -389,11 +390,17 @@ function registerIpc() {
     return publicPrintPreview(createVideoPrintDocument({ ...captured, options: payload.options }))
   })
 
+  ipcMain.handle('print:list-printers', async (event) => {
+    const printers = await installedPrinters(event.sender)
+    return { printers, selected: preferredPrinter(printers)?.name ?? null }
+  })
+
   ipcMain.handle('print:run', async (event, payload) => {
     if (!payload || typeof payload !== 'object') throw new Error('The print request is invalid.')
     const captured = printSessionFor(event, payload.sessionId)
     const printDocument = createVideoPrintDocument({ ...captured, options: payload.options })
-    return printVideoFrame(printDocument, callingWindow(event))
+    const printer = resolvePrinter(await installedPrinters(event.sender), payload.deviceName)
+    return printVideoFrame(printDocument, callingWindow(event), printer)
   })
 
   ipcMain.handle('print:end', (event, sessionId) => {

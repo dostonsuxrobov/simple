@@ -53,6 +53,15 @@ declare global {
     metadata: boolean
   }
 
+  interface VideoPrinter {
+    /** Empty for "whatever the system uses by default" (Windows only). */
+    name: string
+    displayName: string
+    isDefault: boolean
+    /** False while the printer is paused or refuses jobs. */
+    available: boolean
+  }
+
   interface VideoPrintSession {
     sessionId: string
     width: number
@@ -105,7 +114,8 @@ declare global {
       copyFrame: (bytes: ArrayBuffer) => Promise<{ width: number; height: number }>
       startPrint: (payload: { sourcePath: string; seconds: number; bytes: ArrayBuffer }) => Promise<VideoPrintSession>
       renderPrintPreview: (payload: { sessionId: string; options: VideoPrintOptions }) => Promise<VideoPrintPreview>
-      printFrame: (payload: { sessionId: string; options: VideoPrintOptions }) => Promise<VideoPrintResult>
+      listPrinters: () => Promise<{ printers: VideoPrinter[]; selected: string | null }>
+      printFrame: (payload: { sessionId: string; options: VideoPrintOptions; deviceName: string }) => Promise<VideoPrintResult>
       endPrint: (sessionId: string) => Promise<boolean>
       pathForFile: (file: File) => string | null
       setTitle: (title: string) => void

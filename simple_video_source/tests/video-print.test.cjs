@@ -3,11 +3,13 @@
 const assert = require('node:assert/strict')
 const test = require('node:test')
 const {
-  assertPrintersInstalled,
   createVideoPrintDocument,
-  ensurePrinterAvailable,
+  describePrinters,
+  installedPrinters,
   nativePrintOptions,
   pngDimensions,
+  preferredPrinter,
+  resolvePrinter,
   runSilentPrintJob,
   safePrintOptions,
 } = require('../electron/video-print.cjs')
@@ -101,15 +103,46 @@ test('native printing is silent, lets Electron select the system default, and pr
   assert.equal(Object.hasOwn(nativePrintOptions(document), 'deviceName'), false)
 })
 
-test('printer preflight explains an empty or unreadable Windows printer list', async () => {
-  const printers = [
-    { name: 'First_System_Name', displayName: 'Office printer' },
-    { name: 'Second_System_Name', displayName: 'Home printer' },
-  ]
-  assert.equal(assertPrintersInstalled(printers), 2)
-  assert.equal(await ensurePrinterAvailable({ getPrintersAsync: async () => printers }), 2)
-  assert.throws(() => assertPrintersInstalled([]), /No printers are installed/i)
-  await assert.rejects(() => ensurePrinterAvailable({ getPrintersAsync: async () => { throw new Error('spooler') } }), /could not read the installed printers/i)
+const CUPS_PRINTERS = [
+  { name: 'Paused_Laser', displayName: 'Paused laser', options: { 'printer-state': '5', 'printer-is-accepting-jobs': 'false', 'printer-type': '524292' } },
+  { name: 'Office_Laser', displayName: 'Office laser', options: { 'printer-state': '3', 'printer-is-accepting-jobs': 'true', 'printer-type': '2134036' } },
+  { name: 'Hall_Copier', displayName: 'Hall copier', options: { 'printer-state': '3', 'printer-is-accepting-jobs': 'true', 'printer-type': '2142300' } },
+]
+
+test('without a default printer the first one that is ready is preselected', () => {
+  const printers = describePrinters(CUPS_PRINTERS, '', 'linux')
+  assert.deepEqual(printers.map((printer) => [printer.name, printer.isDefault, printer.available]), [
+    ['Paused_Laser', false, false], ['Office_Laser', false, true], ['Hall_Copier', false, true],
+  ])
+  assert.equal(preferredPrinter(printers).name, 'Office_Laser')
+  assert.equal(preferredPrinter(describePrinters([CUPS_PRINTERS[0]], '', 'linux')).name, 'Paused_Laser')
+  assert.equal(preferredPrinter([]), null)
+})
+
+test('the default printer is preselected, as the user or the print server set it', () => {
+  assert.equal(preferredPrinter(describePrinters(CUPS_PRINTERS, 'Hall_Copier', 'linux')).name, 'Hall_Copier')
+  const server = CUPS_PRINTERS.map((printer) => (printer.name === 'Hall_Copier'
+    ? { ...printer, options: { ...printer.options, 'printer-type': String(2142300 | 0x20000) } } : printer))
+  assert.equal(preferredPrinter(describePrinters(server, '', 'linux')).name, 'Hall_Copier')
+  const windows = describePrinters([{ name: 'HP', displayName: 'HP', options: {} }], '', 'win32')
+  assert.deepEqual(windows.map((printer) => printer.name), ['', 'HP'])
+  assert.equal(preferredPrinter(windows).name, '')
+})
+
+test('a job goes to the chosen printer and never to another one', () => {
+  const printers = describePrinters(CUPS_PRINTERS, '', 'linux')
+  assert.equal(resolvePrinter(printers, 'Hall_Copier').name, 'Hall_Copier')
+  assert.throws(() => resolvePrinter(printers, 'Removed'), /no longer available/)
+  assert.throws(() => resolvePrinter(printers, ''), /no longer available/)
+  assert.throws(() => resolvePrinter([], 'Hall_Copier'), /No printer is set up/)
+  const document = createVideoPrintDocument(request())
+  assert.equal(nativePrintOptions(document, 'Hall_Copier').deviceName, 'Hall_Copier')
+})
+
+test('an unreadable printer list is explained', async () => {
+  const readDefault = async () => ''
+  assert.equal((await installedPrinters({ getPrintersAsync: async () => CUPS_PRINTERS }, { platform: 'linux', readDefault })).length, 3)
+  await assert.rejects(() => installedPrinters({ getPrintersAsync: async () => { throw new Error('spooler') } }, { readDefault }), /could not read the installed printers/i)
 })
 
 test('silent print helper passes silent:true to webContents.print and reports driver failures', async () => {
@@ -120,14 +153,14 @@ test('silent print helper passes silent:true to webContents.print and reports dr
       receivedOptions = options
       callback(true, '')
     },
-  }, document)
+  }, document, { deviceName: 'Office_Laser' })
   assert.equal(result.printed, true)
   assert.equal(receivedOptions.silent, true)
-  assert.equal(Object.hasOwn(receivedOptions, 'deviceName'), false)
+  assert.equal(receivedOptions.deviceName, 'Office_Laser')
 
   await assert.rejects(() => runSilentPrintJob({
     print(_options, callback) { callback(false, 'Printer is offline') },
-  }, document), /default printer did not accept the print job: Printer is offline/)
+  }, document), /printer did not accept the print job: Printer is offline/)
 })
 
 test('invalid or unsafe PNG dimensions are rejected', () => {
