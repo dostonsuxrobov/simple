@@ -101,6 +101,20 @@ async function main() {
   nextSavePath = path.join(directory, 'Export.ods')
   assert.equal((await call('workbook:export', { documentId: dropped.documentId, workbook: opened.workbook, format: 'ods', suggestedName: 'Prices.ods', sourceUnmodified: false })).path, nextSavePath)
 
+  // Two windows with the same file saving at once: one wins, the other is told, nothing is mixed.
+  const shared = path.join(directory, 'shared.csv')
+  await fs.writeFile(shared, 'a,b\r\n1,2\r\n')
+  const otherEvent = { sender: { id: 8, mainFrame: frame, send() {} }, senderFrame: frame }
+  const first = await call('workbook:open-path', shared)
+  const second = await handlers.get('workbook:open-path')(otherEvent, shared)
+  first.workbook.sheets[0].cells.B2 = { value: 100 }
+  second.workbook.sheets[0].cells.A2 = { value: 200 }
+  const request = (opened) => ({ documentId: opened.documentId, workbook: opened.workbook, saveAs: false, format: 'csv', suggestedName: 'shared.csv', sourceUnmodified: false })
+  const both = await Promise.allSettled([call('workbook:save', request(first)), handlers.get('workbook:save')(otherEvent, request(second))])
+  assert.deepEqual(both.map((result) => result.status).sort(), ['fulfilled', 'rejected'])
+  assert.equal(await fs.readFile(shared, 'utf8'), both[0].status === 'fulfilled' ? 'a,b\r\n1,100\r\n' : 'a,b\r\n200,2\r\n')
+  await assert.rejects(both[0].status === 'fulfilled' ? handlers.get('workbook:save')(otherEvent, request(second)) : call('workbook:save', request(first)), /changed/i)
+
   // CALC-SIE-20: a file without an extension opens by content.
   const plain = path.join(directory, 'export')
   await fs.writeFile(plain, 'a,b\r\n1,2\r\n')

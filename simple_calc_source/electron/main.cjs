@@ -144,9 +144,9 @@ async function readWorkbookPath(event, requestedPath) {
 // Every user-visible write goes through the shared verified write: temp file in the
 // same folder, flush, read-back check, then replace with retries while another
 // program (Excel, a backup tool, an antivirus scan) holds the file.
-async function atomicWrite(targetPath, data) {
+async function atomicWrite(targetPath, data, options = {}) {
   const bytes = data && data.data && !Buffer.isBuffer(data) ? data.data : data
-  await safeWriteFile(targetPath, bytes)
+  await safeWriteFile(targetPath, bytes, options)
 }
 
 async function renderPrintDocumentToPdf(printDocument, directory) {

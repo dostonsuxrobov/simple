@@ -115,7 +115,8 @@ function formatLabel(format) {
  *   officeEngine      whether the local document engine (LibreOffice) is available
  *   chooseSavePath    async ({ defaultPath, format, saveAs }) => chosen path or null (cancel)
  *   serialize         async (workbook, format, options) => bytes (serializeWorkbook)
- *   writeFile         async (targetPath, bytes) => void (atomic write)
+ *   writeFile         async (targetPath, bytes, { expectedStamp }) => void (atomic write; fails
+ *                     when the file no longer matches the stamp)
  *   dialectFor        (workbook, format, fallback) => delimited dialect or undefined
  *   backupDirectory   folder for the one-time original backup of an .xls/.ods overwrite
  *   exists            async (path) => boolean
@@ -191,7 +192,13 @@ async function saveDocument(record, input, deps) {
   }
 
   const resolvedTarget = path.resolve(targetPath)
-  await deps.writeFile(resolvedTarget, bytes)
+  // Checked once more right before the file is replaced: another window may have saved it while
+  // this one was getting its bytes ready.
+  const snapshot = record.sourceSnapshot
+  const expectedStamp = overwritesSource && snapshot && snapshot.path === record.path && path.resolve(record.path) === resolvedTarget
+    ? { size: snapshot.size, mtimeMs: snapshot.modified }
+    : undefined
+  await deps.writeFile(resolvedTarget, bytes, expectedStamp ? { expectedStamp } : {})
   record.path = resolvedTarget
   record.sourceFormat = requestedFormat
   record.originalName = path.basename(resolvedTarget)
