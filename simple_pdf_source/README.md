@@ -56,7 +56,8 @@ A local-first PDF reader and editor. It is the PDF module of the Simple desktop 
 ## Limits
 
 - PDF text is positioned drawing, not paragraphs: editing a box does not push other text along. Word, Markdown and HTML exports are readable, not exact copies of the layout.
-- Password-protected PDFs open read-only. Changing a digitally signed PDF makes its signature invalid; the app says so first.
+- A password-protected PDF opens with its password. Saving writes an unprotected copy and leaves the original alone; one that cannot be unlocked stays read-only.
+- Changes to a digitally signed PDF are saved as a copy, because they would make its signature invalid. The signed original is kept.
 - No certificate signing, form design, accessibility tagging, or OCR languages other than English.
 
 `ACROBAT_COMPARISON.md` is a dated comparison from before many of these functions existed.
