@@ -147,11 +147,12 @@ class CdpClient {
 
 async function triggerPrint(client, mode, trigger) {
   if (mode === 'video') {
-    await client.waitFor(`document.querySelector('video')?.readyState >= 2 && document.querySelector('video')?.videoWidth > 0 && Boolean(document.querySelector('.print-toolbar-button'))`, 45_000)
+    await client.waitFor(`document.querySelector('video')?.readyState >= 2 && document.querySelector('video')?.videoWidth > 0`, 45_000)
     if (trigger === 'toolbar') {
-      const visible = await client.evaluate(`(() => { const button = document.querySelector('.print-toolbar-button'); const style = getComputedStyle(button); return !button.disabled && style.display !== 'none' && style.visibility !== 'hidden' && button.getBoundingClientRect().width > 0 })()`)
-      assert.equal(visible, true, 'The Video Print toolbar button is not discoverable.')
-      await client.evaluate(`document.querySelector('.print-toolbar-button').click()`)
+      await client.evaluate(`document.querySelector('button[aria-label="More"]').click()`)
+      const item = `[...document.querySelectorAll('[role="menuitem"]')].find((element) => /^Print current frame/.test(element.textContent.trim()))`
+      await client.waitFor(`Boolean(${item}) && !${item}.disabled`)
+      await client.evaluate(`${item}.click()`)
     } else {
       await client.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', code: 'KeyP', ctrlKey: true, bubbles: true, cancelable: true }))`)
     }
@@ -462,7 +463,8 @@ async function probe(mode, filePath, trigger, port) {
       try { await Promise.race([client.call('Browser.close'), delay(1_000)]) } catch {}
       client.close()
     }
-    spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
+    if (process.platform !== 'win32') child.kill('SIGKILL')
+    else spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
     await delay(300)
     try { fs.rmSync(profileDirectory, { recursive: true, force: true }) } catch {}
   }

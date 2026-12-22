@@ -73,41 +73,40 @@ for (const mode of supportedModes.filter((value) => !onlyMode || value === onlyM
 
 const modeContracts = {
   image: {
-    ready: `document.querySelector('canvas')?.width > 0 && !document.querySelector('button[title="Export As (Ctrl+Shift+E)"]').disabled`,
-    control: `button[title="Export As (Ctrl+Shift+E)"]`,
+    ready: `document.querySelector('canvas')?.width > 0`,
     surface: `Boolean(document.querySelector('[role="menu"][aria-label="Export image as"]'))`,
     formats: `[...document.querySelectorAll('[role="menu"][aria-label="Export image as"] [data-export-format]')].map((item) => item.dataset.exportFormat)`,
     expected: ['png', 'jpeg', 'webp', 'pdf'],
   },
   docs: {
-    ready: `document.querySelector('#welcome')?.hidden && document.querySelector('#loading-overlay')?.hidden && Boolean(document.querySelector('#export-as-button'))`,
-    control: `#export-as-button`,
+    ready: `document.querySelector('#welcome')?.hidden && document.querySelector('#loading-overlay')?.hidden`,
     surface: `Boolean(document.querySelector('#export-menu:not([hidden])'))`,
     formats: `[...document.querySelectorAll('#export-menu:not([hidden]) [data-export-format]')].map((item) => item.dataset.exportFormat)`,
-    expected: ['docx', 'pdf', 'html', 'md', 'txt'],
+    expected: ['docx', 'pdf', 'odt', 'rtf', 'html', 'md', 'txt'],
   },
   calc: {
-    ready: `Boolean(document.querySelector('.workbook-app .sheet-viewport') && document.querySelector('.export-as-command'))`,
-    control: `.export-as-command`,
+    ready: `Boolean(document.querySelector('.workbook-app .sheet-viewport'))`,
     surface: `Boolean(document.querySelector('[role="dialog"][aria-labelledby="export-dialog-title"]'))`,
     formats: `[...document.querySelectorAll('[role="dialog"][aria-labelledby="export-dialog-title"] [data-export-format]')].map((item) => item.dataset.exportFormat)`,
     expected: ['pdf', 'xlsx', 'xls', 'html', 'ods', 'csv', 'tsv'],
   },
   pdf: {
-    ready: `document.querySelector('.page-canvas')?.width > 300 && Boolean(document.querySelector('.export-as-button'))`,
-    control: `.export-as-button`,
+    ready: `document.querySelector('.page-canvas')?.width > 300`,
     surface: `Boolean(document.querySelector('[role="dialog"][aria-label="Export As"]'))`,
     formats: `[...document.querySelectorAll('[role="dialog"][aria-label="Export As"] [role="radio"] strong')].map((item) => item.textContent.trim())`,
     expected: ['PDF', 'PNG images', 'JPEG images', 'WebP images', 'Word document', 'Plain text', 'Markdown', 'Web page'],
   },
   video: {
-    ready: `document.querySelector('video')?.readyState >= 2 && document.querySelector('video')?.videoWidth > 0 && Boolean(document.querySelector('.export-toolbar-button'))`,
-    control: `.export-toolbar-button`,
+    ready: `document.querySelector('video')?.readyState >= 2 && document.querySelector('video')?.videoWidth > 0`,
     surface: `Boolean(document.querySelector('.export-modal'))`,
     formats: `[...document.querySelectorAll('.export-modal .export-options .export-option-copy strong')].map((item) => item.textContent.trim())`,
     expected: ['PNG image', 'JPEG image', 'Original video copy'],
   },
 }
+
+const visibleElement = (selector, pattern) => `[...document.querySelectorAll(${JSON.stringify(selector)})].find((element) => ${pattern}.test(element.getAttribute('aria-label') || element.title || element.textContent.trim()) && element.getBoundingClientRect().width > 0 && getComputedStyle(element).visibility !== 'hidden')`
+const moreButton = visibleElement('button', /^More\b/i)
+const exportItem = visibleElement('[role^="menuitem"]', /^Export As/i)
 
 const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds))
 
@@ -238,26 +237,14 @@ async function probe(mode, filePath, port) {
       }
     }
 
-    const toolbar = await client.evaluate(`(() => {
-      const button = document.querySelector(${JSON.stringify(contract.control)})
-      if (!button) return null
-      const bounds = button.getBoundingClientRect()
-      const style = getComputedStyle(button)
-      return {
-        text: button.textContent.replace(/\\s+/g, ' ').trim(),
-        title: button.getAttribute('title') || '',
-        disabled: Boolean(button.disabled),
-        visible: style.display !== 'none' && style.visibility !== 'hidden' && bounds.width > 0 && bounds.height > 0 && bounds.right > 0 && bounds.bottom > 0 && bounds.left < innerWidth && bounds.top < innerHeight,
-      }
-    })()`)
-    assert.ok(toolbar, `The packaged ${mode} workspace has no prominent Export As control.`)
-    assert.equal(toolbar.disabled, false, `The packaged ${mode} Export As control is disabled.`)
-    assert.equal(toolbar.visible, true, `The packaged ${mode} Export As control is outside the visible workspace.`)
-    assert.match(toolbar.text, /export as/i, `The packaged ${mode} Export As control is not clearly labelled.`)
-
-    await client.evaluate(`document.querySelector(${JSON.stringify(contract.control)}).click()`)
+    // Every workspace keeps Export As in its More menu.
+    await client.waitFor(`Boolean(${moreButton})`)
+    await client.evaluate(`${moreButton}.click()`)
+    await client.waitFor(`Boolean(${exportItem}) && !${exportItem}.disabled`)
+    const menuItem = await client.evaluate(`${exportItem}.textContent.replace(/\\s+/g, ' ').trim()`)
+    await client.evaluate(`${exportItem}.click()`)
     await client.waitFor(contract.surface)
-    const toolbarFormats = await readFormats(client, contract)
+    const menuFormats = await readFormats(client, contract)
     await closeExportSurface(client, contract)
 
     await client.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'E', code: 'KeyE', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }))`)
@@ -265,8 +252,8 @@ async function probe(mode, filePath, port) {
     const shortcutFormats = await readFormats(client, contract)
     await closeExportSurface(client, contract)
 
-    const result = { mode, ...(documentState ? { documentState } : {}), toolbar, toolbarFormats, shortcutFormats }
-    process.stdout.write(`${mode}: packaged Export As toolbar and Ctrl+Shift+E passed (${toolbarFormats.join(', ')}).\n`)
+    const result = { mode, ...(documentState ? { documentState } : {}), menuItem, menuFormats, shortcutFormats }
+    process.stdout.write(`${mode}: packaged Export As menu entry and Ctrl+Shift+E passed (${menuFormats.join(', ')}).\n`)
     return result
   } catch (error) {
     if (client) {
@@ -279,7 +266,8 @@ async function probe(mode, filePath, port) {
       try { await Promise.race([client.call('Browser.close'), delay(1_000)]) } catch {}
       client.close()
     }
-    spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
+    if (process.platform !== 'win32') child.kill('SIGKILL')
+    else spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
     await delay(300)
     try { fs.rmSync(profileDirectory, { recursive: true, force: true }) } catch {}
   }
