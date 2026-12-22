@@ -369,7 +369,7 @@ const OPTIONS = Object.freeze({
   text: { fontFamily: 'Segoe UI', fontSize: 24, fontWeight: 400, italic: false, underline: false, color: { r: 0, g: 0, b: 0 }, align: 'left', lineHeight: 1.2, letterSpacing: 0 },
   shape: { kind: 'rectangle', fill: { r: 0, g: 0, b: 255, a: 255 }, stroke: null, strokeWidth: 2, cornerRadius: 0 },
   eyedropper: { size: 1, sample: 'all' },
-  move: { autoSelect: false, showTransformControls: false },
+  move: { autoSelect: false, showTransformControls: false, snap: false },
 })
 
 function solid(width, height, color, alpha = 255) {
@@ -569,8 +569,9 @@ test('brush: one stroke is one step, paints the foreground on the active layer a
   h.store.transact('Lock', 'layer', (tx) => tx.updateLayer(h.layer.id, { locks: { pixels: true, position: false, transparency: false } }))
   const before = h.steps()
   drag(brush, { x: 2, y: 40 }, { x: 30, y: 40 })
-  assert.equal(h.steps(), before, 'a locked layer records nothing')
-  assert.ok(h.calls.notes.some((note) => /locked/i.test(note.message)))
+  assert.equal(h.steps(), before + 1, 'a locked layer is left alone; the stroke gets a layer of its own')
+  assert.equal(h.pixel(h.layer, 20, 40)[3], 0)
+  assert.deepEqual(h.store.getState().layers.map((layer) => layer.name), ['Background', 'Layer 1', 'Brush 1'])
   brush.deactivate()
 })
 
@@ -847,6 +848,131 @@ test('move: Alt-drag copies the layer in one step; Ctrl-click picks the layer un
   assert.equal(state.activeLayerId, copy.id)
   assert.equal(copy.offsetX, 28)
   assert.equal(h.find(h.layer.id).offsetX, 8, 'the original stays')
+})
+
+test('painting on a type, shape or adjustment layer goes to an empty layer above it, in the same undo step', async () => {
+  const h = makeHarness()
+  const adjustment = documentModule.createAdjustmentLayer('Invert 1', { type: 'invert' })
+  const clippedTo = documentModule.createRasterLayer({ name: 'Clipped', surface: tiles.surfaceFromBuffer(solid(4, 4, WHITE)), clipped: true })
+  h.store.transact('Add', 'layer', (tx) => { tx.insertLayer(adjustment, 2); tx.insertLayer(clippedTo, 3); tx.setActiveLayer(adjustment.id) })
+  const brush = activate(h, 'brush')
+  drag(brush, { x: 2, y: 30 }, { x: 40, y: 30 })
+  assert.deepEqual(h.labels(), ['Add', 'Brush Tool'], 'the new layer and the stroke are one step')
+  assert.deepEqual(h.store.getState().layers.map((layer) => layer.name), ['Background', 'Layer 1', 'Invert 1', 'Clipped', 'Brush 1'], 'clipped layers keep their base')
+  const own = h.store.getState().layers[4]
+  assert.equal(h.store.getState().activeLayerId, own.id)
+  assert.deepEqual(h.pixel(own, 20, 30), [255, 0, 0, 255])
+  assert.match(h.calls.notes.at(-1).message, /Brush 1/)
+  assert.notEqual(h.calls.notes.at(-1).tone, 'error')
+  h.store.history.undo()
+  assert.equal(h.store.getState().layers.length, 4, 'one undo removes the stroke and its layer')
+  h.store.history.redo()
+  assert.deepEqual(h.pixel(own.id, 20, 30), [255, 0, 0, 255])
+  drag(brush, { x: 2, y: 36 }, { x: 40, y: 36 })
+  assert.equal(h.steps(), 3, 'the next stroke is a step of its own')
+  assert.equal(h.store.getState().layers.length, 5)
+  // An empty layer that is already there is used.
+  const empty = documentModule.createRasterLayer({ name: 'Empty' })
+  h.store.transact('Add', 'layer', (tx) => { tx.insertLayer(empty, 4); tx.setActiveLayer(adjustment.id) })
+  drag(brush, { x: 2, y: 44 }, { x: 40, y: 44 })
+  assert.equal(h.store.getState().activeLayerId, empty.id)
+  assert.equal(h.store.getState().layers.length, 6)
+  // Nothing painted: no layer is left behind, and nothing later joins the abandoned step.
+  h.store.transact('Select', 'layer', (tx) => tx.setActiveLayer(adjustment.id))
+  h.store.transact('Lock', 'layer', (tx) => tx.updateLayer(empty.id, { locks: { pixels: true, position: false, transparency: false } }))
+  const steps = h.steps()
+  drag(brush, { x: -200, y: -200 }, { x: -190, y: -200 })
+  assert.equal(h.store.getState().layers.length, 6)
+  h.store.transact('Rename', 'layer', (tx) => tx.updateLayer(empty.id, { name: 'E' }))
+  assert.equal(h.steps(), steps + 1)
+  brush.deactivate()
+
+  for (const [id, name] of [['paint-bucket', 'Fill 1'], ['gradient', 'Gradient 1']]) {
+    const k = makeHarness()
+    const shape = documentModule.createShapeLayer('Rectangle 1', { kind: 'rectangle', x1: 0, y1: 0, x2: 10, y2: 10, cornerRadius: 0, fill: { r: 0, g: 0, b: 0, a: 255 }, stroke: null, strokeWidth: 0, transform: [1, 0, 0, 1, 4, 4] })
+    k.store.transact('Add', 'layer', (tx) => { tx.insertLayer(shape, 2); tx.setActiveLayer(shape.id) })
+    const tool = activate(k, id)
+    drag(tool, { x: 12, y: 12 }, { x: 60, y: 12 })
+    await idle(tool)
+    assert.equal(k.steps(), 2, id)
+    assert.equal(k.store.getState().layers[3].name, name)
+    assert.ok(k.pixel(k.store.getState().layers[3], 12, 12)[3] > 0)
+    k.store.history.undo()
+    assert.equal(k.store.getState().layers.length, 3)
+  }
+})
+
+test('move: Auto-Select picks the layer under the pointer, and a gap in the active layer still drags it', () => {
+  const h = makeHarness()
+  h.editor.updateOptions('move', { autoSelect: true })
+  const ring = solid(20, 20, { r: 0, g: 0, b: 255 })
+  for (let y = 5; y < 15; y += 1) for (let x = 5; x < 15; x += 1) ring.data[(y * 20 + x) * 4 + 3] = 0
+  const top = documentModule.createRasterLayer({ name: 'Ring', surface: tiles.surfaceFromBuffer(ring), offsetX: 36, offsetY: 20 })
+  h.store.transact('Add', 'layer', (tx) => tx.insertLayer(top, 2))
+  const move = activate(h, 'move')
+  drag(move, { x: 38, y: 22 }, { x: 41, y: 22 })
+  assert.equal(h.store.getState().activeLayerId, top.id)
+  assert.equal(h.find(top.id).offsetX, 39)
+  drag(move, { x: 49, y: 30 }, { x: 51, y: 30 })
+  assert.equal(h.find(top.id).offsetX, 41, 'the hole shows only the Background, so the ring moves')
+  // A click on the Background selects it quietly; dragging it says why it stays.
+  move.pointerDown(pe(2, 2))
+  move.pointerUp(pe(2, 2, { buttons: 0 }))
+  assert.equal(h.store.getState().activeLayerId, h.background.id)
+  assert.equal(h.calls.notes.length, 0)
+  drag(move, { x: 2, y: 2 }, { x: 20, y: 2 })
+  assert.equal(h.calls.notes.length, 1)
+  h.editor.updateOptions('move', { autoSelect: false })
+  move.pointerDown(pe(12, 12))
+  move.pointerUp(pe(12, 12, { buttons: 0 }))
+  assert.equal(h.store.getState().activeLayerId, h.background.id, 'the switch turns it off')
+})
+
+test('move: smart guides snap to the canvas and other layers; Ctrl holds them off', () => {
+  const h = makeHarness()
+  h.editor.updateOptions('move', { snap: true })
+  const move = activate(h, 'move')
+  // 16 px wide at x 8: the canvas centre (32) meets the layer centre at x 24, 16 px to the right.
+  drag(move, { x: 12, y: 12 }, { x: 25, y: 12 })
+  assert.deepEqual([h.find(h.layer.id).offsetX, h.find(h.layer.id).offsetY], [24, 8])
+  h.store.history.undo()
+  drag(move, { x: 12, y: 12 }, { x: 25, y: 12 }, { ctrl: true })
+  assert.equal(h.find(h.layer.id).offsetX, 21)
+  h.store.history.undo()
+  h.editor.updateOptions('move', { snap: false })
+  drag(move, { x: 12, y: 12 }, { x: 25, y: 12 })
+  assert.equal(h.find(h.layer.id).offsetX, 21)
+  assert.deepEqual(geo.snapBox({ x: 3, y: 50, width: 10, height: 10 }, geo.snapLinesOf([{ x: 0, y: 0, width: 100, height: 100 }]), 6), { dx: -3, dy: 0, guides: { xs: [0], ys: [50] } })
+  const free = geo.snapScalePoint('se', { x: 97, y: 40 }, { x: 97, y: 40 }, { x: 0, y: 0 }, false, { xs: [100], ys: [] }, 6)
+  assert.deepEqual(free, { point: { x: 100, y: 40 }, guides: { xs: [100], ys: [] } })
+  const even = geo.snapScalePoint('se', { x: 97, y: 48.5 }, { x: 97, y: 48.5 }, { x: 0, y: 0 }, true, { xs: [100], ys: [] }, 6)
+  near(even.point.x, 100, 1e-9)
+  near(even.point.y, 50, 1e-9)
+})
+
+test('move: handles scale and turn directly, and pressing elsewhere applies the change', async () => {
+  const h = makeHarness()
+  h.editor.updateOptions('move', { showTransformControls: true })
+  const surface = tiles.surfaceFromBuffer(solid(40, 36, RED))
+  const big = documentModule.createRasterLayer({ name: 'Big', surface, offsetX: 4, offsetY: 4 })
+  h.store.transact('Add', 'layer', (tx) => { tx.insertLayer(big, 2); tx.setActiveLayer(big.id) })
+  h.ctx.view.zoomAt(10, null)
+  const at = (x, y, extra) => pe(x, y, extra)
+  const move = activate(h, 'move')
+  move.pointerDown(at(44, 40))
+  assert.equal(move.hasSession(), true)
+  move.pointerMove(at(24, 22))
+  move.pointerUp(at(24, 22, { buttons: 0 }))
+  assert.equal(h.steps(), 1, 'nothing is resampled until it is applied')
+  move.pointerDown(at(55, 45))
+  await idle(move)
+  assert.deepEqual(h.labels(), ['Add', 'Free Transform'])
+  assert.equal(move.hasSession(), false)
+  const bounds = shared.layerPixelBounds(h.find(big.id))
+  assert.ok(Math.abs(bounds.width - 20) <= 2 && Math.abs(bounds.height - 18) <= 2, JSON.stringify(bounds))
+  assert.equal(geo.hitTestDirect(geo.createTransformFrame({ x: 0, y: 0, width: 100, height: 100 }), { x: 108, y: 108 }, 7, 24).kind, 'rotate')
+  assert.equal(geo.hitTestDirect(geo.createTransformFrame({ x: 0, y: 0, width: 100, height: 100 }), { x: 150, y: 50 }, 7, 24).kind, 'outside')
+  assert.equal(geo.hitTestDirect(geo.createTransformFrame({ x: 0, y: 0, width: 10, height: 10 }), { x: 5, y: 1 }, 7, 24).kind, 'inside', 'a tiny layer can still be moved')
 })
 
 test('move with a selection floats the pixels: one step per drag, nothing underneath is lost', () => {

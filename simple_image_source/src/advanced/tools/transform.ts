@@ -24,7 +24,7 @@ import { createMaskBuffer } from '../../imaging/mask.ts'
 import { createSurface, maskFromBuffer, createMaskSurface, surfaceFromBuffer } from '../tiles.ts'
 import { pixelEditBlocker } from '../document.ts'
 import { selectionFromMask, translateSelection } from '../selection.ts'
-import type { ClickStamp, FrameInfo, TransformFrame, TransformHandle } from '../toolGeometry.ts'
+import type { ClickStamp, FrameInfo, SnapLines, TransformFrame, TransformHandle } from '../toolGeometry.ts'
 import {
   TRANSFORM_HANDLES,
   composeAffine,
@@ -35,18 +35,23 @@ import {
   frameHomography,
   frameInfo,
   frameIntegerTranslation,
+  hitTestDirect,
   hitTestTransform,
   isCornerHandle,
   isDoubleClick,
   isIdentityFrame,
+  isUprightQuad,
   isValidQuad,
   nudgeDelta,
+  oppositeHandle,
   perspectiveFrame,
   quadBounds,
   quadCenter,
   rotateFrame,
   scaleFrame,
   skewFrame,
+  snapBox,
+  snapScalePoint,
   snapToAngle,
   transformHandlePoint,
   translateQuad,
@@ -64,6 +69,7 @@ import {
   drawHandle,
   drawLabel,
   drawPivot,
+  drawSnapGuides,
   findLayer,
   floatingIsCurrent,
   floatingMerged,
@@ -82,11 +88,16 @@ import {
   ROTATE_CURSOR,
   roundOut,
   screenToDocDistance,
+  snapTargets,
   strokeFramePath,
   toScreen,
 } from './shared.ts'
 
 const HANDLE_TOLERANCE_PX = 7
+/** How far outside a corner a Move-tool drag still turns the layer. */
+export const TURN_REACH_PX = 24
+/** Smart guides pull within this distance on screen. */
+export const SNAP_PX = 6
 const MESH = 8
 
 // ---------------------------------------------------------------------------------------------
@@ -242,10 +253,10 @@ export function drawWarpedSnapshot(context: CanvasRenderingContext2D, view: View
 }
 
 /** The frame outline, its eight handles and the reference point. */
-export function drawFrame(context: CanvasRenderingContext2D, view: ViewTransform, frame: TransformFrame): void {
+export function drawFrame(context: CanvasRenderingContext2D, view: ViewTransform, frame: TransformFrame, pivot = true): void {
   strokeFramePath(context, frame.quad.map((p) => toScreen(view, p)), true)
   for (const handle of TRANSFORM_HANDLES) drawHandle(context, toScreen(view, transformHandlePoint(frame, handle)))
-  drawPivot(context, toScreen(view, frame.pivot))
+  if (pivot) drawPivot(context, toScreen(view, frame.pivot))
 }
 
 /** The pixels as they look on screen: alpha times an enabled layer mask (display only). */
@@ -264,6 +275,8 @@ function maskedForDisplay(pixels: PixelBuffer, rect: IntRect, mask: LayerMask | 
 export interface FreeTransformOptions {
   /** Called once when a started session closes; `committed` is true when the document changed. */
   readonly onEnd?: (committed: boolean) => void
+  /** Started from a Move-tool handle: rotation starts at the corners only, clicking elsewhere is the Move tool's. */
+  readonly direct?: boolean
 }
 
 export interface FreeTransformController extends AdvancedToolController {
@@ -273,6 +286,8 @@ export interface FreeTransformController extends AdvancedToolController {
   setInfo(info: Partial<FrameInfo>): void
   /** False for text and shape layers (they stay vector: no distort or perspective). */
   canDistort(): boolean
+  /** What a press at the point would do. */
+  hitAt(point: Point): 'handle' | 'rotate' | 'pivot' | 'inside' | 'outside'
 }
 
 type DragMode = 'move' | 'scale' | 'rotate' | 'skew' | 'distort' | 'perspective' | 'pivot'
@@ -293,6 +308,9 @@ interface Session {
   drag: { mode: DragMode; handle: TransformHandle | null; start: Point; frame: TransformFrame; symmetric: boolean } | null
   committing: boolean
   previewLevel: number
+  /** What the dragged frame snaps to (read once per drag) and the smart guides met now. */
+  lines: SnapLines | null
+  guides: SnapLines | null
 }
 
 function sameLayerContent(session: Session, layer: Layer | null): boolean {
@@ -407,6 +425,8 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
       drag: null,
       committing: false,
       previewLevel: context.compositor.level,
+      lines: null,
+      guides: null,
     }
     refreshPreview(session)
     // Anything else changing the layer (undo, another command) ends the session without applying it.
@@ -541,13 +561,19 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
 
   const tolerance = () => (ctx ? screenToDocDistance(ctx, HANDLE_TOLERANCE_PX) : 4)
 
+  const hitAt = (current: Session, point: Point) => {
+    if (options.direct && ctx) return hitTestDirect(current.frame, point, tolerance(), screenToDocDistance(ctx, TURN_REACH_PX))
+    const hit = hitTestTransform(current.frame, point, tolerance())
+    return hit.kind === 'outside' ? { kind: 'rotate' as const } : hit
+  }
+
   const hoverCursor = (point: Point) => {
     if (!ctx || !session) return
-    const hit = hitTestTransform(session.frame, point, tolerance())
+    const hit = hitAt(session, point)
     if (hit.kind === 'pivot') ctx.setCursor('move')
     else if (hit.kind === 'handle') ctx.setCursor(handleCursor(transformHandlePoint(session.frame, hit.handle), quadCenter(session.frame.quad)))
-    else if (hit.kind === 'inside') ctx.setCursor('move')
-    else ctx.setCursor(ROTATE_CURSOR)
+    else if (hit.kind === 'rotate') ctx.setCursor(ROTATE_CURSOR)
+    else ctx.setCursor(hit.kind === 'inside' ? 'move' : 'default')
   }
 
   const controller: FreeTransformController = {
@@ -573,7 +599,8 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
       if (pan.pointerDown(event)) return
       if (event.button !== 0) return
       const stamp = { time: event.time, x: event.screen.x, y: event.screen.y }
-      const hit = hitTestTransform(current.frame, event.doc, tolerance())
+      const hit = hitAt(current, event.doc)
+      if (hit.kind === 'outside') return
       if (hit.kind === 'inside' && isDoubleClick(lastClick, stamp)) {
         lastClick = null
         commit()
@@ -584,7 +611,7 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
       let handle: TransformHandle | null = null
       if (hit.kind === 'pivot') mode = 'pivot'
       else if (hit.kind === 'inside') mode = 'move'
-      else if (hit.kind === 'outside') mode = 'rotate'
+      else if (hit.kind === 'rotate') mode = 'rotate'
       else {
         handle = hit.handle
         if (event.ctrl && current.kind !== 'vector') {
@@ -601,6 +628,8 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
         }
       }
       current.drag = { mode, handle, start: { x: event.doc.x, y: event.doc.y }, frame: current.frame, symmetric: event.alt }
+      current.lines = null
+      current.guides = null
       ctx.view.requestOverlay()
     },
     pointerMove(event: ToolPointerEvent): void {
@@ -622,6 +651,11 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
       const start = drag.frame
       let quad = start.quad
       let pivot = start.pivot
+      const snapping = !event.ctrl && (drag.mode === 'move' || drag.mode === 'scale') && isUprightQuad(start.quad)
+      if (snapping && !current.lines) current.lines = snapTargets(ctx, current.layerId)
+      const lines = snapping ? current.lines : null
+      const reach = screenToDocDistance(ctx, SNAP_PX)
+      current.guides = null
       switch (drag.mode) {
         case 'pivot': {
           // Snap to the centre and the eight handles within the tolerance.
@@ -641,6 +675,13 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
         case 'move': {
           let delta = { x: event.doc.x - drag.start.x, y: event.doc.y - drag.start.y }
           if (event.shift) delta = snapToAngle({ x: 0, y: 0 }, delta, 45)
+          else if (lines) {
+            const snapped = snapBox(quadBounds(translateQuad(start.quad, delta.x, delta.y)), lines, reach)
+            delta = { x: delta.x + snapped.dx, y: delta.y + snapped.dy }
+            current.guides = snapped.guides
+          }
+          // Whole pixels: a layer that was only moved is never resampled.
+          delta = { x: Math.round(delta.x), y: Math.round(delta.y) }
           quad = translateQuad(start.quad, delta.x, delta.y)
           pivot = { x: start.pivot.x + delta.x, y: start.pivot.y + delta.y }
           break
@@ -652,6 +693,12 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
           const handle = drag.handle as TransformHandle
           const proportional = isCornerHandle(handle) ? !event.shift : event.shift
           quad = scaleFrame(start, handle, event.doc, { proportional, fromPivot: event.alt })
+          if (lines && isValidQuad(quad)) {
+            const anchor = event.alt ? start.pivot : transformHandlePoint(start, oppositeHandle(handle))
+            const snapped = snapScalePoint(handle, event.doc, transformHandlePoint({ ...start, quad }, handle), anchor, proportional, lines, reach)
+            if (snapped.point !== event.doc) quad = scaleFrame(start, handle, snapped.point, { proportional, fromPivot: event.alt })
+            current.guides = snapped.guides
+          }
           break
         }
         case 'skew':
@@ -687,7 +734,9 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
       const current = session
       if (!current) return
       current.drag = null
+      current.guides = null
       hoverCursor(event.doc)
+      ctx?.view.requestOverlay()
     },
     pointerCancel(): void {
       if (session) session.drag = null
@@ -727,7 +776,8 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
       if (!ctx || !current) return
       if (current.kind === 'floating' && current.previewLevel !== ctx.compositor.level && !current.committing) refreshPreview(current)
       if (current.snapshot) drawWarpedSnapshot(context, view, current.snapshot, current.frame, current.layer.opacity)
-      drawFrame(context, view, current.frame)
+      drawSnapGuides(context, view, ctx.store.getState(), current.guides)
+      drawFrame(context, view, current.frame, !options.direct)
       if (current.committing) {
         const bounds = quadBounds(current.frame.quad)
         drawLabel(context, 'Applying…', toScreen(view, { x: bounds.x, y: bounds.y + bounds.height }))
@@ -758,6 +808,7 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
       ctx?.view.requestOverlay()
     },
     canDistort: () => Boolean(session && session.kind !== 'vector'),
+    hitAt: (point) => (session ? hitAt(session, point).kind : 'outside'),
   }
   return controller
 }

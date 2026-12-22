@@ -6,22 +6,25 @@
 //     background colour on the Background), the pixels move with the selection, and repeated moves or nudges
 //     keep the original pixels underneath intact until the selection changes;
 //   - Alt-drag copies (the layer, or the selected pixels); Shift keeps the move horizontal, vertical or
-//     diagonal; Ctrl-click (or Auto-Select) picks the topmost layer with a pixel under the pointer;
+//     diagonal; Auto-Select picks the topmost layer with a pixel under the pointer (outlined while hovering);
+//   - smart guides: edges and centres snap to the canvas and the other layers (Ctrl holds that off);
 //   - arrow keys nudge by 1 px (10 px with Shift); a burst of nudges is one history step;
-//   - "Show Transform Controls" draws the bounding box; dragging a handle starts a free transform.
+//   - "Show Transform Controls" draws the bounding box; dragging a handle scales, just outside a corner turns.
 // The drag is previewed through the compositor at the display level, so the layer keeps its place in the
 // stack, its blend mode and opacity while it moves; releasing records exactly one history step.
 import type { IntRect, Point } from '../../imaging/types.ts'
-import type { Layer, LayerId, ToolContext, ToolPointerEvent, ViewTransform } from '../types.ts'
+import type { DocumentState, Layer, LayerId, ToolContext, ToolPointerEvent, ViewTransform } from '../types.ts'
 import { duplicateLayer, nextLayerName, pixelEditBlocker } from '../document.ts'
 import { ensureMemory, layerBytes } from '../memory.ts'
 import { translateSelection } from '../selection.ts'
-import { createTransformFrame, hitTestTransform, nudgeDelta, snapToAngle, transformHandlePoint } from '../toolGeometry.ts'
+import type { SnapLines, TransformFrame } from '../toolGeometry.ts'
+import { createTransformFrame, hitTestDirect, nudgeDelta, snapBox, snapToAngle, transformHandlePoint } from '../toolGeometry.ts'
 import type { AdvancedToolController, FloatingPixels, FloatingPreviewer, PixelSource } from './shared.ts'
 import {
   activeLayerOf,
   composeFloating,
   createFloatingPreviewer,
+  drawSnapGuides,
   findLayer,
   floatingIsCurrent,
   floatingMerged,
@@ -38,16 +41,20 @@ import {
   pixelSourceOf,
   placedAt,
   reportError,
+  ROTATE_CURSOR,
   screenToDocDistance,
   setInteractive,
+  snapTargets,
+  strokeFramePath,
   toLevelRect,
   topmostLayerAt,
+  toScreen,
   translateRect,
   union,
   visibleLevelRect,
 } from './shared.ts'
 import type { FreeTransformController } from './transform.ts'
-import { createFreeTransform, drawFrame } from './transform.ts'
+import { createFreeTransform, drawFrame, SNAP_PX, TURN_REACH_PX } from './transform.ts'
 
 interface LayerDrag {
   readonly kind: 'layer'
@@ -59,6 +66,9 @@ interface LayerDrag {
   readonly maskOnly: boolean
   readonly source: PixelSource | null
   readonly bounds: IntRect | null
+  /** Smart guides: what the layer snaps to, and the lines it meets now. */
+  readonly lines: SnapLines
+  guides: SnapLines | null
 }
 
 interface FloatDrag {
@@ -83,11 +93,52 @@ function lockedMessage(layer: Layer): string {
     : `"${layer.name}" is locked in place. Unlock its position in the Layers panel first.`
 }
 
+/** Layers a drag cannot move: the Background and position-locked ones. */
+function fixedLayer(layer: Layer): boolean {
+  return layer.locks.position || isBackgroundLayer(layer)
+}
+
+function directHit(ctx: ToolContext, frame: TransformFrame, point: Point): ReturnType<typeof hitTestDirect> {
+  return hitTestDirect(frame, point, screenToDocDistance(ctx, 7), screenToDocDistance(ctx, TURN_REACH_PX))
+}
+
+function outlineOf(view: ViewTransform, r: IntRect): Point[] {
+  return [{ x: r.x, y: r.y }, { x: r.x + r.width, y: r.y }, { x: r.x + r.width, y: r.y + r.height }, { x: r.x, y: r.y + r.height }].map((p) => toScreen(view, p))
+}
+
 export function createMoveTool(): AdvancedToolController {
   let ctx: ToolContext | null = null
   let drag: LayerDrag | FloatDrag | null = null
   let floating: { pixels: FloatingPixels; offset: Point } | null = null
   let transform: FreeTransformController | null = null
+  /** The layer a click would pick (outlined), while it is not the active one. */
+  let hover: { layer: Layer; bounds: IntRect } | null = null
+  /** A press on a layer that stays put: only dragging it says why. */
+  let refused: { message: string; screen: Point } | null = null
+
+  /**
+   * The layer Auto-Select picks at a point. Dragging inside the frame of the active layer keeps it when only
+   * the Background or another fixed layer shows through there (between letters, in a hole).
+   */
+  const pickAt = (state: DocumentState, point: Point): Layer | null => {
+    const hit = topmostLayerAt(state, point)
+    const active = activeLayerOf(state)
+    if (!active || !active.visible || hit === active || (hit && !fixedLayer(hit))) return hit
+    const bounds = fixedLayer(active) ? null : layerPixelBounds(active)
+    const inside = bounds && point.x >= bounds.x && point.y >= bounds.y && point.x < bounds.x + bounds.width && point.y < bounds.y + bounds.height
+    return inside ? active : hit
+  }
+
+  const setHover = (event: ToolPointerEvent | null) => {
+    if (!ctx) return
+    const state = ctx.store.getState()
+    const hit = event && optionsOf(ctx).move.autoSelect !== event.ctrl ? pickAt(state, event.doc) : null
+    const layer = hit && hit.id !== state.activeLayerId && !isBackgroundLayer(hit) ? hit : null
+    if (layer === (hover?.layer ?? null)) return
+    const bounds = layer ? layerPixelBounds(layer) : null
+    hover = layer && bounds ? { layer, bounds } : null
+    ctx.view.requestOverlay()
+  }
 
   const clearPreview = () => {
     if (!ctx) return
@@ -99,7 +150,8 @@ export function createMoveTool(): AdvancedToolController {
     if (!ctx || !optionsOf(ctx).move.showTransformControls) return null
     const state = ctx.store.getState()
     const layer = activeLayerOf(state)
-    if (!layer || layer.kind === 'adjustment') return null
+    if (!layer || layer.kind === 'adjustment' || !layer.visible) return null
+    if (fixedLayer(layer) && !(state.selection && layer.kind === 'raster')) return null
     const bounds = state.selection && layer.kind === 'raster' ? state.selection.bounds : layerPixelBounds(layer)
     return bounds ? createTransformFrame(bounds) : null
   }
@@ -202,9 +254,11 @@ export function createMoveTool(): AdvancedToolController {
     if (!ctx) return false
     const frame = controlsFrame()
     if (!frame) return false
-    const hit = hitTestTransform(frame, event.doc, screenToDocDistance(ctx, 7))
-    if (hit.kind !== 'handle') return false
+    const hit = directHit(ctx, frame, event.doc)
+    if (hit.kind !== 'handle' && hit.kind !== 'rotate') return false
+    hover = null
     const controller = createFreeTransform({
+      direct: true,
       onEnd: () => {
         if (transform === controller) transform = null
         ctx?.setCursor('move')
@@ -231,8 +285,10 @@ export function createMoveTool(): AdvancedToolController {
       ctx = context
       drag = null
       floating = null
+      hover = null
+      refused = null
       context.setCursor('move')
-      context.setHint('Drag to move the layer or the selected pixels. Alt-drag copies, Ctrl-click picks the layer under the pointer, arrows nudge.')
+      context.setHint('Click a layer and drag it; pull a handle to resize, just outside a corner to turn. Alt-drag copies, Ctrl stops snapping, arrows nudge.')
     },
     deactivate(): void {
       if (drag) cancelDrag()
@@ -245,17 +301,32 @@ export function createMoveTool(): AdvancedToolController {
     },
     pointerDown(event: ToolPointerEvent): void {
       if (!ctx) return
+      refused = null
       if (transform) {
-        transform.pointerDown(event)
+        const session = transform
+        // Pressing away from the frame applies the change; the click then picks what is there.
+        if (event.button === 0 && session.hitAt(event.doc) === 'outside') {
+          const context = ctx
+          session.commitSession()
+          void (session.whenIdle?.() ?? Promise.resolve()).then(() => {
+            if (ctx !== context || transform || optionsOf(context).move.autoSelect === event.ctrl) return
+            const state = context.store.getState()
+            const hit = topmostLayerAt(state, event.doc)
+            if (hit && hit.id !== state.activeLayerId) context.store.transact('Select Layer', 'layer', (tx) => tx.setActiveLayer(hit.id))
+          })
+          return
+        }
+        session.pointerDown(event)
         return
       }
       if (event.button !== 0) return
+      hover = null
       try {
         if (startTransform(event)) return
         const context = ctx
         let state = context.store.getState()
         if (optionsOf(context).move.autoSelect !== event.ctrl) {
-          const hit = topmostLayerAt(state, event.doc)
+          const hit = pickAt(state, event.doc)
           if (hit && hit.id !== state.activeLayerId) {
             context.store.transact('Select Layer', 'layer', (tx) => tx.setActiveLayer(hit.id))
             state = context.store.getState()
@@ -287,8 +358,8 @@ export function createMoveTool(): AdvancedToolController {
         }
         floating = null
         const maskOnly = state.editTarget === 'mask' && Boolean(layer.mask) && !layer.mask?.linked && layer.kind !== 'adjustment'
-        if (!maskOnly && !event.alt && (layer.locks.position || isBackgroundLayer(layer))) {
-          context.host.notify(lockedMessage(layer), 'error')
+        if (!maskOnly && !event.alt && fixedLayer(layer)) {
+          refused = { message: lockedMessage(layer), screen: { x: event.screen.x, y: event.screen.y } }
           return
         }
         if (layer.kind === 'adjustment' && !layer.mask && !event.alt) return
@@ -302,6 +373,8 @@ export function createMoveTool(): AdvancedToolController {
           maskOnly,
           source: pixelSourceOf(layer),
           bounds: layerPixelBounds(layer),
+          lines: maskOnly ? { xs: [], ys: [] } : snapTargets(context, event.alt ? null : layer.id),
+          guides: null,
         }
         setInteractive(context, true)
       } catch (error) {
@@ -316,13 +389,15 @@ export function createMoveTool(): AdvancedToolController {
         return
       }
       if (!drag) {
-        const frame = controlsFrame()
-        if (frame) {
-          const hit = hitTestTransform(frame, event.doc, screenToDocDistance(ctx, 7))
-          ctx.setCursor(hit.kind === 'handle'
-            ? handleCursor(transformHandlePoint(frame, hit.handle), { x: frame.source.x + frame.source.width / 2, y: frame.source.y + frame.source.height / 2 })
-            : 'move')
+        if (refused && event.buttons !== 0 && Math.hypot(event.screen.x - refused.screen.x, event.screen.y - refused.screen.y) > 4) {
+          ctx.host.notify(refused.message, 'error')
+          refused = null
         }
+        const frame = controlsFrame()
+        const hit = frame ? directHit(ctx, frame, event.doc) : null
+        if (frame && hit?.kind === 'handle') ctx.setCursor(handleCursor(transformHandlePoint(frame, hit.handle), { x: frame.source.x + frame.source.width / 2, y: frame.source.y + frame.source.height / 2 }))
+        else ctx.setCursor(hit?.kind === 'rotate' ? ROTATE_CURSOR : 'move')
+        setHover(event.buttons === 0 && hit?.kind !== 'handle' && hit?.kind !== 'rotate' ? event : null)
         return
       }
       if (event.buttons === 0) {
@@ -331,8 +406,20 @@ export function createMoveTool(): AdvancedToolController {
       }
       let delta = { x: event.doc.x - drag.start.x, y: event.doc.y - drag.start.y }
       if (event.shift) delta = snapToAngle({ x: 0, y: 0 }, delta, 45)
+      let guides: SnapLines | null = null
+      if (drag.kind === 'layer' && drag.bounds && !event.ctrl) {
+        const free = { x: !event.shift || Math.abs(delta.y) < 1e-6, y: !event.shift || Math.abs(delta.x) < 1e-6 }
+        const box = { x: drag.bounds.x + delta.x, y: drag.bounds.y + delta.y, width: drag.bounds.width, height: drag.bounds.height }
+        const snapped = snapBox(box, { xs: free.x ? drag.lines.xs : [], ys: free.y ? drag.lines.ys : [] }, screenToDocDistance(ctx, SNAP_PX))
+        delta = { x: delta.x + snapped.dx, y: delta.y + snapped.dy }
+        guides = snapped.guides
+      }
       const dx = Math.round(delta.x)
       const dy = Math.round(delta.y)
+      if (drag.kind === 'layer') {
+        drag.guides = guides
+        ctx.view.requestOverlay()
+      }
       if (dx === drag.dx && dy === drag.dy) return
       drag.dx = dx
       drag.dy = dy
@@ -349,6 +436,7 @@ export function createMoveTool(): AdvancedToolController {
         transform.pointerUp(event)
         return
       }
+      refused = null
       const current = drag
       if (!current) return
       drag = null
@@ -413,9 +501,19 @@ export function createMoveTool(): AdvancedToolController {
         transform.drawOverlay(context, view)
         return
       }
-      if (drag) return
+      if (drag) {
+        if (drag.kind !== 'layer' || !drag.bounds || !ctx || !(drag.dx || drag.dy)) return
+        drawSnapGuides(context, view, ctx.store.getState(), drag.guides)
+        strokeFramePath(context, outlineOf(view, translateRect(drag.bounds, drag.dx, drag.dy)), true)
+        return
+      }
+      if (hover && ctx) {
+        const live = ctx.store.getState()
+        // Drawn only while it still is what a click would pick (the document may have changed since).
+        if (live.layers.includes(hover.layer) && live.activeLayerId !== hover.layer.id) strokeFramePath(context, outlineOf(view, hover.bounds), true)
+      }
       const frame = controlsFrame()
-      if (frame) drawFrame(context, view, frame)
+      if (frame) drawFrame(context, view, frame, false)
     },
     hasSession: () => Boolean(transform && transform.hasSession()),
     commitSession(): void {

@@ -544,7 +544,7 @@ export interface ToolOptions {
   readonly text: TextStyle
   readonly shape: { readonly kind: ShapeKind; readonly fill: Rgba8 | null; readonly stroke: Rgba8 | null; readonly strokeWidth: number; readonly cornerRadius: number }
   readonly eyedropper: { readonly size: 1 | 3 | 5 | 11; readonly sample: SampleSource }
-  readonly move: { readonly autoSelect: boolean; readonly showTransformControls: boolean }
+  readonly move: { readonly autoSelect: boolean; readonly showTransformControls: boolean; /** Smart guides: snap to the canvas, other layers and ruler guides. */ readonly snap: boolean }
 }
 
 export interface PanelVisibility {

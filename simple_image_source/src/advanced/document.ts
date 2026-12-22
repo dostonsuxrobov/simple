@@ -617,6 +617,16 @@ export interface DocumentStoreExtras {
   commitStroke(): void
 }
 
+/**
+ * Makes the next change part of the step just recorded (a layer made for a brush stroke and the stroke are
+ * one undo). Anything else in between, such as an undo, ends the offer.
+ */
+const joinable = new WeakMap<DocumentStore, () => void>()
+
+export function joinNextStep(store: DocumentStore): void {
+  joinable.get(store)?.()
+}
+
 export type AdvancedDocumentStore = DocumentStore & DocumentStoreExtras & { readonly history: HistoryController }
 
 export function createDocumentStore(init: DocumentStoreInit): AdvancedDocumentStore {
@@ -658,6 +668,8 @@ export function createDocumentStore(init: DocumentStoreInit): AdvancedDocumentSt
   let active: TxContext | null = null
   let stroke: StrokeSession | null = null
   let navigation: ChangeAccumulator | null = null
+  /** The newest history step, when the next change should become part of it (joinNextStep). */
+  let joining: number | null = null
   let disposed = false
 
   function nextSelectionVersion(): number {
@@ -998,6 +1010,18 @@ export function createDocumentStore(init: DocumentStoreInit): AdvancedDocumentSt
     }
   }
 
+  /** The step a change made now belongs to (joinNextStep, or coalescing), or null for a step of its own. */
+  function stepToExtend(coalesceKey: string | null | undefined, time: number): HistoryEntry | null {
+    const wanted = joining
+    joining = null
+    if (wanted !== null) {
+      const entries = history.entriesForDebug()
+      const newest = entries[entries.length - 1]
+      if (newest && newest.id === wanted && history.getState().cursor === entries.length - 1) return newest
+    }
+    return history.coalesceTarget(coalesceKey, time)
+  }
+
   function finish(ctx: TxContext, label: string, icon: HistoryIcon, options?: TransactOptions): void {
     const affectsOutput = ctx.ops.some(opAffectsOutput)
     const revisionBefore = state.revision
@@ -1012,7 +1036,7 @@ export function createDocumentStore(init: DocumentStoreInit): AdvancedDocumentSt
     const recorded = !ctx.ops.every((op) => op.kind === 'active')
     if (recorded) {
       const time = now()
-      const target = history.coalesceTarget(options?.coalesceKey, time)
+      const target = stepToExtend(options?.coalesceKey, time)
       if (target) history.extend(target, ctx.ops, revision, time)
       else history.record({ label, icon, ops: ctx.ops, revisionBefore, revisionAfter: revision, coalesceKey: options?.coalesceKey ?? null, time })
     }
@@ -1096,17 +1120,24 @@ export function createDocumentStore(init: DocumentStoreInit): AdvancedDocumentSt
           if (!open) return
           open = false
           if (stroke === session) stroke = null
-          if (!touched || !op.stored.size) return
+          if (!touched || !op.stored.size) {
+            joining = null
+            return
+          }
           const revisionAfter = host.nextRevision()
           host.setRevision(revisionAfter)
           state = { ...state, revision: revisionAfter }
-          history.record({ label, icon, ops: [op], revisionBefore, revisionAfter, coalesceKey: null, time: now() })
+          const time = now()
+          const joined = stepToExtend(null, time)
+          if (joined) history.extend(joined, [op], revisionAfter, time)
+          else history.record({ label, icon, ops: [op], revisionBefore, revisionAfter, coalesceKey: null, time })
           emit({ structure: false, selection: false, history: true, dirty: [] })
         },
         cancel(): void {
           if (!open) return
           open = false
           if (stroke === session) stroke = null
+          joining = null
           if (!touched) return
           const dirty = new DirtySet()
           const origin = surfaceOrigin(state, layerId, target, surface)
@@ -1142,6 +1173,10 @@ export function createDocumentStore(init: DocumentStoreInit): AdvancedDocumentSt
     hasOpenStroke: () => stroke !== null,
     commitStroke,
   }
+  joinable.set(store, () => {
+    const { entries, cursor } = history.getState()
+    joining = cursor > 0 && cursor === entries.length - 1 ? entries[cursor].id : null
+  })
   return store
 }
 

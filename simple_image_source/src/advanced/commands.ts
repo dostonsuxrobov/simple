@@ -71,7 +71,7 @@ import { compositeRect } from './composite.ts'
 import { ensureMemory } from './memory.ts'
 import { stepZoom } from './viewport.ts'
 import { composeAffine, dropOrigin } from './toolGeometry.ts'
-import type { AdvancedToolController, JobTracker, PaintTarget } from './tools/shared.ts'
+import type { AdvancedToolController, AutoLayer, JobTracker, PaintTarget } from './tools/shared.ts'
 import {
   activeLayerOf,
   blitOver,
@@ -92,6 +92,7 @@ import {
   paintPixels,
   readLayerRect,
   readMaskRect,
+  needsPaintLayer,
   resolvePaintTarget,
   union,
   writeRegion,
@@ -480,8 +481,8 @@ interface Region {
  * The part of the active layer (or its targeted mask) a command changes: the selection bounds, otherwise
  * the whole layer (the canvas for the Background). Null after telling the user why nothing can change.
  */
-function regionOf(ctx: ToolContext, whole: 'content' | 'canvas'): Region | null {
-  const target = resolvePaintTarget(ctx)
+function regionOf(ctx: ToolContext, whole: 'content' | 'canvas', auto?: AutoLayer): Region | null {
+  const target = resolvePaintTarget(ctx, { auto })
   if (!target) return null
   const state = ctx.store.getState()
   const layer = target.layer
@@ -571,7 +572,7 @@ function fillRegion(ctx: ToolContext, region: Region, color: Rgb8, options: { re
 
 /** Fill (Alt+Backspace / Ctrl+Backspace): the selection, or the whole layer, with a colour. */
 export function fillWithColor(ctx: ToolContext, color: Rgb8, preserveTransparency: boolean, label = 'Fill'): boolean {
-  const region = regionOf(ctx, 'canvas')
+  const region = regionOf(ctx, 'canvas', { name: 'Fill', label, icon: 'fill' })
   if (!region) return false
   return fillRegion(ctx, region, color, { preserveAlpha: preserveTransparency || region.target.preserveAlpha }, label)
 }
@@ -1606,7 +1607,7 @@ async function paste(ctx: ToolContext, inPlace: boolean): Promise<boolean> {
   if (pixels && internal && sameClipboardPixels(pixels, internal.pixels)) rect = internal.rect
   if (!pixels) return fail(ctx, 'The clipboard has no image to paste.')
   const at: 'center' | Point = inPlace && rect ? { x: rect.x, y: rect.y } : 'center'
-  return placePixelsAsLayer(ctx, pixels, 'Layer', at, inPlace ? 'Paste in Place' : 'Paste') !== null
+  return placePixelsAsLayer(ctx, pixels, 'Pasted', at, inPlace ? 'Paste in Place' : 'Paste') !== null
 }
 
 /**
@@ -1773,6 +1774,32 @@ function editablePixels(state: DocumentState): boolean {
   return !pixelEditBlocker(layer, 'pixels')
 }
 
+/** The pixel layer a filter changes while an adjustment layer (without a targeted mask) is active: the next one below. */
+function pixelLayerBelow(state: DocumentState): Layer | null {
+  const active = activeLayerOf(state)
+  if (!active || active.kind !== 'adjustment' || (state.editTarget === 'mask' && active.mask)) return null
+  for (let index = layerIndexOf(state, active.id) - 1; index >= 0; index -= 1) {
+    if (!pixelEditBlocker(state.layers[index], 'pixels')) return state.layers[index]
+  }
+  return null
+}
+
+const filterable = (state: DocumentState): boolean => editablePixels(state) || pixelLayerBelow(state) !== null
+const fillable = (state: DocumentState): boolean => editablePixels(state) || needsPaintLayer(state)
+
+/** Filters and adjustments work on pixels: with an adjustment layer active they go to the layer it changes. */
+function aimAtPixels(ctx: ToolContext): void {
+  const below = pixelLayerBelow(ctx.store.getState())
+  if (!below) return
+  ctx.store.transact('Select Layer', 'layer', (tx) => tx.setActiveLayer(below.id))
+  ctx.host.notify(`Working on "${below.name}", the pixel layer below.`)
+}
+
+const pixels = (run: Run, enabled?: CommandSpec['enabled']): CommandSpec => doc((ctx) => {
+  aimAtPixels(ctx)
+  return run(ctx)
+}, (ctx, state) => filterable(state) && (enabled?.(ctx, state) ?? true))
+
 function canMergeDown(state: DocumentState): boolean {
   const index = layerIndexOf(state, state.activeLayerId)
   if (index <= 0) return false
@@ -1808,9 +1835,9 @@ const SPECS: Readonly<Record<(typeof STATIC_COMMANDS)[number], CommandSpec>> = {
   'edit.paste': doc((ctx) => paste(ctx, false)),
   'edit.paste-in-place': doc((ctx) => paste(ctx, true)),
   'edit.clear': doc((ctx) => clear(ctx), (_ctx, state) => state.selection ? editablePixels(state) : state.layers.length > 1 && Boolean(activeLayerOf(state))),
-  'edit.fill-foreground': doc((ctx) => fillWithColor(ctx, ctx.editor.getState().foreground, false, 'Fill'), (_ctx, state) => editablePixels(state)),
-  'edit.fill-background': doc((ctx) => fillWithColor(ctx, ctx.editor.getState().background, false, 'Fill'), (_ctx, state) => editablePixels(state)),
-  'edit.fill-foreground-preserve': doc((ctx) => fillWithColor(ctx, ctx.editor.getState().foreground, true, 'Fill'), (_ctx, state) => editablePixels(state)),
+  'edit.fill-foreground': doc((ctx) => fillWithColor(ctx, ctx.editor.getState().foreground, false, 'Fill'), (_ctx, state) => fillable(state)),
+  'edit.fill-background': doc((ctx) => fillWithColor(ctx, ctx.editor.getState().background, false, 'Fill'), (_ctx, state) => fillable(state)),
+  'edit.fill-foreground-preserve': doc((ctx) => fillWithColor(ctx, ctx.editor.getState().foreground, true, 'Fill'), (_ctx, state) => fillable(state)),
   'edit.free-transform': doc((ctx) => {
     const start = servicesOf(ctx).startTransform
     if (start) start()
@@ -1927,21 +1954,20 @@ const SPECS: Readonly<Record<(typeof STATIC_COMMANDS)[number], CommandSpec>> = {
   'image.rotate-arbitrary': doc((ctx) => openDialog(ctx, { kind: 'rotate-canvas' }, 'Rotate Canvas'), (ctx) => dialogAvailable(ctx, { kind: 'rotate-canvas' })),
   'image.flip-horizontal': doc((ctx) => turnCanvas(ctx, 'flip-h')),
   'image.flip-vertical': doc((ctx) => turnCanvas(ctx, 'flip-v')),
-  'image.auto-tone': doc((ctx) => autoAdjust(ctx, 'tone'), (_ctx, state) => editablePixels(state)),
-  'image.auto-contrast': doc((ctx) => autoAdjust(ctx, 'contrast'), (_ctx, state) => editablePixels(state)),
-  'image.auto-color': doc((ctx) => autoAdjust(ctx, 'color'), (_ctx, state) => editablePixels(state)),
-  'image.desaturate': doc((ctx) => applyAdjustmentToLayer(ctx, { ...defaultAdjustment('hue-saturation'), master: { hue: 0, saturation: -100, lightness: 0 } }, 'Desaturate'),
-    (_ctx, state) => editablePixels(state)),
+  'image.auto-tone': pixels((ctx) => autoAdjust(ctx, 'tone')),
+  'image.auto-contrast': pixels((ctx) => autoAdjust(ctx, 'contrast')),
+  'image.auto-color': pixels((ctx) => autoAdjust(ctx, 'color')),
+  'image.desaturate': pixels((ctx) => applyAdjustmentToLayer(ctx, { ...defaultAdjustment('hue-saturation'), master: { hue: 0, saturation: -100, lightness: 0 } }, 'Desaturate')),
 
-  'filter.repeat': doc((ctx) => {
+  'filter.repeat': pixels((ctx) => {
     const last = ctx.editor.getState().lastFilter
     if (!last) {
       fail(ctx, 'No filter has been used yet.')
       return
     }
     return applyFilterToLayer(ctx, last)
-  }, (ctx, state) => Boolean(ctx.editor.getState().lastFilter) && editablePixels(state)),
-  'filter.sharpen-more': doc((ctx) => applyFilterToLayer(ctx, { type: 'sharpen', strength: 'more' }), (_ctx, state) => editablePixels(state)),
+  }, (ctx) => Boolean(ctx.editor.getState().lastFilter)),
+  'filter.sharpen-more': pixels((ctx) => applyFilterToLayer(ctx, { type: 'sharpen', strength: 'more' })),
 
   'view.zoom-in': ui((ctx) => zoomStep(ctx, 1)),
   'view.zoom-out': ui((ctx) => zoomStep(ctx, -1)),
@@ -1983,9 +2009,9 @@ function specFor(id: EditorCommandId): CommandSpec | null {
   }
   if (group === 'adjust' && (ADJUSTMENT_TYPES as readonly string[]).includes(name)) {
     const type = name as AdjustmentType
-    if (type === 'invert') return doc((ctx) => applyAdjustmentToLayer(ctx, { type: 'invert' }), (_ctx, state) => editablePixels(state))
-    return doc((ctx) => openDialog(ctx, { kind: 'adjustment', type }, adjustmentLabel(type)),
-      (ctx, state) => editablePixels(state) && dialogAvailable(ctx, { kind: 'adjustment', type }))
+    if (type === 'invert') return pixels((ctx) => applyAdjustmentToLayer(ctx, { type: 'invert' }))
+    return pixels((ctx) => openDialog(ctx, { kind: 'adjustment', type }, adjustmentLabel(type)),
+      (ctx) => dialogAvailable(ctx, { kind: 'adjustment', type }))
   }
   if (group === 'adjustment-layer' && (ADJUSTMENT_TYPES as readonly string[]).includes(name)) {
     const type = name as AdjustmentType
@@ -1993,9 +2019,9 @@ function specFor(id: EditorCommandId): CommandSpec | null {
   }
   if (group === 'filter' && (FILTER_TYPES as readonly string[]).includes(name)) {
     const type = name as FilterType
-    if (IMMEDIATE_FILTERS.has(type)) return doc((ctx) => applyFilterToLayer(ctx, defaultFilter(type)), (_ctx, state) => editablePixels(state))
-    return doc((ctx) => openDialog(ctx, { kind: 'filter', type }, filterLabel(type)),
-      (ctx, state) => editablePixels(state) && dialogAvailable(ctx, { kind: 'filter', type }))
+    if (IMMEDIATE_FILTERS.has(type)) return pixels((ctx) => applyFilterToLayer(ctx, defaultFilter(type)))
+    return pixels((ctx) => openDialog(ctx, { kind: 'filter', type }, filterLabel(type)),
+      (ctx) => dialogAvailable(ctx, { kind: 'filter', type }))
   }
   return null
 }

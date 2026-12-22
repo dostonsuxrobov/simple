@@ -5,7 +5,7 @@
 // composite up to it, or all layers), so a stroke never clones what it just painted. A crosshair marks the
 // source. Works on a targeted layer mask too. One history step per stroke.
 import type { IntRect, MaskBuffer, PixelBuffer, Point } from '../../imaging/types.ts'
-import type { CompositeOptions, PixelEditor, SampleSource, ToolContext, ToolPointerEvent, ViewTransform } from '../types.ts'
+import type { CompositeOptions, LayerId, PixelEditor, SampleSource, ToolContext, ToolPointerEvent, ViewTransform } from '../types.ts'
 import { compositeRect } from '../composite.ts'
 import type { AdvancedToolController, PaintTarget, StrokeEngine, StrokeRegion } from './shared.ts'
 import {
@@ -51,6 +51,7 @@ export function createCloneTool(): AdvancedToolController {
   let source: Point | null = null
   let offset: Point | null = null
   let cursor = ''
+  const ownLayers = new Set<LayerId>()
 
   const finish = () => {
     const current = engine
@@ -95,12 +96,15 @@ export function createCloneTool(): AdvancedToolController {
         ctx.host.notify('Alt-click to set the clone source first.')
         return
       }
-      const target = resolvePaintTarget(ctx)
+      const target = resolvePaintTarget(ctx, { auto: { name: 'Clone', label: 'Clone Stamp', icon: 'clone-stamp' } })
       if (!target) return
+      if (target.fresh) ownLayers.add(target.layer.id)
       const context = ctx
       const opts = optionsOf(context).clone
       if (!opts.aligned || !offset) offset = { x: Math.round(source.x - event.doc.x), y: Math.round(source.y - event.doc.y) }
       const shift = offset
+      // A layer made for cloning starts empty: its source is the picture below.
+      const sample = opts.sample === 'current' && ownLayers.has(target.layer.id) ? 'current-below' : opts.sample
       const pen = event.pointerType === 'pen'
       const next = beginStrokeEngine(context, target, {
         label: 'Clone Stamp',
@@ -116,7 +120,7 @@ export function createCloneTool(): AdvancedToolController {
             const values = region.editor.readBefore(toLocalRect(target, sourceRect)) as MaskBuffer
             return blendMaskValues(region.before as MaskBuffer, values.data, null, opts.opacity, coverage)
           }
-          const pixels = cloneSource(context, target, opts.sample, region.editor, sourceRect)
+          const pixels = cloneSource(context, target, sample, region.editor, sourceRect)
           return blendPixels(region.before as PixelBuffer, pixels, {
             opacity: opts.opacity,
             mode: opts.blendMode,

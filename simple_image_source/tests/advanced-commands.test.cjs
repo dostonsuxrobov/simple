@@ -791,6 +791,22 @@ test('history, view and session commands', async () => {
   assert.equal(h.editor.getState().panels.color, false)
 })
 
+test('with an adjustment layer active, filters change the pixel layer below and Fill gets a layer of its own', async () => {
+  const h = makeHarness()
+  const invert = documentModule.createAdjustmentLayer('Invert 1', { type: 'invert' })
+  h.store.transact('Add', 'layer', (tx) => { tx.insertLayer(invert, 2); tx.setActiveLayer(invert.id) })
+  assert.equal(commands.isCommandEnabled('filter.sharpen', h.ctx), true)
+  await h.run('adjust.invert')
+  assert.deepEqual(h.labels(), ['Add', 'Invert'])
+  assert.equal(h.active().name, 'Layer 1')
+  h.store.transact('Select', 'layer', (tx) => tx.setActiveLayer(invert.id))
+  await h.run('edit.fill-foreground')
+  assert.deepEqual(h.names(), ['Background', 'Layer 1', 'Invert 1', 'Fill 1'])
+  assert.equal(h.labels().length, 3)
+  h.store.history.undo()
+  assert.deepEqual(h.names(), ['Background', 'Layer 1', 'Invert 1'])
+})
+
 test('copy and paste: Ctrl+C copies the selected pixels, Paste in Place puts them back where they were', async () => {
   const h = makeHarness()
   h.select({ x: 10, y: 10, width: 4, height: 4 })

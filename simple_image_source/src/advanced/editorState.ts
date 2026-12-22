@@ -76,7 +76,7 @@ export const DEFAULT_TOOL_OPTIONS: ToolOptions = freeze({
   text: { ...DEFAULT_TEXT_STYLE, color: { r: 0, g: 0, b: 0 } },
   shape: { kind: 'rectangle', fill: { r: 64, g: 128, b: 230, a: 255 }, stroke: null, strokeWidth: 4, cornerRadius: 0 },
   eyedropper: { size: 1, sample: 'all' },
-  move: { autoSelect: true, showTransformControls: true },
+  move: { autoSelect: true, showTransformControls: true, snap: true },
 } as ToolOptions)
 
 export const DEFAULT_PANELS: PanelVisibility = freeze({ layers: true, properties: true, history: true, color: true })
@@ -290,6 +290,7 @@ export function sanitizeOptions(value: unknown, defaults: ToolOptions = DEFAULT_
     move: {
       autoSelect: bool(move.autoSelect, d.move.autoSelect),
       showTransformControls: bool(move.showTransformControls, d.move.showTransformControls),
+      snap: bool(move.snap, d.move.snap),
     },
   }
 }

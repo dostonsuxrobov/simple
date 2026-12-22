@@ -137,7 +137,7 @@ export function createBrushTool(kind: 'brush' | 'eraser'): AdvancedToolControlle
       }
       const opts = options()
       if (!opts) return
-      const target = resolvePaintTarget(ctx)
+      const target = resolvePaintTarget(ctx, kind === 'brush' ? { auto: { name: 'Brush', label: 'Brush Tool', icon: 'brush' } } : {})
       if (!target) return
       const paint = painter(target)
       if (!paint) return

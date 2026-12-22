@@ -5,7 +5,7 @@
 // layers. Fills a layer mask with the foreground grey when the mask is targeted. Alt+click picks the
 // foreground colour. One history step.
 import type { PixelBuffer } from '../../imaging/types.ts'
-import type { ToolContext, ToolPointerEvent } from '../types.ts'
+import type { LayerId, ToolContext, ToolPointerEvent } from '../types.ts'
 import { cropMask, maskBounds } from '../../imaging/mask.ts'
 import { pixelEditBlocker } from '../document.ts'
 import type { AdvancedToolController, PaintTarget } from './shared.ts'
@@ -44,13 +44,15 @@ function maskAsPixels(target: PaintTarget, width: number, height: number): Pixel
 
 export function createBucketTool(): AdvancedToolController {
   let ctx: ToolContext | null = null
+  /** Layers made for a fill start empty: what looks filled is the picture below them. */
+  const ownLayers = new Set<LayerId>()
   const jobs = createJobTracker(() => ctx?.setCursor(jobs.busy ? 'progress' : 'crosshair'))
 
   const fill = async (context: ToolContext, target: PaintTarget, seed: { x: number; y: number }) => {
     const state = context.store.getState()
     const options = optionsOf(context).bucket
     const color = context.editor.getState().foreground
-    const src = target.channels === 1 ? maskAsPixels(target, state.width, state.height) : await sampleDocumentPixels(context, state, options.sample)
+    const src = target.channels === 1 ? maskAsPixels(target, state.width, state.height) : await sampleDocumentPixels(context, state, options.sample === 'current' && ownLayers.has(target.layer.id) ? 'current-below' : options.sample)
     const flood = await context.imaging.run('flood', {
       src,
       seed,
@@ -63,7 +65,10 @@ export function createBucketTool(): AdvancedToolController {
     let region = maskBounds(flood)
     if (region && target.clip) region = intersect(region, target.clip)
     if (region && now.selection) region = intersect(region, now.selection.bounds)
-    if (!region) return
+    if (!region) {
+      if (target.made) context.store.history.undo()
+      return
+    }
     const rect = region
     const coverage = cropMask(flood, rect).data
     if (now.selection) {
@@ -119,8 +124,9 @@ export function createBucketTool(): AdvancedToolController {
       const x = Math.floor(event.doc.x)
       const y = Math.floor(event.doc.y)
       if (x < 0 || y < 0 || x >= state.width || y >= state.height) return
-      const target = resolvePaintTarget(context)
+      const target = resolvePaintTarget(context, { auto: { name: 'Fill', label: 'Paint Bucket', icon: 'paint-bucket' } })
       if (!target) return
+      if (target.fresh) ownLayers.add(target.layer.id)
       jobs.run(() => fill(context, target, { x, y })).catch((error) => reportError(context, error, 'The area could not be filled.'))
     },
     pointerMove(): void {},

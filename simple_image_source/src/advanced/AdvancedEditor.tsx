@@ -1360,6 +1360,7 @@ function ToolOptionsBar({ session, state, suspended }: { readonly session: Edito
         <>
           <CheckOption label="Auto-Select" title="Click selects the topmost layer under the pointer (Ctrl-click does it once)" checked={options.move.autoSelect} disabled={disabled} onChange={(autoSelect) => session.editor.updateOptions('move', { autoSelect })} />
           <CheckOption label="Show Transform Controls" checked={options.move.showTransformControls} disabled={disabled} onChange={(showTransformControls) => session.editor.updateOptions('move', { showTransformControls })} />
+          <CheckOption label="Snap" checked={options.move.snap} disabled={disabled} onChange={(snap) => session.editor.updateOptions('move', { snap })} />
         </>
       )
       break

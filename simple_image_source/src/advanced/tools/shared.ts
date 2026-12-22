@@ -33,8 +33,8 @@ import type {
   ToolPointerEvent,
   ViewTransform,
 } from '../types.ts'
-import { TILE_SIZE } from '../types.ts'
-import { pixelEditBlocker } from '../document.ts'
+import { LIMITS, TILE_SIZE } from '../types.ts'
+import { createRasterLayer, joinNextStep, nextLayerName, pixelEditBlocker } from '../document.ts'
 import { compositeRect } from '../composite.ts'
 import { applySelectionOp, selectionCoverage } from '../selection.ts'
 import { accumulateDab, compositeStroke, placeDabs } from '../../imaging/brush.ts'
@@ -44,6 +44,8 @@ import { cropMask } from '../../imaging/mask.ts'
 import { downsampleBuffer2x2, levelOffset, readSurfaceLevel } from '../pyramid.ts'
 import { tileKey } from '../tiles.ts'
 import { visibleDocRect } from '../viewport.ts'
+import { snapLinesOf } from '../toolGeometry.ts'
+import type { SnapLines } from '../toolGeometry.ts'
 
 // ---------------------------------------------------------------------------------------------
 // Optional controller members (src/advanced/types.ts stays frozen; the editor feature-checks them)
@@ -276,6 +278,26 @@ export function layerPixelBounds(layer: Layer): IntRect | null {
   return bounds ? translateRect(bounds, source.offsetX, source.offsetY) : null
 }
 
+/** What a moving layer snaps to: the canvas, the other visible layers and the ruler guides. */
+export function snapTargets(ctx: ToolContext, movingId: LayerId | null): SnapLines {
+  const state = ctx.store.getState()
+  if (!optionsOf(ctx).move.snap) return { xs: [], ys: [] }
+  const rects: IntRect[] = [canvasRect(state)]
+  for (const layer of state.layers) {
+    if (layer.id === movingId || !layer.visible || layer.kind === 'adjustment' || isBackgroundLayer(layer)) continue
+    const bounds = layerPixelBounds(layer)
+    if (bounds) rects.push(bounds)
+  }
+  return snapLinesOf(rects)
+}
+
+/** Smart guides across the visible canvas (two-tone, so they show on any picture). */
+export function drawSnapGuides(context: Overlay, view: ViewTransform, state: Pick<DocumentState, 'width' | 'height'>, guides: SnapLines | null): void {
+  if (!guides) return
+  for (const x of guides.xs) strokeFramePath(context, [toScreen(view, { x, y: Math.min(0, -20 / view.zoom) }), toScreen(view, { x, y: state.height + 20 / view.zoom })], false)
+  for (const y of guides.ys) strokeFramePath(context, [toScreen(view, { x: Math.min(0, -20 / view.zoom), y }), toScreen(view, { x: state.width + 20 / view.zoom, y })], false)
+}
+
 /** Alpha of a layer at a document point (its mask included when enabled). */
 export function layerAlphaAt(layer: Layer, x: number, y: number): number {
   const px = Math.floor(x)
@@ -375,13 +397,63 @@ export interface PaintTarget {
   readonly preserveAlpha: boolean
   /** Writes are clipped to this document rectangle: the canvas (Photoshop paints only what is visible). */
   readonly clip: IntRect | null
+  /** The layer was made (or an empty one taken) for this paint: tools that sample read what is below it. */
+  readonly fresh?: boolean
+  /** The layer was made for this paint (it is taken back when nothing gets painted). */
+  readonly made?: boolean
+}
+
+/** What a painting tool calls the layer it makes when the active one cannot be painted ("Brush 1"). */
+export interface AutoLayer {
+  readonly name: string
+  readonly label: string
+  readonly icon: HistoryIcon
+}
+
+/** True when the active layer has no pixels to paint (type, shape, adjustment) or they are locked. */
+export function needsPaintLayer(state: DocumentState): boolean {
+  const layer = activeLayerOf(state)
+  if (!layer || !layer.visible || (state.editTarget === 'mask' && layer.mask)) return false
+  return layer.kind !== 'raster' || layer.locks.pixels
+}
+
+/**
+ * Activates an empty pixel layer above the active one: the one already there, or a new one. The paint that
+ * follows joins the same undo step.
+ */
+function takePaintLayer(ctx: ToolContext, auto: AutoLayer): 'made' | 'taken' | null {
+  const state = ctx.store.getState()
+  const active = activeLayerOf(state) as Layer
+  // Layers clipped to the active one stay clipped to it.
+  let index = layerIndexOf(state, active.id) + 1
+  while (index < state.layers.length && state.layers[index].clipped) index += 1
+  const above = state.layers[index]
+  if (above && above.kind === 'raster' && !above.isBackground && !above.mask && above.opacity === 1 && !pixelEditBlocker(above, 'pixels') && !above.surface.contentBounds()) {
+    ctx.store.transact('Select Layer', 'layer', (tx) => tx.setActiveLayer(above.id))
+    ctx.host.notify(`Painting on "${above.name}", above "${active.name}".`)
+    return 'taken'
+  }
+  if (state.layers.length >= LIMITS.maxLayers) {
+    ctx.host.notify(`"${active.name}" cannot be painted on, and the image already has ${LIMITS.maxLayers} layers.`, 'error')
+    return null
+  }
+  const layer = createRasterLayer({ name: nextLayerName(state, auto.name) })
+  ctx.store.transact(auto.label, auto.icon, (tx) => {
+    tx.insertLayer(layer, index)
+    tx.setActiveLayer(layer.id)
+  })
+  joinNextStep(ctx.store)
+  ctx.host.notify(`Painting on a new layer, "${layer.name}", above "${active.name}".`)
+  return 'made'
 }
 
 /**
  * The layer pixels (or the active layer mask) painting tools edit, or null after telling the user why
  * nothing can be painted (no layer, adjustment / vector layer, locked or hidden layer).
  */
-export function resolvePaintTarget(ctx: ToolContext, options: { readonly allowMask?: boolean } = {}): PaintTarget | null {
+export function resolvePaintTarget(ctx: ToolContext, options: { readonly allowMask?: boolean; readonly auto?: AutoLayer } = {}): PaintTarget | null {
+  const own = options.auto && needsPaintLayer(ctx.store.getState()) ? takePaintLayer(ctx, options.auto) : undefined
+  if (own === null) return null
   const state = ctx.store.getState()
   const layer = activeLayerOf(state)
   let target: EditTarget = state.editTarget === 'mask' && layer?.mask ? 'mask' : 'pixels'
@@ -405,6 +477,7 @@ export function resolvePaintTarget(ctx: ToolContext, options: { readonly allowMa
     channels: 4,
     preserveAlpha: layer.locks.transparency || layer.isBackground,
     clip: canvasRect(state),
+    ...(own ? { fresh: true, made: own === 'made' } : {}),
   }
 }
 
@@ -726,6 +799,7 @@ export function beginStrokeEngine(ctx: ToolContext, target: PaintTarget, options
         if (commit) session.commit()
         else session.cancel()
         tiles.clear()
+        if (target.made && (!commit || !bounds)) ctx.store.history.undo()
       }
     },
     coverageIn(rect: IntRect): Float32Array {

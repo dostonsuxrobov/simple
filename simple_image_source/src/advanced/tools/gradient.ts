@@ -25,6 +25,7 @@ import {
   readLayerRect,
   readMaskRect,
   reportError,
+  needsPaintLayer,
   resolvePaintTarget,
   strokeContrastPath,
   toScreen,
@@ -61,7 +62,7 @@ function yieldToEventLoop(): Promise<void> {
 
 export function createGradientTool(): AdvancedToolController {
   let ctx: ToolContext | null = null
-  let drag: { start: Point; end: Point; target: PaintTarget } | null = null
+  let drag: { start: Point; end: Point; target: PaintTarget | null } | null = null
   const jobs = createJobTracker(() => ctx?.setCursor(jobs.busy ? 'progress' : 'crosshair'))
 
   const apply = async (context: ToolContext, target: PaintTarget, start: Point, end: Point) => {
@@ -129,8 +130,9 @@ export function createGradientTool(): AdvancedToolController {
         sampleColorAt(ctx, event, false)
         return
       }
-      const target = resolvePaintTarget(ctx)
-      if (!target) return
+      // A layer of its own is only made once the gradient is drawn (the drag can still be cancelled).
+      const target = needsPaintLayer(ctx.store.getState()) ? null : resolvePaintTarget(ctx)
+      if (!target && !needsPaintLayer(ctx.store.getState())) return
       drag = { start: { x: event.doc.x, y: event.doc.y }, end: { x: event.doc.x, y: event.doc.y }, target }
       ctx.view.requestOverlay()
     },
@@ -147,7 +149,9 @@ export function createGradientTool(): AdvancedToolController {
       current.end = event.shift ? snapToAngle(current.start, event.doc, 45) : { x: event.doc.x, y: event.doc.y }
       if (!(distance(current.start, current.end) >= 0.5)) return
       const context = ctx
-      jobs.run(() => apply(context, current.target, current.start, current.end))
+      const target = current.target ?? resolvePaintTarget(context, { auto: { name: 'Gradient', label: 'Gradient', icon: 'gradient' } })
+      if (!target) return
+      jobs.run(() => apply(context, target, current.start, current.end))
         .catch((error) => reportError(context, error, 'The gradient could not be drawn.'))
     },
     pointerCancel(): void {

@@ -1016,3 +1016,105 @@ export function dropOrigin(size: Size, canvas: Size, point: Point): Point {
   }
   return { x: along(size.width, canvas.width, point.x), y: along(size.height, canvas.height, point.y) }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Smart guides
+// ---------------------------------------------------------------------------------------------
+
+/** Vertical (xs) and horizontal (ys) lines things snap to, in document pixels. */
+export interface SnapLines {
+  readonly xs: readonly number[]
+  readonly ys: readonly number[]
+}
+
+/** The edges and centre lines of rectangles (canvas, other layers), plus extra lines (ruler guides). */
+export function snapLinesOf(rects: readonly Rect[], extra: SnapLines = { xs: [], ys: [] }): SnapLines {
+  const xs = new Set(extra.xs)
+  const ys = new Set(extra.ys)
+  for (const r of rects) {
+    for (const x of [r.x, r.x + r.width / 2, r.x + r.width]) xs.add(x)
+    for (const y of [r.y, r.y + r.height / 2, r.y + r.height]) ys.add(y)
+  }
+  return { xs: [...xs], ys: [...ys] }
+}
+
+export interface Snapped {
+  /** Correction to add. */
+  readonly dx: number
+  readonly dy: number
+  /** The lines that are met now (drawn as guides). */
+  readonly guides: SnapLines
+}
+
+function snapAxis(positions: readonly number[], lines: readonly number[], tolerance: number): { delta: number; met: number[] } {
+  let delta = 0
+  let best = tolerance
+  let found = false
+  for (const position of positions) {
+    for (const line of lines) {
+      const distanceTo = line - position
+      if (Math.abs(distanceTo) < best || (!found && Math.abs(distanceTo) <= best)) {
+        best = Math.abs(distanceTo)
+        delta = distanceTo
+        found = true
+      }
+    }
+  }
+  if (!found) return { delta: 0, met: [] }
+  // Within half a pixel counts: a layer moves in whole pixels, so an odd width never meets a centre exactly.
+  return { delta, met: lines.filter((line) => positions.some((position) => Math.abs(position + delta - line) < 0.51)) }
+}
+
+/** Moves a box so that an edge or its centre meets a line within `tolerance` (each axis on its own). */
+export function snapBox(box: Rect, lines: SnapLines, tolerance: number): Snapped {
+  const x = snapAxis([box.x, box.x + box.width / 2, box.x + box.width], lines.xs, tolerance)
+  const y = snapAxis([box.y, box.y + box.height / 2, box.y + box.height], lines.ys, tolerance)
+  return { dx: x.delta, dy: y.delta, guides: { xs: x.met, ys: y.met } }
+}
+
+/**
+ * Snaps the edge or corner being dragged of an upright frame. With `proportional` the pointer slides along
+ * the diagonal through `anchor`, so the nearer axis meets its line and the shape keeps its proportions.
+ */
+export function snapScalePoint(handle: TransformHandle, pointer: Point, moved: Point, anchor: Point, proportional: boolean, lines: SnapLines, tolerance: number): { readonly point: Point; readonly guides: SnapLines } {
+  const horizontal = handle.includes('w') || handle.includes('e')
+  const vertical = handle.includes('n') || handle.includes('s')
+  const x = horizontal ? snapAxis([moved.x], lines.xs, tolerance) : { delta: 0, met: [] }
+  const y = vertical ? snapAxis([moved.y], lines.ys, tolerance) : { delta: 0, met: [] }
+  if (!x.met.length && !y.met.length) return { point: pointer, guides: { xs: [], ys: [] } }
+  if (!proportional) return { point: { x: moved.x + x.delta, y: moved.y + y.delta }, guides: { xs: x.met, ys: y.met } }
+  const useX = x.met.length > 0 && (!y.met.length || Math.abs(x.delta) <= Math.abs(y.delta))
+  const span = useX ? moved.x - anchor.x : moved.y - anchor.y
+  if (Math.abs(span) < EPSILON) return { point: pointer, guides: { xs: [], ys: [] } }
+  const k = (span + (useX ? x.delta : y.delta)) / span
+  return {
+    point: { x: anchor.x + (moved.x - anchor.x) * k, y: anchor.y + (moved.y - anchor.y) * k },
+    guides: { xs: useX ? x.met : [], ys: useX ? [] : y.met },
+  }
+}
+
+/** Corner opposite a handle (the point that stays put while scaling); edges keep the opposite edge. */
+export function oppositeHandle(handle: TransformHandle): TransformHandle {
+  const flip: Readonly<Record<string, string>> = { n: 's', s: 'n', e: 'w', w: 'e' }
+  return [...handle].map((side) => flip[side]).join('') as TransformHandle
+}
+
+/** True when the quad is an upright, unmirrored rectangle (guides only make sense there). */
+export function isUprightQuad(quad: Quad, tolerance = 1e-6): boolean {
+  const [a, b, c, d] = quad
+  return Math.abs(a.y - b.y) <= tolerance && Math.abs(c.y - d.y) <= tolerance && Math.abs(a.x - d.x) <= tolerance && Math.abs(b.x - c.x) <= tolerance
+}
+
+/**
+ * Handles of the Move tool: a corner's outer side turns the layer, and on a layer too small to hold both,
+ * dragging inside moves it instead of catching a handle. `tolerance` and `turnReach` are document pixels.
+ */
+export function hitTestDirect(frame: TransformFrame, point: Point, tolerance: number, turnReach: number): TransformHit | { readonly kind: 'rotate' } {
+  const inside = pointInPolygon(frame.quad, point)
+  const [a, b, , d] = frame.quad
+  const small = Math.min(distance(a, b), distance(a, d)) < tolerance * 5
+  if (inside && small) return { kind: 'inside' }
+  const hit = hitTestTransform({ ...frame, pivot: { x: Infinity, y: Infinity } }, point, tolerance)
+  if (hit.kind !== 'outside') return hit
+  return frame.quad.some((corner) => distance(corner, point) <= turnReach) ? { kind: 'rotate' } : hit
+}
