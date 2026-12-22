@@ -257,7 +257,7 @@ export async function scanDocxFidelity(data) {
   const mainPart = resolvePartPath("", office?.target || "word/document.xml");
   const mainDirectory = mainPart.slice(0, mainPart.lastIndexOf("/") + 1);
   const mainRelationships = parseRelationships(await read(relationshipsPathFor(mainPart)));
-  const parts = [{ name: mainPart, kind: "body", xml: await read(mainPart), relationships: mainRelationships }];
+  const parts = [{ name: mainPart, kind: "body", xml: await read(mainPart), unread: true, relationships: mainRelationships }];
   const seen = new Set([mainPart]);
   for (const relationship of mainRelationships.values()) {
     if (relationship.external) continue;
@@ -265,9 +265,46 @@ export async function scanDocxFidelity(data) {
     const name = resolvePartPath(mainDirectory, relationship.target);
     if (!kind || seen.has(name)) continue;
     seen.add(name);
-    parts.push({ name, kind, xml: await read(name), relationships: parseRelationships(await read(relationshipsPathFor(name))) });
+    parts.push({ name, kind, xml: await read(name), unread: entries.has(name), relationships: parseRelationships(await read(relationshipsPathFor(name))) });
   }
-  return analyzeDocxParts(parts);
+  const names = [...entries.keys()];
+  return analyzeDocxParts(parts, {
+    macros: names.some((name) => /(?:^|\/)vbaProject\.bin$/i.test(name)),
+    signature: names.some((name) => /^_xmlsignatures\/.*\.xml$/i.test(name)),
+  });
+}
+
+/** Said when a file could not be scanned: it may hold anything, so a save asks first. */
+export const UNCHECKED_ITEM = Object.freeze({ kind: "unchecked", count: 1, label: fidelityLabel("unchecked", 1) });
+
+/** Mid-document sections: whose headers or footers differ, and whose break is not kept. */
+function analyzeSections(xml, relationships) {
+  const sections = [...xml.replace(/<w:sectPrChange\b[\s\S]*?<\/w:sectPrChange>/g, "").matchAll(/<w:sectPr\b[^>]*>[\s\S]*?<\/w:sectPr>/g)].map((match) => match[0]);
+  if (sections.length < 2) return { bands: 0, breaks: 0 };
+  const tag = (section, name) => new RegExp(`<w:${name}\\b([^>]*)>`).exec(section)?.[1];
+  const value = (attributes, name) => (attributes === undefined ? undefined : attributeValue(attributes, name));
+  const size = (section) => { const page = tag(section, "pgSz"); return page === undefined ? "" : `${value(page, "w:w")} ${value(page, "w:h")}`; };
+  const inherited = new Map();
+  const looks = sections.map((section) => {
+    for (const reference of section.matchAll(/<w:(header|footer)Reference\b([^>]*)>/g)) {
+      const id = attributeValue(reference[2], "r:id") ?? "";
+      inherited.set(`${reference[1]} ${attributeValue(reference[2], "w:type") ?? "default"}`, relationships.get(id)?.target ?? id);
+    }
+    const title = tag(section, "titlePg") !== undefined && !/^(?:0|false|off)$/.test(value(tag(section, "titlePg"), "w:val") ?? "");
+    const used = [...inherited].filter(([key]) => title || !key.endsWith(" first")).map(([key, target]) => `${key} ${target}`).sort();
+    return used.length ? JSON.stringify([title, used]) : "";
+  });
+  const last = sections[sections.length - 1];
+  const breaks = sections.slice(0, -1).filter((section) => {
+    const type = value(tag(section, "type"), "w:val");
+    if (type === "evenPage" || type === "oddPage") return false;
+    if (type !== "continuous" && (tag(section, "pgBorders") !== undefined || tag(section, "lnNumType") !== undefined || value(tag(section, "pgNumType"), "w:start") !== undefined || size(section) !== size(last))) return false;
+    const columns = (part) => value(tag(part, "cols"), "w:num") ?? "1";
+    const margins = (part) => ["w:top", "w:right", "w:bottom", "w:left"].map((name) => value(tag(part, "pgMar"), name)).join(" ");
+    // A break that changes nothing but the page is kept as a page break.
+    return columns(section) !== columns(last) || margins(section) !== margins(last);
+  }).length;
+  return { bands: new Set(looks).size > 1 ? 1 : 0, breaks };
 }
 
 const FALLBACK_BLOCK = /<((?:[\w.-]+:)?)Fallback\b[^>]*?(?:\/>|>[\s\S]*?<\/\1Fallback>)/g;
@@ -338,10 +375,32 @@ function pictureExtension(target) {
   return dot >= 0 && dot > clean.lastIndexOf("/") ? clean.slice(dot + 1).toLowerCase() : "";
 }
 
-const FIDELITY_ORDER = ["comments", "trackedChanges", "charts", "smartArt", "drawings", "unsupportedPictures", "linkedPictures", "embeddedObjects", "wordArt", "fields"];
+const FIDELITY_ORDER = ["unchecked", "comments", "trackedChanges", "charts", "smartArt", "drawings", "unsupportedPictures", "linkedPictures", "embeddedObjects", "wordArt", "fields", "sectionBands", "sectionBreaks", "tables", "controls", "phoneticGuides", "layout", "macros", "signature"];
+// Settings the importer does not read: the text stays, its placement does not.
+const DROPPED_LAYOUT = [
+  ["drop caps or text frames", /<w:framePr[\s/>]/],
+  ["column breaks", /<w:br\b[^>]*\sw:type\s*=\s*["']column["']/],
+  ["floating table positions", /<w:tblpPr[\s/>]/],
+  ["page number formats", /<w:pgNumType\b[^>]*\sw:(?:fmt\s*=\s*["'](?!decimal["'])|chapStyle\s*=)/],
+  ["vertical page alignment", /<w:sectPr\b(?:(?!<\/w:sectPr>)[\s\S])*?<w:vAlign\b[^>]*w:val\s*=\s*["'](?!top["'])/],
+  ["exact positions of pictures that text wraps around", /<wp:anchor\b(?:(?!<\/wp:anchor>)[\s\S])*?<wp:posOffset>-?[1-9]\d*<\/wp:posOffset>(?:(?!<\/wp:anchor>)[\s\S])*?<wp:wrap(?:Square|Tight|Through|TopAndBottom)\b/],
+  ["optional hyphens", /<w:softHyphen[\s/>]/],
+  ["outline levels set on paragraphs", /<w:outlineLvl\b/],
+  ["text hidden in merged cells", /<w:vMerge(?:\s+w:val\s*=\s*["']continue["'])?\s*\/>(?:(?!<\/w:tc>)[\s\S])*?<w:t(?:\s[^>]*)?>[^<]/],
+  ["link ScreenTips", /<w:hyperlink\b[^>]*\sw:tooltip\s*=/],
+];
 
-function fidelityLabel(kind, count, formats) {
+function fidelityLabel(kind, count, formats, layout) {
   switch (kind) {
+    case "unchecked": return "content that could not be checked";
+    case "sectionBands": return "headers or footers that differ between sections (the last section's are used everywhere)";
+    case "sectionBreaks": return `${countLabel(count, "section break", "section breaks")} and the columns or margins set there`;
+    case "tables": return `${countLabel(count, "table", "tables")} in notes or text boxes (kept as text)`;
+    case "controls": return `${countLabel(count, "content control", "content controls")} (kept as text)`;
+    case "phoneticGuides": return `${countLabel(count, "phonetic guide", "phonetic guides")} (kept as text in parentheses)`;
+    case "layout": return joinWords(layout);
+    case "macros": return "macros";
+    case "signature": return "the digital signature";
     case "comments": return countLabel(count, "comment", "comments");
     case "trackedChanges": return "tracked changes (shown as accepted)";
     case "charts": return countLabel(count, "chart", "charts");
@@ -360,11 +419,16 @@ function fidelityLabel(kind, count, formats) {
  * Pure analysis of package parts: `[{ kind: "body" | "header" | "footer" |
  * "notes" | "comments", xml, relationships }]`.
  */
-export function analyzeDocxParts(parts) {
+export function analyzeDocxParts(parts, packageFlags = {}) {
+  const layout = new Set();
   const counts = Object.fromEntries(FIDELITY_ORDER.map((kind) => [kind, 0]));
   const formats = new Set();
   for (const part of parts || []) {
-    if (typeof part?.xml !== "string" || !part.xml) continue;
+    if (typeof part?.xml !== "string" || !part.xml) {
+      // A part that is there but cannot be read may hold anything.
+      if (part?.unread) counts.unchecked = 1;
+      continue;
+    }
     if (part.kind === "comments") {
       counts.comments += countMatches(part.xml, COMMENT_ELEMENT);
       continue;
@@ -385,6 +449,19 @@ export function analyzeDocxParts(parts) {
       else counts.drawings += 1;
     }
     counts.drawings += countMatches(xml, INK);
+    // Of several legacy shapes in one drawing only the first is read.
+    for (const match of xml.matchAll(/<w:pict\b[^>]*>([\s\S]*?)<\/w:pict>/g)) counts.drawings += Math.max(0, countMatches(match[1], /<v:(?:shape|rect|roundrect|oval|line)(?=[\s>/])/g) - 1);
+    for (const [name, pattern] of DROPPED_LAYOUT) if (pattern.test(xml)) layout.add(name);
+    counts.phoneticGuides += countMatches(xml, /<w:ruby(?=[\s>])/g);
+    // Controls around table rows or cells, and links from controls to document data.
+    counts.controls += countMatches(xml, /<w:sdtContent>\s*<w:t[rc](?=[\s>])/g) + countMatches(xml, /<w:dataBinding(?=[\s>/])/g);
+    if (part.kind === "notes") counts.tables += countMatches(xml, /<w:tbl>/g);
+    else for (const match of xml.matchAll(/<w:txbxContent>([\s\S]*?)<\/w:txbxContent>/g)) counts.tables += countMatches(match[1], /<w:tbl>/g);
+    if (part.kind === "body") {
+      const sections = analyzeSections(xml, relationships);
+      counts.sectionBands += sections.bands;
+      counts.sectionBreaks += sections.breaks;
+    }
     const picture = (attributes, idAttribute) => {
       const embedded = attributeValue(attributes, `(?:[\\w.-]+:)?${idAttribute}`);
       const linked = attributeValue(attributes, "(?:[\\w.-]+:)?link");
@@ -406,10 +483,13 @@ export function analyzeDocxParts(parts) {
     // Deleted revisions are already counted as tracked changes.
     counts.fields += countDroppedFields(xml.replace(DELETED_BLOCK, ""), part.kind);
   }
+  counts.layout = layout.size;
+  if (packageFlags.macros) counts.macros = 1;
+  if (packageFlags.signature) counts.signature = 1;
   const sortedFormats = [...formats].sort();
   const items = FIDELITY_ORDER
     .filter((kind) => counts[kind] > 0)
-    .map((kind) => ({ kind, count: counts[kind], label: fidelityLabel(kind, counts[kind], sortedFormats) }));
+    .map((kind) => ({ kind, count: counts[kind], label: fidelityLabel(kind, counts[kind], sortedFormats, [...layout]) }));
   return { items };
 }
 

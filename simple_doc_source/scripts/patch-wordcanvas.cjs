@@ -341,6 +341,39 @@ function simpleImageWrap(image, el) {
     pending.set(file, `${marker}\n${source}`);
   }
 }
+// Every header and footer numbered its pictures from image1 again, so a letterhead logo
+// was written over by the first picture of the document (or of another header).
+{
+  const helper = String.raw`
+function simpleBandMedia(media, index) {
+  media.simplePrefix = 'band' + index + '-';
+  return media;
+}
+`;
+  for (const [relative, edits] of [
+    ['dist-node/export.js', [
+      ['const bandMedia = new MediaManager(images);', 'const bandMedia = simpleBandMedia(new MediaManager(images), idx);'],
+      ['`media/image${++this.n}.${ext}`', '`media/${this.simplePrefix ?? ""}image${++this.n}.${ext}`'],
+    ]],
+    ['dist-lib/pipeline-BEYkJ78H.js', [
+      ['ue = new zf(t), Se = {', 'ue = simpleBandMedia(new zf(t), re), Se = {'],
+      ['`media/image${++this.n}.${i}`', '`media/${this.simplePrefix ?? ""}image${++this.n}.${i}`'],
+    ]],
+    ['dist-lib/assets/worker-DueeItgB.js', [
+      ['GA = new IN(A), oA = {', 'GA = simpleBandMedia(new IN(A), q), oA = {'],
+      ['`media/image${++this.n}.${g}`', '`media/${this.simplePrefix ?? ""}image${++this.n}.${g}`'],
+    ]],
+  ]) {
+    const file = path.join(base, relative), marker = '// SIMPLE_WORDCANVAS_BAND_MEDIA_V1';
+    let source = pending.get(file) ?? fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+    if (source.includes(marker)) continue;
+    for (const [before, after] of edits) {
+      if (source.split(before).length !== 2) throw new Error(`${relative}: header picture writer changed upstream. No files written.`);
+      source = source.replace(before, () => after);
+    }
+    pending.set(file, `${marker}\n${helper}\n${source}`);
+  }
+}
 {
   const file = path.join(base, 'dist-lib/editorApp-vN1g1Ew1.js'), marker = '// SIMPLE_WORDCANVAS_PASTE_COLORS_V1';
   let source = pending.get(file) ?? fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');

@@ -4,7 +4,9 @@
 // user's disk. The editor's writer labels every picture it does not recognize
 // as "imageN.png" with an image/png content type, and (WordCanvas 0.12.0)
 // writes mid-document section breaks with empty header/footer relationship ids
-// (r:id=""), which Word reports as unreadable content. Unchanged packages are
+// (r:id=""), which Word reports as unreadable content. It also names the setting for
+// different odd and even pages wrongly, and gives the headers to the last section only,
+// so Word would show the sections before it without them. Unchanged packages are
 // returned byte-for-byte; only a package that needs a repair is rewritten.
 
 const { inflateRawSync, constants: zlibConstants } = require('node:zlib')
@@ -63,6 +65,63 @@ function describeEmptyBands(xml) {
   return [...affected]
 }
 
+const SECTION = /<w:sectPr\b[^>]*>[\s\S]*?<\/w:sectPr>/g
+const BAND_REFERENCES = /<w:(?:header|footer)Reference\b[^>]*\/>/g
+
+/**
+ * Sections without a reference continue the section before them, so the references of the
+ * last section belong to the first one too. Returns the same text when nothing is missing.
+ */
+function shareSectionBands(xml) {
+  const sections = xml.match(SECTION) || []
+  const last = sections[sections.length - 1]
+  const references = last?.match(BAND_REFERENCES)
+  if (sections.length < 2 || !references) return xml
+  const title = /<w:titlePg\/>/.test(last)
+  let index = 0
+  return xml.replace(SECTION, (section) => {
+    index += 1
+    if (index === sections.length) return section
+    let next = section
+    if (index === 1 && !/<w:(?:header|footer)Reference\b/.test(next)) next = next.replace(/^<w:sectPr\b[^>]*>/, (open) => open + references.join(''))
+    // titlePg comes after everything the editor writes into a section, except these.
+    if (title && !/<w:titlePg\b/.test(next)) next = next.replace(/(<w:(?:textDirection|bidi|rtlGutter|docGrid)\b[\s\S]*)?<\/w:sectPr>$/, (tail) => `<w:titlePg/>${tail}`)
+    return next
+  })
+}
+
+const RELATIONSHIP_ID = /\br:(?:id|embed|link|pict)="([^"]+)"/g
+
+/**
+ * The relationships the notes use: the editor writes links and pictures of a footnote with
+ * ids of the document part, where Word does not look for them. Returns part path -> xml.
+ */
+function noteRelationships(read, entries) {
+  const out = new Map()
+  for (const name of ['footnotes', 'endnotes']) {
+    const target = `word/_rels/${name}.xml.rels`
+    const xml = entries.has(target) ? null : read(`word/${name}.xml`)
+    const ids = new Set([...(xml || '').matchAll(RELATIONSHIP_ID)].map((match) => match[1]))
+    if (!ids.size) continue
+    const links = (read('word/_rels/document.xml.rels') || '').match(/<Relationship\b[^>]*\/>/g) || []
+    const used = links.filter((link) => ids.has(/\bId="([^"]*)"/.exec(link)?.[1]))
+    if (used.length) out.set(target, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${used.join('')}</Relationships>`)
+  }
+  return out
+}
+
+/** Media whose extension [Content_Types].xml does not declare; Word calls such a file damaged. */
+function undeclaredMedia(entries, types) {
+  const missing = new Map()
+  for (const name of entries.keys()) {
+    const extension = /^word\/media\/[^/]+\.([a-z0-9]+)$/i.exec(name)?.[1].toLowerCase()
+    if (!extension || new RegExp(`<Default\\b[^>]*Extension="${extension}"`, 'i').test(types)) continue
+    const signature = IMAGE_SIGNATURES.find((item) => item.extension === (EXTENSION_ALIASES[extension] || extension))
+    if (signature) missing.set(extension, signature.contentType)
+  }
+  return missing
+}
+
 /**
  * Inspect an exported DOCX and repair mislabeled media and empty header/footer
  * references. Returns { bytes, changed, repairs, warnings }.
@@ -82,14 +141,22 @@ async function repairDocxPackage(data) {
   }
   const documentEntry = entries.get('word/document.xml')
   let documentXml = null
+  let sharedXml = null
   let emptySections = []
   if (documentEntry) {
     try {
       documentXml = inflateEntry(bytes, documentEntry).toString('utf8')
       emptySections = describeEmptyBands(documentXml)
+      sharedXml = shareSectionBands(documentXml.replace(EMPTY_BAND_REFERENCE, ''))
     } catch { documentXml = null }
   }
-  if (!relabel.length && !emptySections.length) return { bytes, changed: false, repairs: [], warnings: [] }
+  const sharesBands = sharedXml !== null && !emptySections.length && sharedXml !== documentXml
+  const read = (name) => { try { return entries.has(name) ? inflateEntry(bytes, entries.get(name)).toString('utf8') : null } catch { return null } }
+  const settingsXml = read('word/settings.xml')
+  const noteLinks = noteRelationships(read, entries)
+  const undeclared = undeclaredMedia(entries, read('[Content_Types].xml') || '')
+  const misnamedSetting = settingsXml !== null && settingsXml.includes('<w:evenAndOddHeadersAndFooters')
+  if (!relabel.length && !emptySections.length && !sharesBands && !misnamedSetting && !noteLinks.size && !undeclared.size) return { bytes, changed: false, repairs: [], warnings: [] }
 
   const zip = await JSZip.loadAsync(bytes)
   const repairs = []
@@ -129,10 +196,30 @@ async function repairDocxPackage(data) {
     zip.file('[Content_Types].xml', types, { date: typesFile.date, createFolders: false })
     repairs.push(`${relabel.length} ${relabel.length === 1 ? 'picture was' : 'pictures were'} relabeled with ${relabel.length === 1 ? 'its' : 'their'} real image format.`)
   }
-  if (emptySections.length && documentXml !== null) {
-    const repairedXml = documentXml.replace(EMPTY_BAND_REFERENCE, '')
+  for (const [name, xml] of noteLinks) {
+    zip.file(name, xml, { createFolders: false })
+    repairs.push('Links in notes are listed where Word looks for them.')
+  }
+  if (undeclared.size) {
+    const file = zip.file('[Content_Types].xml')
+    const added = [...undeclared].map(([extension, contentType]) => `<Default Extension="${extension}" ContentType="${contentType}"/>`).join('')
+    // A relabeled picture may have declared its type just above.
+    const current = await file.async('string')
+    const fresh = [...undeclared.keys()].some((extension) => !new RegExp(`Extension="${extension}"`, 'i').test(current)) ? added : ''
+    zip.file('[Content_Types].xml', current.replace(/<Types\b[^>]*>/, (open) => `${open}${fresh}`), { date: file.date, createFolders: false })
+    repairs.push('The picture formats used in headers and footers are declared.')
+  }
+  if (misnamedSetting) {
+    const file = zip.file('word/settings.xml')
+    zip.file('word/settings.xml', settingsXml.replace(/<w:evenAndOddHeadersAndFooters\b/g, '<w:evenAndOddHeaders'), { date: file.date, createFolders: false })
+    repairs.push('Different odd and even pages use the setting name Word reads.')
+  }
+  if ((emptySections.length || sharesBands) && sharedXml !== null) {
     const file = zip.file('word/document.xml')
-    zip.file('word/document.xml', repairedXml, { date: file.date, createFolders: false })
+    zip.file('word/document.xml', sharedXml, { date: file.date, createFolders: false })
+    if (sharesBands) repairs.push('The headers and footers of the last section are given to the first section too.')
+  }
+  if (emptySections.length && documentXml !== null) {
     const list = emptySections.join(', ')
     repairs.push(`Removed empty header/footer references from section ${list}.`)
     warnings.push(`The header or footer of section ${list} could not be saved, so Word will show that section without it. Check that section’s header and footer before sharing the file.`)

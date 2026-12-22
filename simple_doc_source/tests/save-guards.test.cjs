@@ -176,6 +176,21 @@ test('the fidelity scan finds nothing in documents the editor keeps whole', asyn
   assert.deepEqual((await scanDocxFidelity(new Uint8Array(qaFixture))).items, [], 'the QA round-trip fixture saves without a copy prompt')
 })
 
+test('the fidelity scan names layout, macros and signatures the editor drops', async () => {
+  const { scanDocxFidelity } = await guards()
+  const labels = async (fixture) => (await scanDocxFidelity(await buildDocx(fixture))).items.map((item) => item.label).join('; ')
+  assert.match(await labels({ body: p('<w:pPr><w:framePr w:dropCap="drop" w:lines="3"/></w:pPr>' + r('D')) }), /drop caps/)
+  assert.match(await labels({ body: p(r('a') + '<w:r><w:br w:type="column"/></w:r>' + r('b')) }), /column breaks/)
+  assert.match(await labels({ body: '<w:tbl><w:tblPr><w:tblpPr w:tblpX="4321"/></w:tblPr><w:tr><w:tc>' + p(r('x')) + '</w:tc></w:tr></w:tbl>' + p('') }), /floating table/)
+  const merged = (text) => '<w:tbl><w:tr><w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr>' + p(r('top')) + '</w:tc></w:tr><w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr>' + p(text) + '</w:tc></w:tr></w:tbl>' + p('')
+  assert.match(await labels({ body: merged(r('under')) }), /merged cells/)
+  assert.equal(await labels({ body: merged('') }), '')
+  assert.match(await labels({ body: p(r('x')), rels: [relationship('rIdV', 'http://schemas.microsoft.com/office/2006/relationships/vbaProject', 'vbaProject.bin')], parts: { 'word/vbaProject.bin': 'x' } }), /macro/)
+  const signed = await JSZip.loadAsync(await buildDocx({ body: p(r('x')) }))
+  signed.file('_xmlsignatures/sig1.xml', '<Signature/>')
+  assert.match((await scanDocxFidelity(await signed.generateAsync({ type: 'uint8array' }))).items.map((item) => item.label).join(), /signature/)
+})
+
 test('the fidelity scan follows package relationships and reads stored entries', async () => {
   const { scanDocxFidelity, listZipEntries } = await guards()
   const stored = await richFixture({ mainPart: 'word/main.xml', compression: 'STORE' })

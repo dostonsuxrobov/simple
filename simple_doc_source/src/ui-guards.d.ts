@@ -49,7 +49,16 @@ export type FidelityKind =
   | "linkedPictures"
   | "embeddedObjects"
   | "wordArt"
-  | "fields";
+  | "fields"
+  | "unchecked"
+  | "sectionBands"
+  | "sectionBreaks"
+  | "tables"
+  | "controls"
+  | "phoneticGuides"
+  | "layout"
+  | "macros"
+  | "signature";
 
 export interface FidelityItem {
   kind: FidelityKind;
@@ -73,13 +82,16 @@ export interface DocxPart {
   xml: string | null;
   relationships?: Map<string, Relationship>;
   name?: string;
+  /** The package has this part, so a null `xml` means it could not be read. */
+  unread?: boolean;
 }
 
+export const UNCHECKED_ITEM: Readonly<FidelityItem>;
 export function listZipEntries(data: Uint8Array | ArrayBuffer): Map<string, ZipEntry>;
 export function readZipText(data: Uint8Array | ArrayBuffer, entry: ZipEntry | undefined): Promise<string | null>;
 export function parseRelationships(xml: string | null | undefined): Map<string, Relationship>;
 export function scanDocxFidelity(data: Uint8Array | ArrayBuffer): Promise<FidelityReport>;
-export function analyzeDocxParts(parts: readonly DocxPart[]): FidelityReport;
+export function analyzeDocxParts(parts: readonly DocxPart[], packageFlags?: { macros?: boolean; signature?: boolean }): FidelityReport;
 export function describeFidelityItems(items: readonly FidelityItem[]): string;
 
 export function cleanErrorMessage(error: unknown, fallback?: string): string;

@@ -71,6 +71,30 @@ test('mid-document sections never keep empty header/footer relationship ids (DOC
   assert.match(xml, /<w:pgSz w:w="12240" w:h="15840"\/>/)
 })
 
+test('links in notes and pictures in headers are declared where Word looks for them', async () => {
+  const zip = await JSZip.loadAsync(await fixtureDocx({ media: { 'image1.png': PNG }, documentXml: BODY }))
+  zip.file('word/footnotes.xml', '<w:footnotes xmlns:w="w" xmlns:r="r"><w:footnote w:id="1"><w:p><w:hyperlink r:id="rId30"/></w:p></w:footnote></w:footnotes>')
+  zip.file('word/_rels/document.xml.rels', (await zip.file('word/_rels/document.xml.rels').async('string')).replace('</Relationships>', '<Relationship Id="rId30" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://note.example/" TargetMode="External"/></Relationships>'))
+  zip.file('[Content_Types].xml', (await zip.file('[Content_Types].xml').async('string')).replace(/<Default Extension="png"[^>]*>/, ''))
+  const result = await repairDocxPackage(await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }))
+  validateDocxBytes(result.bytes)
+  const repaired = await JSZip.loadAsync(result.bytes)
+  const links = await repaired.file('word/_rels/footnotes.xml.rels').async('string')
+  assert.match(links, /Id="rId30"[^>]*Target="https:\/\/note\.example\/"/)
+  assert.doesNotMatch(links, /rId10/)
+  assert.equal((await repaired.file('[Content_Types].xml').async('string')).match(/Extension="png"/g).length, 1)
+})
+
+test('every section shows the headers of the last one, under the setting name Word knows', async () => {
+  const documentXml = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:pPr><w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:pPr></w:p><w:p/><w:sectPr><w:headerReference w:type="default" r:id="rId9"/><w:pgSz w:w="15840" w:h="12240"/></w:sectPr></w:body></w:document>'
+  const zip = await JSZip.loadAsync(await fixtureDocx({ media: { 'image1.png': PNG }, documentXml }))
+  zip.file('word/settings.xml', '<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:evenAndOddHeadersAndFooters/></w:settings>')
+  const repaired = await JSZip.loadAsync((await repairDocxPackage(await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }))).bytes)
+  const xml = await repaired.file('word/document.xml').async('string')
+  assert.equal(xml.match(/<w:headerReference w:type="default" r:id="rId9"\/>/g).length, 2)
+  assert.match(await repaired.file('word/settings.xml').async('string'), /<w:evenAndOddHeaders\/>/)
+})
+
 test('locates DOC-SIE-19: WordCanvas 0.12.0 writes the first section\'s bands with empty ids and no parts', async () => {
   const { runExport } = await import('@forevka/wordcanvas/export')
   const { installMeasureHost } = await import('@forevka/wordcanvas/export/measure')

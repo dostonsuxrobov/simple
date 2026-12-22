@@ -21,9 +21,11 @@ import {
   reviewContentKey,
   reviewSummary,
   scanDocxFidelity,
+  UNCHECKED_ITEM,
   type FidelityItem,
   type ReviewSummary,
 } from "./ui-guards.js";
+import { carryPackageParts, prepareDocxForEditor } from "./docx-package.ts";
 import { normalizeDocumentImages } from "./exporters/images.js";
 import { importDocument, type ImportFormat } from "./importers/index.ts";
 import { imageNaturalSize, sniffImageType } from "./importers/images.ts";
@@ -413,6 +415,9 @@ let printReturnFocus: HTMLElement | null = null;
 type WordDocument = ReturnType<EditorHandle['getDocument']>;
 type DocumentSnapshot = { revision: number; model: WordDocument; review: string };
 let originalDocument: DocumentSnapshot & { data: Uint8Array; sourceData?: Uint8Array } | null = null;
+/** The Word package behind this document: what the editor does not hold is copied from it on export. */
+let packageSource: Uint8Array | null = null;
+let carryFailed = false;
 /** A PDF of the document, with notes about pictures it could not include. */
 type PdfResult = { data: Uint8Array; warnings: string[] };
 let cachedDocumentPdf: DocumentSnapshot & PdfResult | null = null;
@@ -447,7 +452,7 @@ let saveFlowActive = false;
 let printReviewNote = "";
 const documentNotice = { conversion: "", fidelity: "", recovery: "", tone: "info" as "info" | "warning" };
 
-type SaveResult = SavedFile & { warnings?: string[]; originalPath?: string };
+type SaveResult = SavedFile & { warnings?: string[]; originalPath?: string; backupName?: string };
 type SiblingPlan = { sourcePath: string; path: string; name: string; officeEngine: boolean };
 // Main-process handlers added for converted originals; declared here so this
 // file does not depend on when src/types.d.ts gains them.
@@ -971,10 +976,9 @@ async function checkpointRecovery() {
   const review = reviewSummary(handle.getReview());
   let snapshotSaved = false;
   try {
-    const blob = await handle.exportDocx();
     await window.simpleDocs.saveRecovery({
       id: sessionId,
-      data: new Uint8Array(await blob.arrayBuffer()),
+      data: await exportDocxBytes(),
       title: documentName,
       sourcePath: currentPath ?? documentSourcePath,
     });
@@ -1111,6 +1115,7 @@ async function loadPayload(payload: OpenPayload, options: { recoveryId?: string 
   hidePasteOptions();
   const previousModel = handle.getDocument();
   let importWarnings: string[] = [];
+  let unprepared = false;
   loadingDocument = true;
   try {
     if (importFormat) {
@@ -1122,7 +1127,12 @@ async function loadPayload(payload: OpenPayload, options: { recoveryId?: string 
       await (handle as unknown as { preloadFonts?: (document: WordDocument) => Promise<void> }).preloadFonts?.(imported.document);
       handle.setDocument(imported.document);
     } else {
-      await handle.openDocx(toArrayBuffer(payload.data));
+      const readable = await prepareDocxForEditor(payload.data).catch((error) => {
+        console.warn("Document could not be prepared for the editor", error);
+        unprepared = true;
+        return payload.data;
+      });
+      await handle.openDocx(toArrayBuffer(readable));
     }
   } catch (error) {
     throw new Error(`Simple couldn't read “${payload.name}”. ${sentence(cleanErrorMessage(error, "Its contents are damaged or use a layout the editor doesn't support."))}`);
@@ -1152,6 +1162,7 @@ async function loadPayload(payload: OpenPayload, options: { recoveryId?: string 
   // Imported files, templates and macro-enabled documents are never written back as
   // they came: their first save exports a fresh .docx from the editor.
   const freshExport = Boolean(importFormat) || template || payload.convertedFrom === "docm";
+  packageSource = importFormat ? null : new Uint8Array(payload.data);
   originalDocument = freshExport ? null : { revision, model, review: savedState!.review, data: new Uint8Array(payload.data), sourceData: payload.sourceData };
   welcome.hidden = true;
   editorHost.classList.add("is-active");
@@ -1169,9 +1180,15 @@ async function loadPayload(payload: OpenPayload, options: { recoveryId?: string 
     // (An imported file has no package to scan: its import reported what it left out.)
     // Content the editor drops (comments, tracked changes, charts…) is listed
     // once, and the first save over the original offers a copy instead.
-    fidelityScan = scanDocxFidelity(payload.data).then((report) => report.items).catch((error) => {
+    // (The notice of a template or a macro-enabled document already names its macros.)
+    const namedMacros = template || payload.convertedFrom === "docm";
+    fidelityScan = scanDocxFidelity(payload.data).then((report) => {
+      const items = report.items.filter((item) => item.kind !== "macros" || !namedMacros);
+      return unprepared && !items.some((item) => item.kind === "unchecked") ? [{ ...UNCHECKED_ITEM }, ...items] : items;
+    }).catch((error) => {
+      // Not knowing is not the same as nothing to lose: saving still offers a copy.
       console.warn("Document content scan failed", error);
-      return [];
+      return [{ ...UNCHECKED_ITEM }];
     });
     void fidelityScan.then((items) => {
       if (generation !== documentGeneration || !items.length) return;
@@ -1267,6 +1284,7 @@ function beginBlankDocument() {
   clearDocumentNotice();
   resetFidelity();
   originalDocument = null;
+  packageSource = null;
   cachedDocumentPdf = null;
   documentOpen = true;
   currentPath = null;
@@ -1365,7 +1383,6 @@ async function saveDocument(forceDialog = false): Promise<boolean> {
     let dialogName = documentName || "Untitled document";
     let besideSource: string | null = null;
     let savingCopy = false;
-    let replacingOriginal = false;
     let protectOriginal = Boolean(sourceLayout && !matchesDocumentSnapshot(sourceLayout));
     const unchanged = Boolean(originalDocument && sameContent(handle.getDocument(), originalDocument.model));
     if (!forceDialog) {
@@ -1402,10 +1419,7 @@ async function saveDocument(forceDialog = false): Promise<boolean> {
           mode = "dialog";
           savingCopy = true;
           dialogName = `${documentName} (edited)`;
-        } else {
-          replacingOriginal = true;
-          protectOriginal = true;
-        }
+        } else protectOriginal = true;
       }
     }
 
@@ -1430,10 +1444,13 @@ async function saveDocument(forceDialog = false): Promise<boolean> {
           format: mode === "in-place" ? currentFormat : "docx",
           sourceData: mode === "in-place" && unchanged ? originalDocument?.sourceData : undefined,
           expectedHash: currentSourceHash,
-          protectOriginal: mode === "in-place" && protectOriginal,
+          // Save as can point back at the original too; then it keeps a backup as well.
+          protectOriginal: !unchanged && (protectOriginal || (mode === "dialog" && (documentOrigin === "recovered" || (await fidelityScan).length > 0))),
         }) as SaveResult | null;
       }
       if (!result) return false;
+      const propertiesLost = !unchanged && carryFailed;
+      packageSource = data;
       currentPath = result.path;
       currentFormat = result.format === 'doc' ? 'doc' : 'docx';
       currentSourceHash = result.sourceHash;
@@ -1462,9 +1479,10 @@ async function saveDocument(forceDialog = false): Promise<boolean> {
       if (!dirty) await forgetAllRecoveries();
       const messages: string[] = [];
       if (mode === "beside") messages.push(`Saved as “${result.name}” next to the original, which stays unchanged.`);
-      else if (savingCopy) messages.push(`Saved a copy as “${result.name}”. The original “${fileName(previousPath)}” is unchanged.`);
-      else if (replacingOriginal) messages.push(`Saved. A backup of the original is next to it as “${fileNameWithoutExtension(fileName(previousPath))}.before-simple-edit.docx”.`);
+      else if (result.backupName) messages.push(`Saved. A backup of the original is next to it as “${result.backupName}”.`);
+      else if (savingCopy && result.path !== previousPath) messages.push(`Saved a copy as “${result.name}”. The original “${fileName(previousPath)}” is unchanged.`);
       else messages.push("Saved.");
+      if (propertiesLost) messages.push("The document properties and custom data of the opened file could not be copied into it.");
       if (droppedReview) messages.push(`It doesn't include ${describeReviewItems(droppedReview)}.`);
       for (const warning of result.warnings ?? []) messages.push(sentence(String(warning)));
       if (dirty) {
@@ -1515,7 +1533,22 @@ function matchesDocumentSnapshot(snapshot: DocumentSnapshot | null): boolean {
 async function currentDocxBytes(): Promise<Uint8Array> {
   if (!handle) throw new Error("Open a document first.");
   if (originalDocument && sameContent(handle.getDocument(), originalDocument.model)) return originalDocument.data;
-  return new Uint8Array(await (await handle.exportDocx()).arrayBuffer());
+  return exportDocxBytes();
+}
+
+/** A fresh export of the editor's document, with the parts of the opened file the editor does not hold. */
+async function exportDocxBytes(): Promise<Uint8Array> {
+  if (!handle) throw new Error("Open a document first.");
+  const source = packageSource;
+  const written = new Uint8Array(await (await handle.exportDocx()).arrayBuffer());
+  carryFailed = false;
+  try {
+    return await carryPackageParts(written, source);
+  } catch (error) {
+    console.warn("Document properties could not be carried over", error);
+    carryFailed = true;
+    return written;
+  }
 }
 
 /** The document as the PDF engine can draw it: it embeds PNG and JPEG only, so other pictures are converted in a copy. */
