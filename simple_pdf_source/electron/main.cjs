@@ -52,7 +52,7 @@ const { encryptedDocumentError, hasEncryptionDictionary, isEncryptedPdfError, re
 const { codedError, problem, unsavedChangesError } = require('./pdf-problems.cjs')
 const { FontLibrary, loadFaceFile } = require('./font-fallback.cjs')
 const { applyFormValues, verifyFormValues } = require('./form-fill.cjs')
-const { createTextBackgroundCache } = require('./text-background-cache.cjs')
+const { createTextBackgroundCache, DOCUMENT_NEEDED } = require('./text-background-cache.cjs')
 const { changedOnDisk, createWindowDocuments } = require('./window-documents.cjs')
 const { createDragTemp, sweepStale } = require('./drag-temp.cjs')
 
@@ -1683,9 +1683,11 @@ function registerIpc() {
   })
 
   ipcMain.handle('pdf:mutate', async (_event, data, operation) => serializableBytes(await applyMutation(data, operation)))
-  ipcMain.handle('pdf:text-background', async (_event, data, pageIndex, edits) => (
-    serializableBytes(await textBackgroundCache().render(data, pageIndex, edits))
-  ))
+  // null: the revision named without its bytes is not held any more; the page sends them.
+  ipcMain.handle('pdf:text-background', async (_event, data, pageIndex, edits, revision) => {
+    const result = await textBackgroundCache().render(data, pageIndex, edits, typeof revision === 'string' ? revision : '')
+    return result === DOCUMENT_NEEDED ? null : serializableBytes(result)
+  })
   // `report: true` (as a fifth argument, or inside documentEdits so the
   // current preload passes it through) returns { ok, data, warnings,
   // failures, signatureDetected } instead of throwing on the first problem.

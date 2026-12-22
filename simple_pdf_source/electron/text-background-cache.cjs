@@ -83,6 +83,9 @@ class LruCache {
  *   idleMs?: number, maxPages?: number, maxResults?: number, maxResultBytes?: number,
  * }} options
  */
+/** Tells the page to send the document along: this revision is not held any more. */
+const DOCUMENT_NEEDED = Object.freeze({ documentNeeded: true })
+
 function createTextBackgroundCache({
   parse,
   extractPage,
@@ -95,6 +98,8 @@ function createTextBackgroundCache({
   let parsed = null
   const pages = new LruCache(maxPages, maxResultBytes)
   const results = new LruCache(maxResults, maxResultBytes)
+  // Revision names given by a window, and the content hash each stands for.
+  const revisions = new LruCache(32)
 
   function parsedDocument(key, bytes) {
     if (parsed?.key !== key) {
@@ -118,11 +123,18 @@ function createTextBackgroundCache({
     return promise
   }
 
-  async function render(data, pageIndex, edits) {
-    const bytes = asUint8Array(data)
-    const key = revisionKey(bytes)
+  /**
+   * A window sends the whole document only once per revision: with a name for
+   * it, later requests carry the name alone (data = null). The answer is
+   * DOCUMENT_NEEDED when the parsed document has been released meanwhile.
+   */
+  async function render(data, pageIndex, edits, revision = '') {
     const index = Number(pageIndex)
     if (!Number.isInteger(index) || index < 0) throw new RangeError('The page to preview does not exist.')
+    const bytes = data ? asUint8Array(data) : null
+    const key = bytes ? revisionKey(bytes) : revisions.get(revision)
+    if (bytes && revision) revisions.set(revision, key)
+    if (!bytes && (!key || (!results.get(`${key}#${index}#${editsKey(edits)}`) && !pages.get(`${key}#${index}`) && parsed?.key !== key))) return DOCUMENT_NEEDED
     return memo(results, `${key}#${index}#${editsKey(edits)}`, async () => {
       const page = await memo(pages, `${key}#${index}`, async () => extractPage(await parsedDocument(key, bytes), index))
       return removeText(page, (Array.isArray(edits) ? edits : []).map((edit) => ({ ...edit, pageIndex: 0 })))
@@ -134,9 +146,10 @@ function createTextBackgroundCache({
     parsed = null
     pages.clear()
     results.clear()
+    revisions.clear()
   }
 
   return { render, clear }
 }
 
-module.exports = { createTextBackgroundCache, revisionKey }
+module.exports = { createTextBackgroundCache, DOCUMENT_NEEDED, revisionKey }

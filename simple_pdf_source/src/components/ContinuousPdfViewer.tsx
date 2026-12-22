@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { DragEvent as ReactDragEvent, RefObject } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { DragEvent as ReactDragEvent, MouseEvent as ReactMouseEvent, RefObject } from 'react'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import { GripVertical } from 'lucide-react'
 import type { ActiveSearchMatch, DisplayRotation, PageMarkupSelection, PageObjectEdit, PageTextEdit, PdfOverlay, PdfRect, TextMarkupStyle, ToolMode } from '../types'
@@ -77,8 +77,15 @@ const MAX_PROTECTED_SELECTION_PAGES = 12
 // page handle) never scrolls a page that is already on screen.
 const QUIET_PAGE_CHANGE_MS = 1500
 const NAVIGATION_SUPPRESS_MS = 700
+const PAGE_RELEASE_MS = 4000
 
 interface PageScopedHandlers {
+  slotRef: (element: HTMLElement | null) => void
+  onDragOver: (event: ReactDragEvent<HTMLElement>) => void
+  onDragLeave: (event: ReactDragEvent<HTMLElement>) => void
+  onDrop: (event: ReactDragEvent<HTMLElement>) => void
+  onSelect: (event: ReactMouseEvent<HTMLButtonElement>) => void
+  onDragStart: (event: ReactDragEvent<HTMLButtonElement>) => void
   onPageReady: (size: PageSize) => void
   registerSelectionReader: (reader: SelectionReader | null) => void
   onInk: (points: Array<{ x: number; y: number }>) => void
@@ -86,6 +93,11 @@ interface PageScopedHandlers {
   onCrop: (rect: PdfRect) => void
   onPlaceSignature: (point: { x: number; y: number }, displayRotation: DisplayRotation) => void
 }
+
+type SharedHandlers = Pick<ContinuousPdfViewerProps,
+  'onRequestTextEdit' | 'onTextEditChange' | 'onCommitTextEdit' | 'onCancelTextEdit' | 'onRequestObjectEdit' | 'onObjectEditChange'
+  | 'onCommitObjectEdit' | 'onCancelObjectEdit' | 'onObjectRegionSelected' | 'onNavigate' | 'onFormChange'>
+  & Required<Pick<ContinuousPdfViewerProps, 'onRequestOcrOffer' | 'onPendingEditAtHandled' | 'onScanEditPrepared'>>
 
 function selectionNodeIsPdfText(root: HTMLElement, node: Node | null) {
   if (!node || !root.contains(node)) return false
@@ -154,8 +166,7 @@ function mostVisiblePage(root: HTMLElement, slots: HTMLElement[], pageCount: num
 export function ContinuousPdfViewer(props: ContinuousPdfViewerProps) {
   const {
     pdf, viewerRef, currentPage, selectedPages, zoom, rotations, tool, overlays, formValues,
-    textEdit, objectEdit, activeSearchMatch, selectingObjectRegion, onCurrentPage,
-    onSelectPage, onPageDragStart, onImportPagesAt, pendingEditAt,
+    textEdit, objectEdit, activeSearchMatch, selectingObjectRegion, onCurrentPage, pendingEditAt,
   } = props
   const [mountedPages, setMountedPages] = useState<Set<number>>(() => new Set([currentPage]))
   // Page sizes are cached at scale 1 (unzoomed CSS pixels) so a zoom change
@@ -944,6 +955,30 @@ export function ContinuousPdfViewer(props: ContinuousPdfViewerProps) {
     }
   }, [currentPage])
 
+  // Pages that have been out of view for a while give back their decoded
+  // pictures and operator lists; they are read again when they come back.
+  const cleanupTimersRef = useRef(new Map<number, number>())
+  useEffect(() => {
+    const timers = cleanupTimersRef.current
+    const release = (index: number) => {
+      timers.delete(index)
+      void pdf.getPage(index + 1).then((page) => {
+        if (!renderedPagesRef.current.has(index)) page.cleanup()
+      }).catch(() => {})
+    }
+    for (const index of mountedPages) {
+      window.clearTimeout(timers.get(index))
+      timers.set(index, 0)
+    }
+    for (const [index, timer] of timers) {
+      if (!timer && !mountedPages.has(index)) timers.set(index, window.setTimeout(release, PAGE_RELEASE_MS, index))
+    }
+  }, [pdf, mountedPages])
+  useEffect(() => () => {
+    for (const timer of cleanupTimersRef.current.values()) window.clearTimeout(timer)
+    cleanupTimersRef.current.clear()
+  }, [pdf])
+
   const pageIndices = useMemo(() => Array.from({ length: pdf.numPages }, (_, index) => index), [pdf])
 
   // PdfPage is memoized. Route every callback through refs with a stable
@@ -955,7 +990,7 @@ export function ContinuousPdfViewer(props: ContinuousPdfViewerProps) {
   const markQuietPageChangeRef = useRef(markQuietPageChange)
   markQuietPageChangeRef.current = markQuietPageChange
 
-  const sharedHandlers = useMemo(() => ({
+  const sharedHandlers = useMemo<SharedHandlers>(() => ({
     onRequestTextEdit: (edit: PageTextEdit) => {
       markQuietPageChangeRef.current(edit.pageIndex)
       propsRef.current.onRequestTextEdit(edit)
@@ -985,6 +1020,43 @@ export function ContinuousPdfViewer(props: ContinuousPdfViewerProps) {
     let handlers = pageHandlersRef.current.get(index)
     if (!handlers) {
       handlers = {
+        slotRef: (element) => {
+          if (element) slotsRef.current.set(index, element)
+          else slotsRef.current.delete(index)
+        },
+        onDragOver: (event) => {
+          if (!Array.from(event.dataTransfer.types).includes('Files')) return
+          event.preventDefault()
+          event.stopPropagation()
+          event.dataTransfer.dropEffect = 'copy'
+          const bounds = event.currentTarget.getBoundingClientRect()
+          const edge = pageDropEdge(event.clientY, bounds.top, bounds.height)
+          setDropTarget((current) => current?.pageIndex === index && current.edge === edge ? current : { pageIndex: index, edge })
+        },
+        onDragLeave: (event) => {
+          if (event.currentTarget.contains(event.relatedTarget as Node | null)) return
+          setDropTarget((current) => current?.pageIndex === index ? null : current)
+        },
+        onDrop: (event) => {
+          if (!Array.from(event.dataTransfer.types).includes('Files')) return
+          event.preventDefault()
+          event.stopPropagation()
+          const bounds = event.currentTarget.getBoundingClientRect()
+          const edge = pageDropEdge(event.clientY, bounds.top, bounds.height)
+          const files = Array.from(event.dataTransfer.files).filter(isImportableTransferFile)
+          setDropTarget(null)
+          if (event.dataTransfer.files.length) propsRef.current.onImportPagesAt(files, pageDropInsertIndex(index, edge))
+        },
+        onSelect: (event) => {
+          event.stopPropagation()
+          markQuietPageChangeRef.current(index)
+          propsRef.current.onSelectPage(index, event)
+        },
+        onDragStart: (event) => {
+          event.stopPropagation()
+          event.dataTransfer.effectAllowed = 'copy'
+          propsRef.current.onPageDragStart(index, event)
+        },
         onPageReady: (nextSize: PageSize) => {
           const scale = propsRef.current.zoom
           setPageSizes((current) => {
@@ -1019,121 +1091,166 @@ export function ContinuousPdfViewer(props: ContinuousPdfViewerProps) {
     return (rotations[index] || 0) % 180 ? { width: base.height, height: base.width } : base
   }
 
+  // A new array is made only for the pages whose edits changed, so typing on
+  // one page does not render the others again.
+  const pageOverlaysRef = useRef(new Map<number, PdfOverlay[]>())
+  const pageOverlays = useMemo(() => {
+    const next = new Map<number, PdfOverlay[]>()
+    for (const overlay of overlays) {
+      const list = next.get(overlay.pageIndex)
+      if (list) list.push(overlay)
+      else next.set(overlay.pageIndex, [overlay])
+    }
+    for (const [index, list] of next) {
+      const previous = pageOverlaysRef.current.get(index)
+      if (previous?.length === list.length && previous.every((overlay, position) => overlay === list[position])) next.set(index, previous)
+    }
+    pageOverlaysRef.current = next
+    return next
+  }, [overlays])
+
   return (
     <div className="continuous-pages" aria-label={`${pdf.numPages}-page continuous document`}>
       {pageIndices.map((index) => {
-        const scaleOneSize = unzoomedSize(index)
-        const size = { width: scaleOneSize.width * zoom, height: scaleOneSize.height * zoom }
-        const pageHandlers = pageHandlersFor(index)
-        const forceMounted = index === currentPage
+        const size = unzoomedSize(index)
+        const mounted = index === currentPage
           || index === textEdit?.pageIndex
           || index === objectEdit?.pageIndex
           || index === activeSearchMatch?.pageIndex
-        const mounted = forceMounted || mountedPages.has(index)
+          || mountedPages.has(index)
         const selected = selectedPages.has(index)
-        const dropEdge = dropTarget?.pageIndex === index ? dropTarget.edge : null
         return (
-          <section
+          <PageSlot
             key={index}
-            ref={(element) => {
-              if (element) slotsRef.current.set(index, element)
-              else slotsRef.current.delete(index)
-            }}
-            className={`continuous-page-slot${index === currentPage ? ' is-current' : ''}${selected ? ' is-selected' : ''}`}
-            data-page-index={index}
-            data-drop-edge={dropEdge || undefined}
-            aria-label={`Page ${index + 1}`}
-            aria-selected={selected}
-            style={{ minHeight: size.height + PAGE_VERTICAL_CHROME }}
-            onDragOver={(event) => {
-              if (!Array.from(event.dataTransfer.types).includes('Files')) return
-              event.preventDefault()
-              event.stopPropagation()
-              event.dataTransfer.dropEffect = 'copy'
-              const bounds = event.currentTarget.getBoundingClientRect()
-              const edge = pageDropEdge(event.clientY, bounds.top, bounds.height)
-              setDropTarget((current) => current?.pageIndex === index && current.edge === edge ? current : { pageIndex: index, edge })
-            }}
-            onDragLeave={(event) => {
-              if (event.currentTarget.contains(event.relatedTarget as Node | null)) return
-              setDropTarget((current) => current?.pageIndex === index ? null : current)
-            }}
-            onDrop={(event) => {
-              if (!Array.from(event.dataTransfer.types).includes('Files')) return
-              event.preventDefault()
-              event.stopPropagation()
-              const bounds = event.currentTarget.getBoundingClientRect()
-              const edge = pageDropEdge(event.clientY, bounds.top, bounds.height)
-              const files = Array.from(event.dataTransfer.files).filter(isImportableTransferFile)
-              setDropTarget(null)
-              if (event.dataTransfer.files.length) onImportPagesAt(files, pageDropInsertIndex(index, edge))
-            }}
-          >
-            <button
-              type="button"
-              className="page-transfer-handle"
-              draggable
-              aria-pressed={selected}
-              aria-label={`${selected ? 'Selected ' : ''}page ${index + 1}. Click to select; drag to export${selectedPages.size > 1 && selected ? ` ${selectedPages.size} selected pages` : ''}.`}
-              title={selectedPages.size > 1 && selected ? `Drag ${selectedPages.size} selected pages as one PDF` : `Drag page ${index + 1} as a PDF`}
-              onPointerDown={(event) => event.stopPropagation()}
-              onClick={(event) => {
-                event.stopPropagation()
-                markQuietPageChange(index)
-                onSelectPage(index, event)
-              }}
-              onDragStart={(event) => {
-                event.stopPropagation()
-                event.dataTransfer.effectAllowed = 'copy'
-                onPageDragStart(index, event)
-              }}
-            >
-              <GripVertical size={12} />
-              <span>Page {index + 1}</span>
-              {selectedPages.size > 1 && selected && <strong>{selectedPages.size}</strong>}
-            </button>
-            {dropEdge && <div className={`page-drop-indicator is-${dropEdge}`}>Drop to insert {dropEdge} page {index + 1}</div>}
-            {mounted ? (
-              <PdfPage
-                pdf={pdf}
-                pageIndex={index}
-                zoom={zoom}
-                rotation={rotations[index] || 0}
-                tool={tool}
-                overlays={overlays}
-                formValues={formValues}
-                textEdit={textEdit}
-                objectEdit={objectEdit}
-                activeSearchMatch={activeSearchMatch}
-                selectingObjectRegion={selectingObjectRegion && currentPage === index}
-                onPageReady={pageHandlers.onPageReady}
-                onRequestTextEdit={sharedHandlers.onRequestTextEdit}
-                onTextEditChange={sharedHandlers.onTextEditChange}
-                onCommitTextEdit={sharedHandlers.onCommitTextEdit}
-                onCancelTextEdit={sharedHandlers.onCancelTextEdit}
-                onRequestObjectEdit={sharedHandlers.onRequestObjectEdit}
-                onObjectEditChange={sharedHandlers.onObjectEditChange}
-                onCommitObjectEdit={sharedHandlers.onCommitObjectEdit}
-                onCancelObjectEdit={sharedHandlers.onCancelObjectEdit}
-                onObjectRegionSelected={sharedHandlers.onObjectRegionSelected}
-                registerSelectionReader={pageHandlers.registerSelectionReader}
-                onInk={pageHandlers.onInk}
-                onRectangle={pageHandlers.onRectangle}
-                onCrop={pageHandlers.onCrop}
-                onPlaceSignature={pageHandlers.onPlaceSignature}
-                onNavigate={sharedHandlers.onNavigate}
-                onFormChange={sharedHandlers.onFormChange}
-                onRequestOcrOffer={sharedHandlers.onRequestOcrOffer}
-                pendingEditAt={pendingEditAt?.pageIndex === index ? pendingEditAt : null}
-                onPendingEditAtHandled={sharedHandlers.onPendingEditAtHandled}
-                onScanEditPrepared={sharedHandlers.onScanEditPrepared}
-              />
-            ) : (
-              <div className="continuous-page-placeholder" style={{ width: size.width, height: size.height }} aria-hidden="true" />
-            )}
-          </section>
+            pdf={pdf}
+            index={index}
+            width={size.width * zoom}
+            height={size.height * zoom}
+            current={index === currentPage}
+            selected={selected}
+            selectionCount={selected ? selectedPages.size : 0}
+            dropEdge={dropTarget?.pageIndex === index ? dropTarget.edge : null}
+            mounted={mounted}
+            zoom={zoom}
+            rotation={rotations[index] || 0}
+            tool={tool}
+            overlays={mounted ? pageOverlays.get(index) || NO_OVERLAYS : NO_OVERLAYS}
+            formValues={mounted ? formValues : NO_FORM_VALUES}
+            textEdit={textEdit?.pageIndex === index ? textEdit : null}
+            objectEdit={objectEdit?.pageIndex === index ? objectEdit : null}
+            activeSearchMatch={activeSearchMatch?.pageIndex === index ? activeSearchMatch : null}
+            selectingObjectRegion={selectingObjectRegion && currentPage === index}
+            pendingEditAt={pendingEditAt?.pageIndex === index ? pendingEditAt : null}
+            pageHandlers={pageHandlersFor(index)}
+            sharedHandlers={sharedHandlers}
+          />
         )
       })}
     </div>
   )
 }
+
+const NO_OVERLAYS: PdfOverlay[] = []
+const NO_FORM_VALUES: Record<string, string | boolean> = {}
+
+interface PageSlotProps {
+  pdf: PDFDocumentProxy
+  index: number
+  width: number
+  height: number
+  current: boolean
+  selected: boolean
+  /** How many pages are selected, when this one is among them. */
+  selectionCount: number
+  dropEdge: PageDropEdge | null
+  mounted: boolean
+  zoom: number
+  rotation: number
+  tool: ToolMode
+  overlays: PdfOverlay[]
+  formValues: Record<string, string | boolean>
+  textEdit: PageTextEdit | null
+  objectEdit: PageObjectEdit | null
+  activeSearchMatch: ActiveSearchMatch | null
+  selectingObjectRegion: boolean
+  pendingEditAt: PendingEditAt | null
+  pageHandlers: PageScopedHandlers
+  sharedHandlers: SharedHandlers
+}
+
+/** One page of the document, or its placeholder while it is far from view. */
+const PageSlot = memo(function PageSlot({
+  pdf, index, width, height, current, selected, selectionCount, dropEdge, mounted, zoom, rotation, tool, overlays, formValues,
+  textEdit, objectEdit, activeSearchMatch, selectingObjectRegion, pendingEditAt, pageHandlers, sharedHandlers,
+}: PageSlotProps) {
+  const several = selected && selectionCount > 1
+  return (
+    <section
+      ref={pageHandlers.slotRef}
+      className={`continuous-page-slot${current ? ' is-current' : ''}${selected ? ' is-selected' : ''}`}
+      data-page-index={index}
+      data-drop-edge={dropEdge || undefined}
+      aria-label={`Page ${index + 1}`}
+      aria-selected={selected}
+      style={{ minHeight: height + PAGE_VERTICAL_CHROME }}
+      onDragOver={pageHandlers.onDragOver}
+      onDragLeave={pageHandlers.onDragLeave}
+      onDrop={pageHandlers.onDrop}
+    >
+      <button
+        type="button"
+        className="page-transfer-handle"
+        draggable
+        aria-pressed={selected}
+        aria-label={`${selected ? 'Selected ' : ''}page ${index + 1}. Click to select; drag to export${several ? ` ${selectionCount} selected pages` : ''}.`}
+        title={several ? `Drag ${selectionCount} selected pages as one PDF` : `Drag page ${index + 1} as a PDF`}
+        onPointerDown={(event) => event.stopPropagation()}
+        onClick={pageHandlers.onSelect}
+        onDragStart={pageHandlers.onDragStart}
+      >
+        <GripVertical size={12} />
+        <span>Page {index + 1}</span>
+        {several && <strong>{selectionCount}</strong>}
+      </button>
+      {dropEdge && <div className={`page-drop-indicator is-${dropEdge}`}>Drop to insert {dropEdge} page {index + 1}</div>}
+      {mounted ? (
+        <PdfPage
+          pdf={pdf}
+          pageIndex={index}
+          zoom={zoom}
+          rotation={rotation}
+          tool={tool}
+          overlays={overlays}
+          formValues={formValues}
+          textEdit={textEdit}
+          objectEdit={objectEdit}
+          activeSearchMatch={activeSearchMatch}
+          selectingObjectRegion={selectingObjectRegion}
+          onPageReady={pageHandlers.onPageReady}
+          onRequestTextEdit={sharedHandlers.onRequestTextEdit}
+          onTextEditChange={sharedHandlers.onTextEditChange}
+          onCommitTextEdit={sharedHandlers.onCommitTextEdit}
+          onCancelTextEdit={sharedHandlers.onCancelTextEdit}
+          onRequestObjectEdit={sharedHandlers.onRequestObjectEdit}
+          onObjectEditChange={sharedHandlers.onObjectEditChange}
+          onCommitObjectEdit={sharedHandlers.onCommitObjectEdit}
+          onCancelObjectEdit={sharedHandlers.onCancelObjectEdit}
+          onObjectRegionSelected={sharedHandlers.onObjectRegionSelected}
+          registerSelectionReader={pageHandlers.registerSelectionReader}
+          onInk={pageHandlers.onInk}
+          onRectangle={pageHandlers.onRectangle}
+          onCrop={pageHandlers.onCrop}
+          onPlaceSignature={pageHandlers.onPlaceSignature}
+          onNavigate={sharedHandlers.onNavigate}
+          onFormChange={sharedHandlers.onFormChange}
+          onRequestOcrOffer={sharedHandlers.onRequestOcrOffer}
+          pendingEditAt={pendingEditAt}
+          onPendingEditAtHandled={sharedHandlers.onPendingEditAtHandled}
+          onScanEditPrepared={sharedHandlers.onScanEditPrepared}
+        />
+      ) : (
+        <div className="continuous-page-placeholder" style={{ width, height }} aria-hidden="true" />
+      )}
+    </section>
+  )
+})

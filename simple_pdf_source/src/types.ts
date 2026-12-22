@@ -456,7 +456,8 @@ export interface SimpleApi {
   getPathForFile?: (file: File) => string
   unlockPdf: (data: Uint8Array, password: string) => Promise<{ status: 'none' | 'needs-password' | 'wrong-password' | 'unlocked'; data?: Uint8Array }>
   mutatePdf: (data: Uint8Array, operation: Record<string, unknown>) => Promise<Uint8Array>
-  textBackground: (data: Uint8Array, pageIndex: number, edits: Array<{ type: 'text'; cover: boolean; originalRect: PdfRect; originalText?: string }>) => Promise<Uint8Array>
+  /** `revision` names the document, so later requests can leave out its bytes; null asks for them again. */
+  textBackground: (data: Uint8Array | null, pageIndex: number, edits: Array<{ type: 'text'; cover: boolean; originalRect: PdfRect; originalText?: string }>, revision?: string) => Promise<Uint8Array | null>
   /** With `report: true` the main process returns what it could not write instead of throwing. */
   flattenOverlays(
     data: Uint8Array,

@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict')
 const test = require('node:test')
 const { PDFDocument, PDFName, StandardFonts } = require('pdf-lib')
-const { createTextBackgroundCache } = require('../electron/text-background-cache.cjs')
+const { createTextBackgroundCache, DOCUMENT_NEEDED } = require('../electron/text-background-cache.cjs')
 const { loadMain } = require('./helpers/electron-harness.cjs')
 const { documentContainsText, pageObjectCount, pageTexts } = require('./helpers/pdf-test-utils.cjs')
 
@@ -31,6 +31,26 @@ test('one parse per document revision, one extraction per page, one result per e
   assert.deepEqual(calls, { parse: 1, extract: 2, remove: 3 })
   await cache.render(new Uint8Array([1, 2, 4]), 0, [edit('a')])
   assert.deepEqual(calls, { parse: 2, extract: 3, remove: 4 }, 'a new revision is parsed again')
+})
+
+test('a window sends the document once per revision and again only when it was released', async () => {
+  const calls = { parse: 0 }
+  const cache = createTextBackgroundCache({
+    parse: async (bytes) => { calls.parse += 1; return bytes },
+    extractPage: async (_doc, pageIndex) => new Uint8Array([pageIndex]),
+    removeText: async (page, edits) => new Uint8Array([page[0], edits.length]),
+    maxPages: 1,
+    maxResults: 1,
+    idleMs: 40,
+  })
+  assert.equal(await cache.render(null, 0, [edit('a')], 'r1'), DOCUMENT_NEEDED, 'nothing sent yet')
+  const first = await cache.render(new Uint8Array([1, 2]), 0, [edit('a')], 'r1')
+  assert.deepEqual(await cache.render(null, 0, [edit('a')], 'r1'), first)
+  assert.deepEqual(await cache.render(null, 1, [edit('b')], 'r1'), new Uint8Array([1, 1]), 'another page needs no bytes either')
+  assert.equal(calls.parse, 1)
+  await new Promise((resolve) => setTimeout(resolve, 90))
+  assert.equal(await cache.render(null, 3, [edit('a')], 'r1'), DOCUMENT_NEEDED, 'the parsed document was released')
+  assert.deepEqual(await cache.render(new Uint8Array([1, 2]), 3, [edit('a')], 'r1'), new Uint8Array([3, 1]))
 })
 
 test('failures are not cached and concurrent requests share one computation', async () => {

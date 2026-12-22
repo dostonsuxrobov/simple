@@ -52,7 +52,7 @@ contextBridge.exposeInMainWorld('simple', {
   getPathForFile,
   unlockPdf: (data, password) => ipcRenderer.invoke('pdf:unlock', data, password),
   mutatePdf: (data, operation) => ipcRenderer.invoke('pdf:mutate', data, operation),
-  textBackground: (data, pageIndex, edits) => ipcRenderer.invoke('pdf:text-background', data, pageIndex, edits),
+  textBackground: (data, pageIndex, edits, revision) => ipcRenderer.invoke('pdf:text-background', data, pageIndex, edits, revision),
   flattenOverlays: (data, overlays, formValues, documentEdits) => ipcRenderer.invoke('pdf:flatten-overlays', data, overlays, formValues, documentEdits),
   insertFiles: (data, insertIndex) => ipcRenderer.invoke('pdf:insert-files', data, insertIndex),
   insertDroppedFiles: (data, insertIndex, files) => ipcRenderer.invoke('pdf:insert-dropped-files', data, insertIndex, files),
