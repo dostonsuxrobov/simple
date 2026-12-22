@@ -84,3 +84,18 @@ test('a page gives up its drawing data when nobody shows it; the last few stay r
   assert.doesNotThrow(() => timers.filter(Boolean).at(-1)())
   await settle()
 })
+
+test('the instructions of a drawn page are used again instead of reading the page twice', async () => {
+  const { drawnOperatorList } = load('pdf.ts', { require: (name) => (name === 'pdfjs-dist' ? { GlobalWorkerOptions: {} } : {}) })
+  let reads = 0
+  const full = { fnArray: [1, 2], argsArray: [null, null], lastChunk: true }
+  const page = (states) => ({ _intentStates: states, getOperatorList: async () => { reads += 1; return full } })
+  const drawn = { fnArray: [1], argsArray: [null], lastChunk: true }
+  assert.equal(await drawnOperatorList(page(new Map([['a', { displayReadyCapability: {}, operatorList: drawn }]]))), drawn)
+  assert.equal(reads, 0)
+  // Not complete yet, never drawn, or another version of pdf.js: read it.
+  assert.equal(await drawnOperatorList(page(new Map([['a', { displayReadyCapability: {}, operatorList: { ...drawn, lastChunk: false } }]]))), full)
+  assert.equal(await drawnOperatorList(page(new Map())), full)
+  assert.equal(await drawnOperatorList(page(undefined)), full)
+  assert.equal(reads, 3)
+})

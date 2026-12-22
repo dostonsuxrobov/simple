@@ -3771,7 +3771,7 @@ textarea:focus-visible {
   background: transparent;
   font: 400 11px/1.1 var(--font-sans);
 }
-.tool-rail > button:hover:not(:disabled) { background: var(--accent); }
+.tool-rail > button:hover:not(:disabled, .is-active) { background: var(--accent); }
 .tool-rail > button.is-active { color: var(--primary-foreground); background: var(--primary); }
 .tool-rail > button:disabled { opacity: .45; }
 .tool-rail > button:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }

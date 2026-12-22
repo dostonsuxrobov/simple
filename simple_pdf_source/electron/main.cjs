@@ -244,6 +244,17 @@ async function openablePath(filePath) {
   }
 }
 
+/**
+ * The window has its own copy of the file once the answer is on its way. Give
+ * this one back then: an idle process may not collect it for minutes.
+ */
+function freeOnceSent(bytes) {
+  const memory = bytes.buffer
+  if (bytes.byteLength < 1024 * 1024 || memory.byteLength !== bytes.byteLength) return
+  setTimeout(() => { memory.transfer(0) }, 1000).unref()
+}
+
+/** The answer for a window that opens this file; the bytes in it are only for sending. */
 async function filePayload(filePath, ownerId = null) {
   // Taken before the read: a change that lands in between is then noticed at
   // save time instead of being missed.
@@ -267,6 +278,8 @@ async function filePayload(filePath, ownerId = null) {
   // A PDF keeps the fs Buffer: constructing a Uint8Array from it used to
   // duplicate the complete file before Electron's unavoidable IPC copy.
   const result = await importAsPdf(original, path.basename(filePath), filePath)
+  const protection = documentProtection(result.converted ? '' : '.pdf', original)
+  freeOnceSent(original)
   return {
     data: serializableBytes(result.data),
     name: result.converted ? `${safeBaseName(filePath)}.pdf` : path.basename(filePath),
@@ -274,7 +287,7 @@ async function filePayload(filePath, ownerId = null) {
     sourcePath: filePath,
     converted: result.converted,
     ...(result.warnings.length ? { warnings: result.warnings } : {}),
-    ...documentProtection(result.converted ? '' : '.pdf', original),
+    ...protection,
   }
 }
 

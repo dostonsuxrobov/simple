@@ -13,6 +13,7 @@ import {
 } from '../lib/textSelection'
 import type { PdfTextContentItemLike, TextCaretPoint } from '../lib/textSelection'
 import { getPageTextContent } from '../lib/pdf'
+import { noteScroll } from '../lib/scrollPace'
 import { isTypingTarget } from '../lib/utils'
 import { PdfPage, type PendingEditAt, type SelectionReader } from './PdfPage'
 import type { ScanPreparation } from '../lib/ocr/scanEdit'
@@ -891,6 +892,7 @@ export function ContinuousPdfViewer(props: ContinuousPdfViewerProps) {
     // dominates without any intersection change, so track scroll as well.
     let scrollFrame = 0
     const handleScroll = () => {
+      noteScroll(root.scrollTop)
       if (scrollFrame) return
       scrollFrame = window.requestAnimationFrame(() => {
         scrollFrame = 0
@@ -1115,6 +1117,10 @@ export function ContinuousPdfViewer(props: ContinuousPdfViewerProps) {
     return next
   }, [overlays])
 
+  // Most pages are only a placeholder. Its element is kept, so a long document
+  // costs React nothing for them each time a page comes into view.
+  const placeholdersRef = useRef(new Map<number, { pdf: PDFDocumentProxy; width: number; height: number; element: JSX.Element }>())
+
   return (
     <div className="continuous-pages" aria-label={`${pdf.numPages}-page continuous document`}>
       {pageIndices.map((index) => {
@@ -1125,13 +1131,22 @@ export function ContinuousPdfViewer(props: ContinuousPdfViewerProps) {
           || index === activeSearchMatch?.pageIndex
           || mountedPages.has(index)
         const selected = selectedPages.has(index)
+        const width = size.width * zoom
+        const height = size.height * zoom
+        if (!mounted && !selected && dropTarget?.pageIndex !== index) {
+          const kept = placeholdersRef.current.get(index)
+          if (kept?.pdf === pdf && kept.width === width && kept.height === height) return kept.element
+          const element = <PageSlot key={index} {...PLACEHOLDER} pdf={pdf} index={index} width={width} height={height} pageHandlers={pageHandlersFor(index)} sharedHandlers={sharedHandlers} />
+          placeholdersRef.current.set(index, { pdf, width, height, element })
+          return element
+        }
         return (
           <PageSlot
             key={index}
             pdf={pdf}
             index={index}
-            width={size.width * zoom}
-            height={size.height * zoom}
+            width={width}
+            height={height}
             current={index === currentPage}
             selected={selected}
             selectionCount={selected ? selectedPages.size : 0}
@@ -1184,6 +1199,13 @@ interface PageSlotProps {
   selectedComment: string | null
   pageHandlers: PageScopedHandlers
   sharedHandlers: SharedHandlers
+}
+
+/** What a page far from view passes on: nothing that changes while others are read. */
+const PLACEHOLDER = {
+  current: false, selected: false, selectionCount: 0, dropEdge: null, mounted: false, zoom: 1, rotation: 0, tool: 'select' as ToolMode,
+  overlays: NO_OVERLAYS, formValues: NO_FORM_VALUES, textEdit: null, objectEdit: null, activeSearchMatch: null,
+  selectingObjectRegion: false, pendingEditAt: null, selectedComment: null,
 }
 
 /** One page of the document, or its placeholder while it is far from view. */

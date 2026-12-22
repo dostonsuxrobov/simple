@@ -568,12 +568,13 @@ export default function App() {
   useEffect(() => {
     let active = true
     setPageScanState(null)
-    if (pdf) {
+    // Only a page that stays: by then it is drawn, and pages passed on the way cost nothing.
+    const timer = pdf ? window.setTimeout(() => {
       pdf.getPage(pageIndex + 1).then(classifyPage).then((state) => {
         if (active) setPageScanState(state)
       }).catch(() => { /* Keep normal tools when the page cannot be classified. */ })
-    }
-    return () => { active = false }
+    }, 250) : 0
+    return () => { active = false; window.clearTimeout(timer) }
   }, [pdf, pageIndex])
   // Recognize text (OCR): the dialog (and its progress), the Edit-mode offer,
   // the export check, and what to do once the recognised text is in place.

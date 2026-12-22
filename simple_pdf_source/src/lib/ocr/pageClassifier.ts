@@ -1,6 +1,6 @@
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist'
 import { textPaintResolver } from '../../../electron/text-appearance.mjs'
-import { getPageTextContent, pdfjs } from '../pdf'
+import { drawnOperatorList, getPageTextContent, pdfjs } from '../pdf'
 import type { PdfRect } from '../../types'
 import { ocrAbortError } from './types'
 
@@ -357,8 +357,7 @@ function loadedFontName(page: PDFPageProxy, id: string) {
 
 async function computeScanState(page: PDFPageProxy): Promise<PageScanState> {
   const content = await getPageTextContent(page)
-  // The default parameters share pdf.js' cached list with rendering and image detection.
-  const list = await page.getOperatorList()
+  const list = await drawnOperatorList(page)
   let paint: (fontName: string, text: string) => { invisible: boolean } = () => ({ invisible: false })
   try {
     paint = textPaintResolver(list, pdfjs.OPS as unknown as Record<string, number>)

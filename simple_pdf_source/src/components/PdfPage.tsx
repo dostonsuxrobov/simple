@@ -53,6 +53,7 @@ import {
   selectedTextSliceWithinSpan,
 } from '../lib/textSelection'
 import { emptyCanvas, holdPage } from '../lib/pageMemory'
+import { scrollingSlow } from '../lib/scrollPace'
 import { turnedBox } from '../lib/turnedBox'
 import { clamp, cx } from '../lib/utils'
 
@@ -455,20 +456,29 @@ function pdfFontCssFamily(font: PdfCommonFont | undefined, sourceName: string, f
   return [...new Set(candidates.map(quoteCssFamily))].join(', ')
 }
 
-function sourcePdfSpaceWidth(font: PdfCommonFont | undefined, text: string, itemWidth: number, fontSize: number, scaleX: number) {
-  const unicodeMap = font?.toUnicode?._map
-  const widths = font?.widths
-  if (!unicodeMap || !widths || !text.includes(' ') || itemWidth <= 0 || fontSize <= 0) return undefined
+/** The characters of a font with their widths, the longest first. A page asks for them once per piece of text. */
+const fontWidths = new WeakMap<PdfCommonFont, { spaceUnits: number | undefined; mappings: Array<[string, number]> }>()
+
+function widthsOfFont(font: PdfCommonFont) {
+  let known = fontWidths.get(font)
+  if (known) return known
+  const unicodeMap = font.toUnicode?._map || {}
   const mappedWidths = new Map<string, number>()
   for (const rawKey of Object.keys(unicodeMap)) {
     const cid = Number(rawKey)
     const unicode = unicodeMap[cid]
-    const width = Number(widths[cid] ?? font?.defaultWidth)
+    const width = Number(font.widths?.[cid] ?? font.defaultWidth)
     if (unicode && Number.isFinite(width) && width > 0 && !mappedWidths.has(unicode)) mappedWidths.set(unicode, width)
   }
-  const spaceUnits = mappedWidths.get(' ')
+  known = { spaceUnits: mappedWidths.get(' '), mappings: [...mappedWidths.entries()].sort((a, b) => b[0].length - a[0].length) }
+  fontWidths.set(font, known)
+  return known
+}
+
+function sourcePdfSpaceWidth(font: PdfCommonFont | undefined, text: string, itemWidth: number, fontSize: number, scaleX: number) {
+  if (!font?.toUnicode?._map || !font.widths || !text.includes(' ') || itemWidth <= 0 || fontSize <= 0) return undefined
+  const { spaceUnits, mappings } = widthsOfFont(font)
   if (!spaceUnits) return undefined
-  const mappings = [...mappedWidths.entries()].sort((a, b) => b[0].length - a[0].length)
   let sourceUnits = 0
   for (let offset = 0; offset < text.length;) {
     const match = mappings.find(([unicode]) => text.startsWith(unicode, offset))
@@ -788,6 +798,8 @@ export const PdfPage = memo(function PdfPage({
     textLayerPageRef.current = null
 
     async function renderText() {
+      await scrollingSlow()
+      if (cancelled) return
       const content = await getPageTextContent(currentPage)
       let originalTextPaint: (font: string, text: string) => { color?: number[]; invisible: boolean } = () => ({ invisible: false })
       try {

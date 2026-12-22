@@ -39,7 +39,7 @@ function modules() {
     const types = loadModule(path.join(OCR_DIR, 'types.ts'), {})
     const classifier = loadModule(path.join(OCR_DIR, 'pageClassifier.ts'), {
       '../../../electron/text-appearance.mjs': textAppearance,
-      '../pdf': { getPageTextContent: (page) => page.getTextContent(), pdfjs },
+      '../pdf': { getPageTextContent: (page) => page.getTextContent(), drawnOperatorList: (page) => page.getOperatorList(), pdfjs },
       './types': types,
     })
     const cache = loadModule(path.join(OCR_DIR, 'ocrCache.ts'), {})
