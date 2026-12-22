@@ -1,11 +1,14 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react'
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist'
-import { Check, Crop, ExternalLink, GripHorizontal, LoaderCircle, X } from 'lucide-react'
+import { Check, Crop, ExternalLink, GripHorizontal, LoaderCircle, MessageSquareText, Trash2, X } from 'lucide-react'
 import type {
   ActiveSearchMatch,
+  CommentChange,
   DetectedPageObject,
   DisplayRotation,
+  InkPoint,
+  MarkupOverlay,
   PageObjectEdit,
   PageTextEdit,
   PdfFormValue,
@@ -41,6 +44,8 @@ import {
 } from '../lib/ocr/scanEdit'
 import { resizeTextEditRect } from '../lib/editClipboard'
 import { textBackground } from '../lib/textBackground'
+import { COMMENT_COLORS, isCommentAnnotation, overlayBounds, unionRects } from '../lib/comments'
+import { measureLabel } from '../lib/measure'
 import { findTextLayerSearchRects } from '../lib/search'
 import {
   caretOffsetAtPoint,
@@ -140,8 +145,14 @@ interface PdfPageProps {
   onObjectRegionSelected: () => void
   /** Gives the viewer this page's part of a text selection (which can cover several pages). */
   registerSelectionReader: (reader: SelectionReader | null) => void
-  onInk: (points: Array<{ x: number; y: number }>) => void
-  onRectangle: (rect: PdfRect) => void
+  /** A finished stroke, or the corners of a measurement. */
+  onInk: (points: Array<{ x: number; y: number }>, displayRotation: DisplayRotation) => void
+  /** A dragged area: a rectangle, a redaction mark or a link, by the active tool. */
+  onRectangle: (rect: PdfRect, displayRotation: DisplayRotation) => void
+  selectedComment: string | null
+  onSelectComment: (id: string | null) => void
+  onCommentAction: (id: string, action: CommentChange | { action: 'open' } | { action: 'link'; url?: string; targetPage?: number }) => void
+  onCommentGeometry: (id: string, geometry: { rect?: PdfRect; points?: InkPoint[] }) => void
   onCrop: (rect: PdfRect) => void
   onPlaceSignature: (point: { x: number; y: number }, displayRotation: DisplayRotation) => void
   onNavigate: (pageIndex: number) => void
@@ -156,7 +167,50 @@ interface PdfPageProps {
   onScanEditPrepared?: (key: string, result: ScanPreparation) => void
 }
 
+/** Tools that drag out an area. */
+const AREA_TOOLS: ToolMode[] = ['rectangle', 'redact', 'link']
+const MEASURE_TOOLS: ToolMode[] = ['measureDistance', 'measureArea']
+/** Tools a click with selects a comment or a mark, instead of adding something. */
+const COMMENT_SELECT_TOOLS: ToolMode[] = ['select', 'hand', 'highlight', 'underline', 'strikeout', 'draw', 'rectangle', 'redact', 'redactText']
+const MOVABLE = ['note', 'stamp', 'ink', 'measure', 'redact']
+
 const RESIZE_HANDLES: ResizeHandle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']
+
+function NoteIcon({ color }: { color: string }) {
+  return (
+    <svg viewBox="0 0 20 20" width="100%" height="100%" aria-hidden="true">
+      <path d="M2 2h16v12.5h-7.5L6 18.5v-4H2z" fill={color} stroke="#262626" strokeLinejoin="round" />
+      <path d="M5 5.5h10M5 8.5h10M5 11.5h6" stroke="#262626" fill="none" />
+    </svg>
+  )
+}
+
+function StampDrawing({ label, color, opacity, width, height, turn }: { label: string; color: string; opacity: number; width: number; height: number; turn: number }) {
+  const border = Math.max(1, height * 0.06)
+  return (
+    <svg viewBox={`0 0 ${width} ${height}`} aria-hidden="true" style={{ position: 'absolute', left: '50%', top: '50%', width, height, opacity, transform: `translate(-50%, -50%) rotate(${turn}deg)` }}>
+      <rect x={border} y={border} width={Math.max(0, width - border * 2)} height={Math.max(0, height - border * 2)} fill="none" stroke={color} strokeWidth={border} strokeLinejoin="round" />
+      <text x={width / 2} y={height / 2} fill={color} textAnchor="middle" dominantBaseline="central" fontFamily="Helvetica, Arial, sans-serif" fontWeight={700} fontSize={Math.min(height * 0.52, (width - border * 6) / Math.max(1, label.length * 0.7))}>{label}</text>
+    </svg>
+  )
+}
+
+function MeasureDrawing({ points, area, label, color, width, height, zoom, draft }: { points: InkPoint[]; area: boolean; label: string; color: string; width: number; height: number; zoom: number; draft?: boolean }) {
+  const center = area
+    ? { x: points.reduce((sum, point) => sum + point.x, 0) / points.length, y: points.reduce((sum, point) => sum + point.y, 0) / points.length }
+    : { x: (points[0].x + points[1].x) / 2, y: (points[0].y + points[1].y) / 2 }
+  const path = points.map((point) => `${point.x},${point.y}`).join(' ')
+  const size = 9 * zoom
+  const labelWidth = label.length * size * 0.54 + 6 * zoom
+  const angle = area ? 0 : Math.atan2(points[1].y - points[0].y, points[1].x - points[0].x) + Math.PI / 2
+  return (
+    <svg className="measure-overlay" viewBox={`0 0 ${width} ${height}`} aria-hidden="true">
+      {area && !draft ? <polygon points={path} fill="none" stroke={color} strokeWidth={zoom} /> : <polyline points={path} fill="none" stroke={color} strokeWidth={zoom} strokeDasharray={draft && area ? '5 3' : undefined} />}
+      {!area && points.map((point, index) => <line key={index} x1={point.x - Math.cos(angle) * 4 * zoom} y1={point.y - Math.sin(angle) * 4 * zoom} x2={point.x + Math.cos(angle) * 4 * zoom} y2={point.y + Math.sin(angle) * 4 * zoom} stroke={color} strokeWidth={zoom} />)}
+      {label && <><rect x={center.x - labelWidth / 2} y={center.y - size * 0.75} width={labelWidth} height={size * 1.5} fill="#fff" /><text x={center.x} y={center.y} fill={color} textAnchor="middle" dominantBaseline="central" fontFamily="Helvetica, Arial, sans-serif" fontSize={size}>{label}</text></>}
+    </svg>
+  )
+}
 
 let textMeasurementCanvas: HTMLCanvasElement | null = null
 
@@ -186,6 +240,20 @@ function cssColorToPdf(color: string): [number, number, number] {
   const channels = color.match(/[\d.]+/g)?.slice(0, 3).map(Number)
   if (!channels || channels.length < 3 || channels.some((value) => !Number.isFinite(value))) return [1, 1, 1]
   return channels.map((value) => clamp(value / 255, 0, 1)) as [number, number, number]
+}
+
+/** The areas an annotation of the file covers: each marked line, or its rectangle. */
+function annotationAreas(annotation: { rect: number[]; quadPoints?: ArrayLike<number> | null }): PdfRect[] {
+  const quads: PdfRect[] = []
+  const points = annotation.quadPoints
+  for (let at = 0; points && at + 7 < points.length; at += 8) {
+    const xs = [0, 2, 4, 6].map((offset) => points[at + offset])
+    const ys = [1, 3, 5, 7].map((offset) => points[at + offset])
+    quads.push({ x: Math.min(...xs), y: Math.min(...ys), width: Math.max(...xs) - Math.min(...xs), height: Math.max(...ys) - Math.min(...ys) })
+  }
+  if (quads.length) return quads
+  const [a, b, c, d] = annotation.rect
+  return [{ x: Math.min(a, c), y: Math.min(b, d), width: Math.abs(c - a), height: Math.abs(d - b) }]
 }
 
 function sameRect(a?: PdfRect, b?: PdfRect) {
@@ -414,6 +482,7 @@ export const PdfPage = memo(function PdfPage({
   onPageReady, onRequestTextEdit, onTextEditChange, onCommitTextEdit, onCancelTextEdit,
   onRequestObjectEdit, onObjectEditChange, onCommitObjectEdit, onCancelObjectEdit,
   onObjectRegionSelected, registerSelectionReader, onCrop, onPlaceSignature, onNavigate, onFormChange,
+  selectedComment, onSelectComment, onCommentAction, onCommentGeometry,
   onInk, onRectangle, onRequestOcrOffer, pendingEditAt, onPendingEditAtHandled, onScanEditPrepared,
 }: PdfPageProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -431,6 +500,11 @@ export const PdfPage = memo(function PdfPage({
   const [canvasReadyViewport, setCanvasReadyViewport] = useState<ReturnType<PDFPageProxy['getViewport']> | null>(null)
   const [renderError, setRenderError] = useState('')
   const [annotations, setAnnotations] = useState<any[]>([])
+  // Corners of the measurement being drawn, and where the pointer is, on screen.
+  const [measurePoints, setMeasurePoints] = useState<InkPoint[]>([])
+  const [measureCursor, setMeasureCursor] = useState<InkPoint | null>(null)
+  const commentGestureRef = useRef<{ mode: 'move' | 'resize'; start: InkPoint } | null>(null)
+  const [commentGesture, setCommentGesture] = useState<{ mode: 'move' | 'resize'; dx: number; dy: number } | null>(null)
   const [imageCandidates, setImageCandidates] = useState<DetectedPageObject[]>([])
   // What the page holds (scan, recognised scan, native text…), for Edit mode.
   const [scanState, setScanState] = useState<{ page: PDFPageProxy; state: PageScanState | null } | null>(null)
@@ -449,7 +523,8 @@ export const PdfPage = memo(function PdfPage({
     if (tool !== 'crop') { setCropDraft(null); setCropOrigin(null) }
     // The same for a half-drawn stroke, rectangle or artwork region when its tool is left mid-drag.
     if (tool !== 'draw') setInkDraft((points) => (points.length ? [] : points))
-    if (tool !== 'rectangle') { setShapeDraft(null); setShapeOrigin(null) }
+    if (!AREA_TOOLS.includes(tool)) { setShapeDraft(null); setShapeOrigin(null) }
+    if (!MEASURE_TOOLS.includes(tool)) setMeasurePoints((points) => (points.length ? [] : points))
     if (tool !== 'edit') { setRegionDraft(null); setRegionOrigin(null) }
   }, [tool])
   useEffect(() => {
@@ -1516,10 +1591,45 @@ export const PdfPage = memo(function PdfPage({
     if (edit) onRequestTextEdit(edit)
   }
 
+  /** The comment or redaction mark under a point of the screen, the topmost first. */
+  function commentAt(clientX: number, clientY: number): string | null {
+    const point = localPoint(clientX, clientY)
+    if (!point || !viewport) return null
+    const within = (rect: PdfRect, margin = 2) => {
+      const box = pdfRectToViewport(viewport, rect)
+      return point.x >= box.left - margin && point.x <= box.left + box.width + margin && point.y >= box.top - margin && point.y <= box.top + box.height + margin
+    }
+    for (let index = pageOverlays.length - 1; index >= 0; index -= 1) {
+      const overlay = pageOverlays[index]
+      if (overlay.type === 'text' || overlay.type === 'object') continue
+      if (overlay.type === 'ink') {
+        if (overlay.points.some((item) => {
+          const [x, y] = viewport.convertToViewportPoint(item.x, item.y)
+          return Math.hypot(x - point.x, y - point.y) < 8
+        })) return overlay.id
+        continue
+      }
+      const areas = 'quads' in overlay && overlay.quads?.length ? overlay.quads : [overlayBounds(overlay)]
+      if (areas.some((area) => within(area, overlay.type === 'measure' ? 6 : 2))) return overlay.id
+    }
+    for (let index = annotations.length - 1; index >= 0; index -= 1) {
+      const annotation = annotations[index]
+      if (!isCommentAnnotation(annotation) || !annotation.rect) continue
+      if (annotationAreas(annotation).some((area) => within(area))) return annotation.id
+    }
+    return null
+  }
+
   function handleClick(event: React.MouseEvent) {
     const press = offerPressRef.current
     offerPressRef.current = null
     if ((event.target as HTMLElement).closest('[data-edit-ui="true"]')) return
+    if (COMMENT_SELECT_TOOLS.includes(tool) && !(event.target as HTMLElement).closest('button, input, textarea, select, a')) {
+      const selection = window.getSelection()
+      const id = !selection || selection.isCollapsed ? commentAt(event.clientX, event.clientY) : null
+      if (id !== selectedComment && (id || selectedComment)) onSelectComment(id)
+      if (id) return
+    }
     if (tool === 'edit') {
       const span = (event.target as HTMLElement).closest<HTMLSpanElement>('[data-text-item="true"]')
       if (span) {
@@ -1543,8 +1653,8 @@ export const PdfPage = memo(function PdfPage({
     // Markup tools operate on a real DOM Range (ContinuousPdfViewer). A click with
     // no range intentionally does nothing; a PDF.js text item may represent a
     // complete line and must never be mistaken for a focused selection.
-    if (tool === 'highlight' || tool === 'underline' || tool === 'strikeout') return
-    if (tool === 'sign') {
+    if (tool === 'highlight' || tool === 'underline' || tool === 'strikeout' || tool === 'redactText') return
+    if (tool === 'sign' || tool === 'note' || tool === 'stamp') {
       if (!viewport || (event.target as HTMLElement).closest('button, input, textarea, select')) return
       const point = localPoint(event.clientX, event.clientY)
       if (!point) return
@@ -1607,6 +1717,133 @@ export const PdfPage = memo(function PdfPage({
     return () => registerSelectionReader(null)
   }, [viewport, displayRotation, registerSelectionReader])
 
+  /** Where a measurement point lands: on the page, and with Shift along the nearest 45 degree line. */
+  function measuredPoint(event: ReactPointerEvent<HTMLElement>): InkPoint | null {
+    const point = localPoint(event.clientX, event.clientY)
+    const previous = measurePoints.at(-1)
+    if (!point || !event.shiftKey || !previous) return point
+    const step = Math.PI / 4
+    const angle = Math.round(Math.atan2(point.y - previous.y, point.x - previous.x) / step) * step
+    const length = Math.hypot(point.x - previous.x, point.y - previous.y)
+    return { x: previous.x + Math.cos(angle) * length, y: previous.y + Math.sin(angle) * length }
+  }
+
+  function toPdfPoints(points: InkPoint[]) {
+    return points.map((point) => {
+      const [x, y] = viewport!.convertToPdfPoint(point.x, point.y)
+      return { x, y }
+    })
+  }
+
+  function finishMeasure(points: InkPoint[]) {
+    setMeasurePoints([])
+    setMeasureCursor(null)
+    if (viewport && points.length > (tool === 'measureArea' ? 2 : 1)) onInk(toPdfPoints(points), displayRotation)
+  }
+
+  const finishMeasureRef = useRef(finishMeasure)
+  finishMeasureRef.current = finishMeasure
+  useEffect(() => {
+    if (!measurePoints.length) return
+    const listener = (event: KeyboardEvent) => {
+      if (event.key !== 'Enter' && event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      if (event.key === 'Enter') finishMeasureRef.current(measurePoints)
+      else { setMeasurePoints([]); setMeasureCursor(null) }
+    }
+    window.addEventListener('keydown', listener, true)
+    return () => window.removeEventListener('keydown', listener, true)
+  }, [measurePoints])
+
+  function startCommentGesture(event: ReactPointerEvent<HTMLElement>, mode: 'move' | 'resize') {
+    if (event.button !== 0) return
+    event.preventDefault()
+    event.stopPropagation()
+    event.currentTarget.setPointerCapture(event.pointerId)
+    commentGestureRef.current = { mode, start: { x: event.clientX, y: event.clientY } }
+  }
+
+  function updateCommentGesture(event: ReactPointerEvent<HTMLElement>) {
+    const gesture = commentGestureRef.current
+    if (!gesture) return
+    event.stopPropagation()
+    setCommentGesture({ mode: gesture.mode, dx: event.clientX - gesture.start.x, dy: event.clientY - gesture.start.y })
+  }
+
+  function endCommentGesture(event: ReactPointerEvent<HTMLElement>) {
+    const gesture = commentGestureRef.current
+    if (!gesture || !viewport) return
+    event.stopPropagation()
+    commentGestureRef.current = null
+    setCommentGesture(null)
+    const [dx, dy] = [event.clientX - gesture.start.x, event.clientY - gesture.start.y]
+    const overlay = pageOverlays.find((item) => item.id === selectedComment)
+    if (!overlay || Math.hypot(dx, dy) < 2) return
+    if (overlay.type === 'ink' || overlay.type === 'measure') {
+      onCommentGeometry(overlay.id, { points: toPdfPoints(overlay.points.map((point) => {
+        const [x, y] = viewport.convertToViewportPoint(point.x, point.y)
+        return { x: x + dx, y: y + dy }
+      })) })
+      return
+    }
+    const box = pdfRectToViewport(viewport, overlayBounds(overlay))
+    const moved = gesture.mode === 'move'
+      ? { left: clamp(box.left + dx, 0, viewport.width - box.width), top: clamp(box.top + dy, 0, viewport.height - box.height), width: box.width, height: box.height }
+      : { ...box, width: clamp(box.width + dx, 12, viewport.width - box.left), height: clamp(box.height + dy, 12, viewport.height - box.top) }
+    onCommentGeometry(overlay.id, { rect: viewportRectToPdf(viewport, { left: moved.left, top: moved.top, right: moved.left + moved.width, bottom: moved.top + moved.height }) })
+  }
+
+  /** Outline and quick actions of the comment, or redaction mark, selected on this page. */
+  function renderSelectedComment() {
+    if (!selectedComment || !viewport) return null
+    const overlay = pageOverlays.find((item) => item.id === selectedComment)
+    const annotation = overlay ? null : annotations.find((item) => item.id === selectedComment)
+    if (!overlay && !annotation?.rect) return null
+    const box = pdfRectToViewport(viewport, overlay ? overlayBounds(overlay) : unionRects(annotationAreas(annotation)))
+    const movable = Boolean(overlay && (MOVABLE.includes(overlay.type) || (overlay.type === 'markup' && overlay.style === 'rectangle')))
+    const resizable = Boolean(overlay && movable && overlay.type !== 'note' && overlay.type !== 'ink' && overlay.type !== 'measure')
+    const mark = overlay?.type === 'redact'
+    const recolorable = !mark && (overlay ? true : ['Text', 'Highlight', 'Underline', 'StrikeOut', 'Square', 'Ink'].includes(annotation.subtype))
+    const drag = commentGesture
+    const frame = {
+      left: box.left - 3 + (drag?.mode === 'move' ? drag.dx : 0),
+      top: box.top - 3 + (drag?.mode === 'move' ? drag.dy : 0),
+      width: Math.max(8, box.width + 6 + (drag?.mode === 'resize' ? drag.dx : 0)),
+      height: Math.max(8, box.height + 6 + (drag?.mode === 'resize' ? drag.dy : 0)),
+    }
+    const below = frame.top < 44
+    return (
+      <div className="comment-frame-layer" data-edit-ui="true">
+        <div
+          className={cx('comment-frame', movable && 'is-movable')}
+          style={frame}
+          onPointerDown={movable ? (event) => startCommentGesture(event, 'move') : undefined}
+          onPointerMove={updateCommentGesture}
+          onPointerUp={endCommentGesture}
+          onDoubleClick={() => { if (!mark) onCommentAction(selectedComment, { action: 'open' }) }}
+        >
+          {resizable && <span className="comment-resize" role="presentation" onPointerDown={(event) => startCommentGesture(event, 'resize')} />}
+        </div>
+        {!drag && (
+          <div
+            className="comment-bar"
+            role="toolbar"
+            aria-label={mark ? 'Redaction mark' : 'Selected comment'}
+            style={{ left: clamp(frame.left, 0, Math.max(0, viewport.width - 190)), top: below ? frame.top + frame.height + 6 : frame.top - 38 }}
+            onPointerDown={(event) => event.stopPropagation()}
+          >
+            {recolorable && COMMENT_COLORS.map((color) => (
+              <button key={color.name} type="button" className="comment-swatch" title={color.name} aria-label={`Colour ${color.name}`} style={{ background: colorCss(color.value) }} onClick={() => onCommentAction(selectedComment, { action: 'color', color: color.value })} />
+            ))}
+            {!mark && <button type="button" className="comment-bar-button" title="Open comment" aria-label="Open comment" onClick={() => onCommentAction(selectedComment, { action: 'open' })}><MessageSquareText size={15} /></button>}
+            <button type="button" className="comment-bar-button" title="Delete (Del)" aria-label={mark ? 'Delete redaction mark' : 'Delete comment'} onClick={() => onCommentAction(selectedComment, { action: 'delete' })}><Trash2 size={15} /></button>
+          </div>
+        )}
+      </div>
+    )
+  }
+
   function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     offerPressRef.current = null
     imageRequestRef.current += 1
@@ -1637,7 +1874,27 @@ export const PdfPage = memo(function PdfPage({
       setInkDraft([point])
       return
     }
-    if (tool === 'rectangle') {
+    if (MEASURE_TOOLS.includes(tool)) {
+      const point = measuredPoint(event)
+      if (!point || event.button !== 0) return
+      event.preventDefault()
+      if (tool === 'measureDistance') {
+        if (measurePoints.length) finishMeasure([measurePoints[0], point])
+        else {
+          event.currentTarget.setPointerCapture(event.pointerId)
+          setMeasurePoints([point])
+          setMeasureCursor(point)
+        }
+        return
+      }
+      const [first] = measurePoints
+      // The area closes on a double click or on its first corner.
+      if (measurePoints.length > 2 && (event.detail > 1 || Math.hypot(point.x - first.x, point.y - first.y) < 9)) finishMeasure(measurePoints)
+      else if (event.detail < 2) setMeasurePoints([...measurePoints, point])
+      setMeasureCursor(point)
+      return
+    }
+    if (AREA_TOOLS.includes(tool)) {
       const point = localPoint(event.clientX, event.clientY)
       if (!point) return
       event.currentTarget.setPointerCapture(event.pointerId)
@@ -1674,7 +1931,11 @@ export const PdfPage = memo(function PdfPage({
       }
       return
     }
-    if (tool === 'rectangle' && shapeOrigin) {
+    if (MEASURE_TOOLS.includes(tool)) {
+      if (measurePoints.length) setMeasureCursor(measuredPoint(event))
+      return
+    }
+    if (shapeOrigin) {
       const point = localPoint(event.clientX, event.clientY)
       if (!point) return
       setShapeDraft({
@@ -1732,10 +1993,17 @@ export const PdfPage = memo(function PdfPage({
       onInk(points.map((point) => {
         const [x, y] = viewport.convertToPdfPoint(point.x, point.y)
         return { x, y }
-      }))
+      }), displayRotation)
       return
     }
-    if (tool === 'rectangle' && shapeOrigin) {
+    if (tool === 'measureDistance' && measurePoints.length === 1) {
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
+      const point = measuredPoint(event)
+      // A drag measures at once; a click waits for the second one.
+      if (point && Math.hypot(point.x - measurePoints[0].x, point.y - measurePoints[0].y) > 5) finishMeasure([measurePoints[0], point])
+      return
+    }
+    if (shapeOrigin) {
       if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
       const draft = shapeDraft
       setShapeOrigin(null)
@@ -1746,7 +2014,7 @@ export const PdfPage = memo(function PdfPage({
         top: draft.top,
         right: draft.left + draft.width,
         bottom: draft.top + draft.height,
-      }))
+      }), displayRotation)
       return
     }
     if (tool !== 'crop' || !cropOrigin) return
@@ -1849,7 +2117,9 @@ export const PdfPage = memo(function PdfPage({
   }
 
   async function followAnnotation(annotation: any) {
+    const editing = tool === 'link'
     if (annotation.url) {
+      if (editing) { onCommentAction(annotation.id, { action: 'link', url: annotation.url }); return }
       await window.simple.openExternal(annotation.url)
       return
     }
@@ -1858,7 +2128,8 @@ export const PdfPage = memo(function PdfPage({
       const destination = typeof annotation.dest === 'string' ? await pdf.getDestination(annotation.dest) : annotation.dest
       if (!destination?.[0]) return
       const target = typeof destination[0] === 'object' ? await pdf.getPageIndex(destination[0]) : Number(destination[0])
-      if (Number.isInteger(target)) onNavigate(target)
+      if (Number.isInteger(target) && editing) onCommentAction(annotation.id, { action: 'link', targetPage: target })
+      else if (Number.isInteger(target)) onNavigate(target)
     } catch {
       // Ignore malformed destinations.
     }
@@ -2053,6 +2324,34 @@ export const PdfPage = memo(function PdfPage({
     if (!cover) return null
     return <span key={key} aria-hidden="true" style={{ position: 'absolute', ...pdfRectToViewport(viewport, cover), zIndex, pointerEvents: 'none', background: colorCss(paper ?? [1, 1, 1]) }} />
   }
+  const renderTextLine = (key: string, overlay: MarkupOverlay, box: ViewerRect) => {
+    // Keep the bar under (or through) the marked text as it was seen
+    // when created, even after the page is rotated on screen.
+    const relativeRotation = ((((overlay.displayRotation || 0) - displayRotation) % 360) + 360) % 360
+    const barThickness = Math.max(1, overlay.thickness * zoom)
+    const barStyle: CSSProperties = relativeRotation % 180
+      ? {
+          background: colorCss(overlay.color),
+          width: barThickness,
+          height: '100%',
+          top: 0,
+          ...(overlay.style === 'strikeout'
+            ? { left: '50%', transform: 'translateX(-50%)' }
+            : relativeRotation === 90
+              ? { left: 'auto', right: 1 }
+              : { left: 1 }),
+        }
+      : {
+          background: colorCss(overlay.color),
+          height: barThickness,
+          ...(relativeRotation === 180 && overlay.style === 'underline' ? { top: 1, bottom: 'auto' } : {}),
+        }
+    return (
+      <div key={key} className={`text-markup-overlay markup-${overlay.style}`} style={{ ...box, opacity: overlay.opacity }} title={overlay.comment || (overlay.style === 'underline' ? 'Underline' : 'Strikethrough')}>
+        <span style={barStyle} />
+      </div>
+    )
+  }
   const activeScan = activeText?.scan
   const rememberedTextVisual = textVisualStyleRef.current
   const activeTextVisual = activeText
@@ -2140,40 +2439,32 @@ export const PdfPage = memo(function PdfPage({
                 </svg>
               )
             }
+            if (overlay.type === 'measure') return <MeasureDrawing key={overlay.id} points={overlay.points.map((point) => { const [x, y] = viewport.convertToViewportPoint(point.x, point.y); return { x, y } })} area={overlay.mode === 'area'} label={overlay.label} color={colorCss(overlay.color)} width={viewport.width} height={viewport.height} zoom={zoom} />
             const box = pdfRectToViewport(viewport, overlay.rect)
             if (overlay.type === 'highlight') {
-              return <div key={overlay.id} className="highlight-overlay" style={box} title="Saved highlight" />
+              return (
+                <div key={overlay.id} title={overlay.comment || 'Highlight'}>
+                  {(overlay.quads?.length ? overlay.quads : [overlay.rect]).map((line, index) => (
+                    <span key={index} className="highlight-overlay" style={{ ...pdfRectToViewport(viewport, line), backgroundColor: colorCss(overlay.color), opacity: overlay.opacity }} />
+                  ))}
+                </div>
+              )
             }
+            if (overlay.type === 'redact') return <div key={overlay.id} className="redact-mark" style={box} title="Marked for redaction" />
+            if (overlay.type === 'note') {
+              return <div key={overlay.id} className="note-overlay" style={{ left: box.left, top: box.top, width: 20 * zoom, height: 20 * zoom }} title={overlay.comment || 'Note'}><NoteIcon color={colorCss(overlay.color)} /></div>
+            }
+            if (overlay.type === 'stamp') {
+              const turn = (((displayRotation - (overlay.displayRotation || 0)) % 360) + 360) % 360
+              const sideways = turn % 180 === 90
+              return <div key={overlay.id} className="stamp-overlay" style={box} title={overlay.comment || overlay.label}><StampDrawing label={overlay.label} color={colorCss(overlay.color)} opacity={overlay.opacity} width={sideways ? box.height : box.width} height={sideways ? box.width : box.height} turn={turn} /></div>
+            }
+            if (overlay.type === 'markup' && overlay.style !== 'rectangle' && overlay.quads && overlay.quads.length > 1) return overlay.quads.map((line, index) => renderTextLine(`${overlay.id}:${index}`, overlay, pdfRectToViewport(viewport, line)))
             if (overlay.type === 'markup') {
               if (overlay.style === 'rectangle') {
                 return <div key={overlay.id} className="rectangle-overlay" style={{ ...box, borderColor: colorCss(overlay.color), borderWidth: overlay.thickness * zoom, opacity: overlay.opacity }} title="Saved rectangle" />
               }
-              // Keep the bar under (or through) the marked text as it was seen
-              // when created, even after the page is rotated on screen.
-              const relativeRotation = ((((overlay.displayRotation || 0) - displayRotation) % 360) + 360) % 360
-              const barThickness = Math.max(1, overlay.thickness * zoom)
-              const barStyle: CSSProperties = relativeRotation % 180
-                ? {
-                    background: colorCss(overlay.color),
-                    width: barThickness,
-                    height: '100%',
-                    top: 0,
-                    ...(overlay.style === 'strikeout'
-                      ? { left: '50%', transform: 'translateX(-50%)' }
-                      : relativeRotation === 90
-                        ? { left: 'auto', right: 1 }
-                        : { left: 1 }),
-                  }
-                : {
-                    background: colorCss(overlay.color),
-                    height: barThickness,
-                    ...(relativeRotation === 180 && overlay.style === 'underline' ? { top: 1, bottom: 'auto' } : {}),
-                  }
-              return (
-                <div key={overlay.id} className={`text-markup-overlay markup-${overlay.style}`} style={{ ...box, opacity: overlay.opacity }} title={overlay.style === 'underline' ? 'Saved underline' : 'Saved strikeout'}>
-                  <span style={barStyle} />
-                </div>
-              )
+              return renderTextLine(overlay.id, overlay, box)
             }
             if (overlay.type === 'object') {
               if (activeObject?.overlayId === overlay.id) return null
@@ -2323,6 +2614,13 @@ export const PdfPage = memo(function PdfPage({
             )
           })}
         </div>
+
+        {measurePoints.length > 0 && measureCursor && (() => {
+          const points = [...measurePoints, measureCursor]
+          const area = tool === 'measureArea'
+          return <MeasureDrawing points={points} area={area} draft label={area && points.length < 3 ? '' : measureLabel(toPdfPoints(points), area ? 'area' : 'distance')} color="rgb(26, 89, 191)" width={viewport.width} height={viewport.height} zoom={1.2} />
+        })()}
+        {renderSelectedComment()}
 
         {tool === 'edit' && !selectingObjectRegion && selectableImageCandidates.map((candidate) => {
           if (activeObject?.candidateId === candidate.id) return null

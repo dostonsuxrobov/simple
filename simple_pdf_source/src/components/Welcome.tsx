@@ -24,9 +24,8 @@ export function Welcome({ recentFiles, isDragging, onOpen, onOpenRecent, onRemov
       onDragLeave={onDragLeave}
     >
       <section className="welcome-hero">
-        <div className="welcome-kicker"><ShieldCheck size={14} /> Private by design · files stay on this device</div>
-        <h1>Read, arrange, and refine PDFs.</h1>
-        <p>A focused PDF workspace with the tools you use every day—and none of the clutter.</p>
+        <h1>Open a PDF to start</h1>
+        <p>Read, edit, comment, sign, redact and organize pages. Files stay on this device.</p>
         <div className={`drop-card ${isDragging ? 'is-dragging' : ''}`}>
           <div className="drop-icon"><FolderOpen size={24} strokeWidth={1.6} /></div>
           <strong>{isDragging ? 'Drop to open this file' : 'Open a document'}</strong>
@@ -43,7 +42,6 @@ export function Welcome({ recentFiles, isDragging, onOpen, onOpenRecent, onRemov
       <aside className="recent-panel">
         <div className="section-heading">
           <div>
-            <span className="eyebrow">Your workspace</span>
             <h2>Recent files</h2>
           </div>
         </div>

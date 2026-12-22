@@ -2,7 +2,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'rea
 import type { DragEvent as ReactDragEvent, MouseEvent as ReactMouseEvent, RefObject } from 'react'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import { GripVertical } from 'lucide-react'
-import type { ActiveSearchMatch, DisplayRotation, PageMarkupSelection, PageObjectEdit, PageTextEdit, PdfOverlay, PdfRect, TextMarkupStyle, ToolMode } from '../types'
+import type { ActiveSearchMatch, CommentChange, DisplayRotation, InkPoint, PageMarkupSelection, PageObjectEdit, PageTextEdit, PdfOverlay, PdfRect, TextMarkupStyle, ToolMode } from '../types'
 import { isImportableTransferFile, pageDropEdge, pageDropInsertIndex, type PageDropEdge } from '../lib/pageTransfer'
 import {
   collectSelectedPdfText,
@@ -50,8 +50,14 @@ interface ContinuousPdfViewerProps {
   onCancelObjectEdit: () => void
   onObjectRegionSelected: () => void
   onTextMarkup: (style: TextMarkupStyle, pages: PageMarkupSelection[]) => void
-  onInk: (pageIndex: number, points: Array<{ x: number; y: number }>) => void
-  onRectangle: (pageIndex: number, rect: PdfRect) => void
+  onInk: (pageIndex: number, points: Array<{ x: number; y: number }>, displayRotation: DisplayRotation) => void
+  onRectangle: (pageIndex: number, rect: PdfRect, displayRotation: DisplayRotation) => void
+  selectedComment: { pageIndex: number; id: string } | null
+  onSelectComment: (pageIndex: number, id: string | null) => void
+  onCommentAction: (pageIndex: number, id: string, action: CommentChange | { action: 'open' } | { action: 'link'; url?: string; targetPage?: number }) => void
+  onCommentGeometry: (id: string, geometry: { rect?: PdfRect; points?: InkPoint[] }) => void
+  /** One picture was dropped onto the middle of a page; `at` is the place on the page, from 0 to 1. */
+  onPlaceImageAt: (file: File, pageIndex: number, at: { x: number; y: number }) => void
   onCrop: (pageIndex: number, rect: PdfRect) => void
   onPlaceSignature: (pageIndex: number, point: { x: number; y: number }, displayRotation: DisplayRotation) => void
   onNavigate: (pageIndex: number) => void
@@ -66,7 +72,7 @@ interface ContinuousPdfViewerProps {
 }
 
 const PAGE_VERTICAL_CHROME = 40
-const TEXT_MARKUP_TOOLS: ToolMode[] = ['highlight', 'underline', 'strikeout']
+const TEXT_MARKUP_TOOLS: ToolMode[] = ['highlight', 'underline', 'strikeout', 'redactText']
 const POINTER_TEXT_TOOLS: ToolMode[] = ['select', 'edit', ...TEXT_MARKUP_TOOLS]
 // An idle selection keeps the pages between its ends mounted (unmounting
 // nodes inside a live Range makes Chromium repaint it elsewhere), but only up
@@ -88,16 +94,24 @@ interface PageScopedHandlers {
   onDragStart: (event: ReactDragEvent<HTMLButtonElement>) => void
   onPageReady: (size: PageSize) => void
   registerSelectionReader: (reader: SelectionReader | null) => void
-  onInk: (points: Array<{ x: number; y: number }>) => void
-  onRectangle: (rect: PdfRect) => void
+  onInk: (points: Array<{ x: number; y: number }>, displayRotation: DisplayRotation) => void
+  onRectangle: (rect: PdfRect, displayRotation: DisplayRotation) => void
+  onSelectComment: (id: string | null) => void
+  onCommentAction: (id: string, action: CommentChange | { action: 'open' } | { action: 'link'; url?: string; targetPage?: number }) => void
   onCrop: (rect: PdfRect) => void
   onPlaceSignature: (point: { x: number; y: number }, displayRotation: DisplayRotation) => void
 }
 
 type SharedHandlers = Pick<ContinuousPdfViewerProps,
   'onRequestTextEdit' | 'onTextEditChange' | 'onCommitTextEdit' | 'onCancelTextEdit' | 'onRequestObjectEdit' | 'onObjectEditChange'
-  | 'onCommitObjectEdit' | 'onCancelObjectEdit' | 'onObjectRegionSelected' | 'onNavigate' | 'onFormChange'>
+  | 'onCommitObjectEdit' | 'onCancelObjectEdit' | 'onObjectRegionSelected' | 'onNavigate' | 'onFormChange' | 'onCommentGeometry'>
   & Required<Pick<ContinuousPdfViewerProps, 'onRequestOcrOffer' | 'onPendingEditAtHandled' | 'onScanEditPrepared'>>
+
+/** A picture dropped here lands on the page; nearer to its top or bottom edge it becomes a page of its own. */
+function isMiddleOfPage(clientY: number, bounds: DOMRect) {
+  const share = (clientY - bounds.top) / Math.max(1, bounds.height)
+  return share > 0.12 && share < 0.88
+}
 
 function selectionNodeIsPdfText(root: HTMLElement, node: Node | null) {
   if (!node || !root.contains(node)) return false
@@ -166,7 +180,7 @@ function mostVisiblePage(root: HTMLElement, slots: HTMLElement[], pageCount: num
 export function ContinuousPdfViewer(props: ContinuousPdfViewerProps) {
   const {
     pdf, viewerRef, currentPage, selectedPages, zoom, rotations, tool, overlays, formValues,
-    textEdit, objectEdit, activeSearchMatch, selectingObjectRegion, onCurrentPage, pendingEditAt,
+    textEdit, objectEdit, activeSearchMatch, selectingObjectRegion, onCurrentPage, pendingEditAt, selectedComment,
   } = props
   const [mountedPages, setMountedPages] = useState<Set<number>>(() => new Set([currentPage]))
   // Page sizes are cached at scale 1 (unzoomed CSS pixels) so a zoom change
@@ -174,7 +188,7 @@ export function ContinuousPdfViewer(props: ContinuousPdfViewerProps) {
   const [pageSizes, setPageSizes] = useState<Record<number, PageSize>>({})
   const [basePageSizes, setBasePageSizes] = useState<Record<number, PageSize>>({})
   const [estimatedSize, setEstimatedSize] = useState<PageSize>({ width: 612, height: 792 })
-  const [dropTarget, setDropTarget] = useState<{ pageIndex: number; edge: PageDropEdge } | null>(null)
+  const [dropTarget, setDropTarget] = useState<{ pageIndex: number; edge: PageDropEdge | 'place' } | null>(null)
   const slotsRef = useRef(new Map<number, HTMLElement>())
   const reportedFromScrollRef = useRef(new Map<number, number>())
   const currentPageRef = useRef(currentPage)
@@ -1007,6 +1021,7 @@ export function ContinuousPdfViewer(props: ContinuousPdfViewerProps) {
     onCancelObjectEdit: () => propsRef.current.onCancelObjectEdit(),
     onObjectRegionSelected: () => propsRef.current.onObjectRegionSelected(),
     onNavigate: (pageIndex: number) => propsRef.current.onNavigate(pageIndex),
+    onCommentGeometry: (id: string, geometry: { rect?: PdfRect; points?: InkPoint[] }) => propsRef.current.onCommentGeometry(id, geometry),
     onFormChange: (name: string, value: string | boolean) => propsRef.current.onFormChange(name, value),
     onRequestOcrOffer: (pageIndex: number, point: { x: number; y: number }, client: { x: number; y: number }) => {
       markQuietPageChangeRef.current(pageIndex)
@@ -1030,7 +1045,10 @@ export function ContinuousPdfViewer(props: ContinuousPdfViewerProps) {
           event.stopPropagation()
           event.dataTransfer.dropEffect = 'copy'
           const bounds = event.currentTarget.getBoundingClientRect()
-          const edge = pageDropEdge(event.clientY, bounds.top, bounds.height)
+          const items = Array.from(event.dataTransfer.items).filter((item) => item.kind === 'file')
+          const edge = items.length === 1 && items[0].type.startsWith('image/') && isMiddleOfPage(event.clientY, bounds)
+            ? 'place'
+            : pageDropEdge(event.clientY, bounds.top, bounds.height)
           setDropTarget((current) => current?.pageIndex === index && current.edge === edge ? current : { pageIndex: index, edge })
         },
         onDragLeave: (event) => {
@@ -1045,6 +1063,14 @@ export function ContinuousPdfViewer(props: ContinuousPdfViewerProps) {
           const edge = pageDropEdge(event.clientY, bounds.top, bounds.height)
           const files = Array.from(event.dataTransfer.files).filter(isImportableTransferFile)
           setDropTarget(null)
+          const surface = event.currentTarget.querySelector('.page-surface')?.getBoundingClientRect()
+          if (event.dataTransfer.files.length === 1 && files.length === 1 && surface && event.dataTransfer.files[0].type.startsWith('image/') && isMiddleOfPage(event.clientY, bounds)) {
+            propsRef.current.onPlaceImageAt(files[0], index, {
+              x: Math.max(0, Math.min(1, (event.clientX - surface.left) / surface.width)),
+              y: Math.max(0, Math.min(1, (event.clientY - surface.top) / surface.height)),
+            })
+            return
+          }
           if (event.dataTransfer.files.length) propsRef.current.onImportPagesAt(files, pageDropInsertIndex(index, edge))
         },
         onSelect: (event) => {
@@ -1070,8 +1096,13 @@ export function ContinuousPdfViewer(props: ContinuousPdfViewerProps) {
           if (reader) selectionReadersRef.current.set(index, reader)
           else selectionReadersRef.current.delete(index)
         },
-        onInk: (points) => propsRef.current.onInk(index, points),
-        onRectangle: (rect) => propsRef.current.onRectangle(index, rect),
+        onInk: (points, displayRotation) => propsRef.current.onInk(index, points, displayRotation),
+        onRectangle: (rect, displayRotation) => propsRef.current.onRectangle(index, rect, displayRotation),
+        onSelectComment: (id) => {
+          if (id) markQuietPageChangeRef.current(index)
+          propsRef.current.onSelectComment(index, id)
+        },
+        onCommentAction: (id, action) => propsRef.current.onCommentAction(index, id, action),
         onCrop: (rect) => propsRef.current.onCrop(index, rect),
         onPlaceSignature: (point, displayRotation) => {
           markQuietPageChangeRef.current(index)
@@ -1141,6 +1172,7 @@ export function ContinuousPdfViewer(props: ContinuousPdfViewerProps) {
             activeSearchMatch={activeSearchMatch?.pageIndex === index ? activeSearchMatch : null}
             selectingObjectRegion={selectingObjectRegion && currentPage === index}
             pendingEditAt={pendingEditAt?.pageIndex === index ? pendingEditAt : null}
+            selectedComment={selectedComment?.pageIndex === index ? selectedComment.id : null}
             pageHandlers={pageHandlersFor(index)}
             sharedHandlers={sharedHandlers}
           />
@@ -1162,7 +1194,7 @@ interface PageSlotProps {
   selected: boolean
   /** How many pages are selected, when this one is among them. */
   selectionCount: number
-  dropEdge: PageDropEdge | null
+  dropEdge: PageDropEdge | 'place' | null
   mounted: boolean
   zoom: number
   rotation: number
@@ -1174,6 +1206,7 @@ interface PageSlotProps {
   activeSearchMatch: ActiveSearchMatch | null
   selectingObjectRegion: boolean
   pendingEditAt: PendingEditAt | null
+  selectedComment: string | null
   pageHandlers: PageScopedHandlers
   sharedHandlers: SharedHandlers
 }
@@ -1181,7 +1214,7 @@ interface PageSlotProps {
 /** One page of the document, or its placeholder while it is far from view. */
 const PageSlot = memo(function PageSlot({
   pdf, index, width, height, current, selected, selectionCount, dropEdge, mounted, zoom, rotation, tool, overlays, formValues,
-  textEdit, objectEdit, activeSearchMatch, selectingObjectRegion, pendingEditAt, pageHandlers, sharedHandlers,
+  textEdit, objectEdit, activeSearchMatch, selectingObjectRegion, pendingEditAt, selectedComment, pageHandlers, sharedHandlers,
 }: PageSlotProps) {
   const several = selected && selectionCount > 1
   return (
@@ -1212,7 +1245,7 @@ const PageSlot = memo(function PageSlot({
         <span>Page {index + 1}</span>
         {several && <strong>{selectionCount}</strong>}
       </button>
-      {dropEdge && <div className={`page-drop-indicator is-${dropEdge}`}>Drop to insert {dropEdge} page {index + 1}</div>}
+      {dropEdge && <div className={`page-drop-indicator is-${dropEdge}`}>{dropEdge === 'place' ? 'Drop to place the picture here' : `Drop to insert ${dropEdge} page ${index + 1}`}</div>}
       {mounted ? (
         <PdfPage
           pdf={pdf}
@@ -1239,6 +1272,10 @@ const PageSlot = memo(function PageSlot({
           registerSelectionReader={pageHandlers.registerSelectionReader}
           onInk={pageHandlers.onInk}
           onRectangle={pageHandlers.onRectangle}
+          selectedComment={selectedComment}
+          onSelectComment={pageHandlers.onSelectComment}
+          onCommentAction={pageHandlers.onCommentAction}
+          onCommentGeometry={sharedHandlers.onCommentGeometry}
           onCrop={pageHandlers.onCrop}
           onPlaceSignature={pageHandlers.onPlaceSignature}
           onNavigate={sharedHandlers.onNavigate}

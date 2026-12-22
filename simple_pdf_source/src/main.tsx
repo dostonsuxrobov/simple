@@ -1,6 +1,7 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App'
+import './simple-io/shadcn.css'
 import './styles.css'
 
 // Stray drops outside a drop target would otherwise navigate the window away.

@@ -1,33 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  Bookmark,
-  ChevronLeft,
-  ChevronRight,
-  Crop,
-  Download,
-  Eye,
-  FolderOpen,
-  Hand,
-  Highlighter,
-  MoreHorizontal,
-  MousePointer2,
-  PanelLeftClose,
-  PanelLeftOpen,
-  Pencil,
-  PenLine,
-  Printer,
-  Redo2,
-  Save,
-  ScanText,
-  Signature,
-  Square,
-  Strikethrough,
-  TextCursorInput,
-  Type,
-  Underline,
-  Undo2,
-  ZoomIn,
-  ZoomOut,
+  Bookmark, ChevronLeft, ChevronRight, Download, Eye, FolderOpen, Hand, MoreHorizontal, MousePointer2, PanelLeftClose, PanelLeftOpen, Printer, Redo2, Save, ScanText, Search, Undo2, ZoomIn, ZoomOut,
 } from 'lucide-react'
 import type { ToolMode } from '../types'
 import { clamp } from '../lib/utils'
@@ -61,33 +34,27 @@ interface ToolbarProps {
   onRecognizeText: () => void
   onBookmark: () => void
   onImmersive: () => void
+  onFind: () => void
 }
 
-/** Tools for reading; every other tool changes the document. */
-const READING_TOOLS: ToolMode[] = ['hand', 'select']
-
 /**
- * Reading shows only what reading needs: open, save, page, zoom, print. The
- * editing and markup tools (and undo/redo) appear when Tools is on, or as soon
- * as one of them is chosen from the keyboard; less common actions live under
- * More. The tool buttons stay in the page while hidden, so shortcuts and
- * automation that press them keep working.
+ * What reading needs: open, save, undo, page, zoom, find, print. The tools
+ * that change the document are in the rail at the left (ToolRail); less common
+ * document actions are under More.
  */
 export function Toolbar(props: ToolbarProps) {
   const {
     sidebarOpen, pageIndex, pageCount, zoom, zoomMode, tool, bookmarked, canUndo, canRedo, documentReady,
     onToggleSidebar, onOpen, onSave, onSaveAs, onExport, onUndo, onRedo, onTool,
-    onPage, onZoom, onFit, onPrint, onRecognizeText, onBookmark, onImmersive,
+    onPage, onZoom, onFit, onPrint, onRecognizeText, onBookmark, onImmersive, onFind,
   } = props
   const [pageValue, setPageValue] = useState(String(pageIndex + 1))
   const [zoomValue, setZoomValue] = useState(String(Math.round(zoom * 100)))
-  const [toolsOpen, setToolsOpen] = useState(false)
   const [moreOpen, setMoreOpen] = useState(false)
   const moreRef = useRef<HTMLDivElement>(null)
   // Enter and Escape decide what happens to the page field themselves; the blur they cause
   // must not commit a second time (that applied a pending text edit twice).
   const skipBlurCommit = useRef(false)
-  const showTools = toolsOpen || !READING_TOOLS.includes(tool)
 
   useEffect(() => setPageValue(String(pageIndex + 1)), [pageIndex])
   useEffect(() => setZoomValue(String(Math.round(zoom * 100))), [zoom])
@@ -127,46 +94,17 @@ export function Toolbar(props: ToolbarProps) {
     setPageValue(String(next + 1))
   }
 
-  function toggleTools() {
-    if (showTools) {
-      // Back to reading: the tools go away and so does the active one.
-      setToolsOpen(false)
-      if (!READING_TOOLS.includes(tool)) onTool('select')
-    } else {
-      setToolsOpen(true)
-    }
-  }
-
   const more = (run: () => void) => () => { setMoreOpen(false); run() }
 
   return (
-    <div className={`toolbar${showTools ? ' has-tools' : ' is-reading'}`} role="toolbar" aria-label="PDF tools">
+    <div className="toolbar" role="toolbar" aria-label="Document">
       <div className="toolbar-group toolbar-leading">
         <IconButton icon={sidebarOpen ? PanelLeftClose : PanelLeftOpen} label={sidebarOpen ? 'Close sidebar (F4)' : 'Open sidebar (F4)'} active={sidebarOpen} onClick={onToggleSidebar} />
         <IconButton icon={FolderOpen} label="Open (Ctrl+O)" onClick={onOpen} />
-        <Button icon={Save} variant="primary" className="save-button" title="Save (Ctrl+S)" onClick={onSave}>Save</Button>
-        {/* Undo stays in reach while there is something to undo, also after the tools are hidden. */}
-        {(showTools || canUndo || canRedo) && (
-          <>
-            <Separator />
-            <IconButton icon={Undo2} label="Undo (Ctrl+Z)" disabled={!canUndo} onClick={onUndo} />
-            <IconButton icon={Redo2} label="Redo (Ctrl+Y)" disabled={!canRedo} onClick={onRedo} />
-          </>
-        )}
-      </div>
-
-      <div className="toolbar-group tool-modes" aria-label="Editing modes" hidden={!showTools}>
-        <IconButton icon={Hand} label="Hand tool (H)" active={tool === 'hand'} onClick={() => onTool('hand')} />
-        <IconButton icon={MousePointer2} label="Select text (V)" active={tool === 'select'} onClick={() => onTool('select')} />
-        <Button icon={TextCursorInput} variant={tool === 'edit' ? 'primary' : 'ghost'} className="edit-mode-button" aria-label="Edit text (E)" title="Edit text and images (E)" aria-pressed={tool === 'edit'} onClick={() => onTool('edit')}>Edit PDF</Button>
-        <IconButton icon={Type} label="Add text (T)" active={tool === 'addText'} onClick={() => onTool('addText')} />
-        <IconButton icon={Highlighter} label="Highlight text" active={tool === 'highlight'} onClick={() => onTool('highlight')} />
-        <IconButton icon={Underline} label="Underline text" active={tool === 'underline'} onClick={() => onTool('underline')} />
-        <IconButton icon={Strikethrough} label="Strikeout text" active={tool === 'strikeout'} onClick={() => onTool('strikeout')} />
-        <IconButton icon={Pencil} label="Draw freehand" active={tool === 'draw'} onClick={() => onTool('draw')} />
-        <IconButton icon={Square} label="Draw rectangle" active={tool === 'rectangle'} onClick={() => onTool('rectangle')} />
-        <IconButton icon={Crop} label="Crop page (C)" active={tool === 'crop'} onClick={() => onTool('crop')} />
-        <IconButton icon={Signature} label="Sign document" active={tool === 'sign'} onClick={() => onTool('sign')} />
+        <Button icon={Save} variant="secondary" className="save-button" title="Save (Ctrl+S)" onClick={onSave}>Save</Button>
+        <Separator />
+        <IconButton icon={Undo2} label="Undo (Ctrl+Z)" disabled={!canUndo} onClick={onUndo} />
+        <IconButton icon={Redo2} label="Redo (Ctrl+Y)" disabled={!canRedo} onClick={onRedo} />
       </div>
 
       <div className="toolbar-group page-controls">
@@ -206,7 +144,10 @@ export function Toolbar(props: ToolbarProps) {
       </div>
 
       <div className="toolbar-group toolbar-trailing">
-        <Button icon={PenLine} variant={showTools ? 'primary' : 'ghost'} className="tools-toggle" aria-label={showTools ? 'Hide tools' : 'Show tools'} title="Edit, mark up and sign" aria-pressed={showTools} onClick={toggleTools}>Tools</Button>
+        <IconButton icon={MousePointer2} label="Select text (V)" active={tool === 'select'} aria-pressed={tool === 'select'} onClick={() => onTool('select')} />
+        <IconButton icon={Hand} label="Hand tool (H)" active={tool === 'hand'} aria-pressed={tool === 'hand'} onClick={() => onTool('hand')} />
+        <Separator />
+        <IconButton icon={Search} label="Find (Ctrl+F)" disabled={!documentReady} onClick={onFind} />
         <IconButton icon={Printer} label="Print (Ctrl+P)" disabled={!documentReady} onClick={onPrint} />
         <div className="toolbar-more" ref={moreRef}>
           <IconButton icon={MoreHorizontal} label="More" active={moreOpen} aria-haspopup="menu" aria-expanded={moreOpen} onClick={() => setMoreOpen((open) => !open)} />

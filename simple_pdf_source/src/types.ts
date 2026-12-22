@@ -12,6 +12,13 @@ export type ToolMode =
   | 'crop'
   | 'addText'
   | 'sign'
+  | 'note'
+  | 'stamp'
+  | 'redact'
+  | 'redactText'
+  | 'link'
+  | 'measureDistance'
+  | 'measureArea'
 
 export interface DocumentPayload {
   data: Uint8Array | ArrayBuffer | { type: 'Buffer'; data: number[] }
@@ -42,23 +49,48 @@ export interface PdfRect {
   height: number
 }
 
-export interface HighlightOverlay {
+export type CommentStatus = 'None' | 'Accepted' | 'Rejected' | 'Cancelled' | 'Completed'
+
+export interface CommentReply {
+  id: string
+  author: string
+  text: string
+  /** Milliseconds since 1970. */
+  created: number | null
+}
+
+/** What any markup can carry as a comment (saved in its PDF annotation). */
+export interface CommentFields {
+  comment?: string
+  author?: string
+  created?: number
+  modified?: number
+  replies?: CommentReply[]
+  status?: CommentStatus
+}
+
+export interface HighlightOverlay extends CommentFields {
   id: string
   type: 'highlight'
   pageIndex: number
+  /** Bounds of every marked line. */
   rect: PdfRect
+  /** The marked lines, when there are several. */
+  quads?: PdfRect[]
+  displayRotation?: DisplayRotation
   color: [number, number, number]
   opacity: number
 }
 
 export type DisplayRotation = 0 | 90 | 180 | 270
 
-export interface MarkupOverlay {
+export interface MarkupOverlay extends CommentFields {
   id: string
   type: 'markup'
   pageIndex: number
   style: 'underline' | 'strikeout' | 'rectangle'
   rect: PdfRect
+  quads?: PdfRect[]
   color: [number, number, number]
   opacity: number
   thickness: number
@@ -71,7 +103,46 @@ export interface InkPoint {
   y: number
 }
 
-export interface InkOverlay {
+/** A sticky note; its text is the comment. */
+export interface NoteOverlay extends CommentFields {
+  id: string
+  type: 'note'
+  pageIndex: number
+  rect: PdfRect
+  color: [number, number, number]
+}
+
+export interface StampOverlay extends CommentFields {
+  id: string
+  type: 'stamp'
+  pageIndex: number
+  rect: PdfRect
+  label: string
+  color: [number, number, number]
+  opacity: number
+  displayRotation?: DisplayRotation
+}
+
+export interface MeasureOverlay extends CommentFields {
+  id: string
+  type: 'measure'
+  pageIndex: number
+  mode: 'distance' | 'area'
+  points: InkPoint[]
+  label: string
+  color: [number, number, number]
+  displayRotation?: DisplayRotation
+}
+
+/** An area marked for redaction; nothing is removed until redactions are applied. */
+export interface RedactOverlay extends CommentFields {
+  id: string
+  type: 'redact'
+  pageIndex: number
+  rect: PdfRect
+}
+
+export interface InkOverlay extends CommentFields {
   id: string
   type: 'ink'
   pageIndex: number
@@ -230,7 +301,35 @@ export interface ObjectOverlay {
   displayRotation?: DisplayRotation
 }
 
-export type PdfOverlay = HighlightOverlay | MarkupOverlay | InkOverlay | TextOverlay | ObjectOverlay
+export type CommentOverlay = HighlightOverlay | MarkupOverlay | InkOverlay | NoteOverlay | StampOverlay | MeasureOverlay
+
+export type PdfOverlay = CommentOverlay | RedactOverlay | TextOverlay | ObjectOverlay
+
+/** A comment as the Comments panel lists it: one not saved yet, or one already in the file. */
+export interface CommentItem {
+  /** Overlay id, or the annotation's reference ("12R") for one in the file. */
+  id: string
+  source: 'pending' | 'file'
+  pageIndex: number
+  kind: string
+  author: string
+  text: string
+  created: number | null
+  color: [number, number, number] | null
+  /** Whether Simple can redraw this kind in another colour. */
+  recolorable: boolean
+  status: CommentStatus
+  replies: CommentReply[]
+  /** Distance from the top of the page, to list comments in reading order. */
+  top: number
+}
+
+export type CommentChange =
+  | { action: 'edit'; text: string }
+  | { action: 'reply'; text: string }
+  | { action: 'status'; status: CommentStatus }
+  | { action: 'color'; color: [number, number, number] }
+  | { action: 'delete' }
 
 export interface Bookmark {
   id: string
@@ -349,7 +448,7 @@ export interface PageMarkupSelection {
   displayRotation: DisplayRotation
 }
 
-export type TextMarkupStyle = 'highlight' | 'underline' | 'strikeout'
+export type TextMarkupStyle = 'highlight' | 'underline' | 'strikeout' | 'redactText'
 
 export interface DetectedPageObject {
   id: string
@@ -481,6 +580,13 @@ export interface SimpleApi {
   finishImageExport: (id: string) => Promise<string>
   cancelImageExport: (id: string) => Promise<boolean>
   exportPages: (data: Uint8Array, indices: number[], suggestedName: string) => Promise<string | null>
+  /** Write a copy with a password; null when the user cancelled. */
+  saveProtected: (data: Uint8Array, suggestedName: string, options: { openPassword: string; ownerPassword: string; allow: Record<string, boolean> }) => Promise<string | null>
+  /** Write a copy with smaller pictures; `path` is null when that would not make it smaller. */
+  saveCompressed: (data: Uint8Array, suggestedName: string, options: { dpi: number; quality: number }) => Promise<{ path: string | null; before: number; after: number; images: number } | null>
+  /** Write each part as its own PDF in a new folder. */
+  splitPdf: (data: Uint8Array, parts: Array<{ name: string; indices: number[] }>, suggestedName: string) => Promise<{ path: string; count: number } | null>
+  pickForCompare: () => Promise<{ name: string; data: Uint8Array } | null>
   startPageDrag: (data: Uint8Array, indices: number[], suggestedName: string) => Promise<string | null>
   listPrinters: () => Promise<PrinterSummary[]>
   printPdfDirect: (data: Uint8Array, name: string, options: PrintDirectOptions) => Promise<PrintDirectResult>

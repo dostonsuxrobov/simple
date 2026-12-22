@@ -23,9 +23,17 @@ import type { PendingEditAt } from './components/PdfPage'
 import { PrintDialog, type PrintDialogSubmission } from './components/PrintDialog'
 import { SignaturePanel, type SignatureImage } from './components/SignaturePanel'
 import { Sidebar } from './components/Sidebar'
-import { StatusBar } from './components/StatusBar'
 import { TitleBar } from './components/TitleBar'
 import { Toolbar } from './components/Toolbar'
+import { CommentsPanel } from './components/CommentsPanel'
+import { CompareView } from './components/CompareView'
+import { OrganizePages } from './components/OrganizePages'
+import {
+  CompressDialog, CropDialog, HeaderFooterDialog, LinkDialog, ProtectDialog, RedactDialog, SplitDialog, WatermarkDialog,
+  type LinkTarget, type PageMarkSubmit, type ProtectSubmit, type SplitPart,
+} from './components/PageDialogs'
+import { ToolOptions } from './components/ToolOptions'
+import { GROUP_TOOLS, ToolRail, groupForTool, type RailAction, type ToolGroup } from './components/ToolRail'
 import { BusyOverlay, Button, Toast } from './components/ui'
 import { Welcome } from './components/Welcome'
 import { getPdfOutlineBookmarks, loadPdf, makeId, normalizeBytes, pdfRectToViewport, viewportRectToPdf } from './lib/pdf'
@@ -61,10 +69,14 @@ import {
   type ScanPreparation,
 } from './lib/ocr/scanEdit'
 import { clamp, errorMessage, isTypingTarget, withoutExtension } from './lib/utils'
+import { STAMPS, changedOverlay, commentAuthor, documentComments, isComment, pendingComments, saveCommentAuthor, unionRects } from './lib/comments'
+import { measureLabel, measureSettings, saveMeasureSettings } from './lib/measure'
 import { getSimpleIO } from './simple-io/io-client'
 import type {
   ActiveSearchMatch,
   Bookmark,
+  CommentChange,
+  CommentItem,
   DisplayRotation,
   DocumentPayload,
   FlattenReport,
@@ -210,7 +222,7 @@ function cloneScanInfo(scan: ScanEditInfo): ScanEditInfo {
 }
 
 function cloneOverlay(overlay: PdfOverlay): PdfOverlay {
-  if (overlay.type === 'ink') {
+  if (overlay.type === 'ink' || overlay.type === 'measure') {
     return { ...overlay, points: overlay.points.map((point) => ({ ...point })) }
   }
   return {
@@ -434,6 +446,27 @@ async function normalizeImageOrientation(dataUrl: string, displayRotation: numbe
   return canvas.toDataURL('image/png')
 }
 
+type PageDialog = 'header-footer' | 'watermark' | 'crop' | 'protect' | 'compress' | 'split' | 'redact'
+
+/** Colour and line of each markup tool, as last chosen. */
+type MarkStyles = Record<string, { color: [number, number, number]; thickness: number }>
+const MARK_STYLE_KEY = 'folio:mark-styles:v1'
+const RED: [number, number, number] = [0.86, 0.15, 0.15]
+const YELLOW: [number, number, number] = [1, 0.86, 0.16]
+
+function markStyleOf(styles: MarkStyles, tool: string) {
+  return styles[tool] || { color: tool === 'highlight' || tool === 'note' ? YELLOW : RED, thickness: 1.8 }
+}
+
+function readMarkStyles(): MarkStyles {
+  try {
+    const stored = JSON.parse(localStorage.getItem(MARK_STYLE_KEY) || '{}')
+    return stored && typeof stored === 'object' ? stored : {}
+  } catch {
+    return {}
+  }
+}
+
 export default function App() {
   const [documentFile, setDocumentFile] = useState<OpenDocument | null>(null)
   const [bytes, setBytes] = useState<Uint8Array | null>(null)
@@ -498,6 +531,21 @@ export default function App() {
   const [exportDialogOpen, setExportDialogOpen] = useState(false)
   const [immersive, setImmersive] = useState(false)
   const [contextMenu, setContextMenu] = useState<PdfContextMenuState | null>(null)
+  const [openGroup, setOpenGroup] = useState<ToolGroup | null>(null)
+  const [markStyles, setMarkStyles] = useState<MarkStyles>(readMarkStyles)
+  const [stampIndex, setStampIndex] = useState(0)
+  const [measure, setMeasure] = useState(measureSettings)
+  const [commentsOpen, setCommentsOpen] = useState(false)
+  const [selectedComment, setSelectedComment] = useState<{ pageIndex: number; id: string } | null>(null)
+  const [fileComments, setFileComments] = useState<CommentItem[]>([])
+  const [commentsLoading, setCommentsLoading] = useState(false)
+  const [commentRequest, setCommentRequest] = useState<{ id: string; token: number } | null>(null)
+  const [author, setAuthor] = useState(commentAuthor)
+  const [pageDialog, setPageDialog] = useState<PageDialog | null>(null)
+  const [linkDialog, setLinkDialog] = useState<LinkTarget | null>(null)
+  const [organizing, setOrganizing] = useState(false)
+  const [comparison, setComparison] = useState<{ before: { pdf: PDFDocumentProxy; name: string }; after: { pdf: PDFDocumentProxy; name: string } } | null>(null)
+  const activeGroup = groupForTool(tool, openGroup)
   const dragDepth = useRef(0)
   const viewerRef = useRef<HTMLElement>(null)
   const contextMenuRef = useRef<HTMLDivElement>(null)
@@ -1144,6 +1192,14 @@ export default function App() {
     setSelectingObjectRegion(false)
     setPendingSignature(null)
     setTool('select')
+    setOpenGroup(null)
+    setSelectedComment(null)
+    setFileComments([])
+    setCommentRequest(null)
+    setPageDialog(null)
+    setLinkDialog(null)
+    setOrganizing(false)
+    closeComparison()
     rememberFile(file)
     // Signed and unlocked documents get a persistent one-line notice instead.
     if (file.converted) showToast('Converted to PDF — save to choose where to keep it')
@@ -1400,6 +1456,8 @@ export default function App() {
     label: string,
     after?: () => void,
     capturedSnapshot?: Snapshot | null,
+    /** The bytes to change, when they are not the open document's base. */
+    input?: () => Promise<Uint8Array>,
   ) {
     if (!bytes) return false
     if (documentOperationRef.current) {
@@ -1416,7 +1474,7 @@ export default function App() {
     let awaitingSwap = false
     setBusy(label)
     try {
-      const result = normalizeBytes(await window.simple.mutatePdf(bytes, operation))
+      const result = normalizeBytes(await window.simple.mutatePdf(input ? await input() : bytes, operation))
       pendingDocumentSwapRef.current = {
         commit: () => {
           if (snapshot) addUndoSnapshot(snapshot)
@@ -2197,65 +2255,319 @@ export default function App() {
     )
   }
 
-  /** Mark the selected text: every page the selection touches, as one undo step. */
-  function addTextMarkup(style: TextMarkupStyle, pages: PageMarkupSelection[]) {
+  /** Add markup as one undo step. */
+  function addOverlays(additions: PdfOverlay[], message: string) {
+    if (!additions.length) return false
     if (passwordProtected) {
       showToast('Password-protected PDFs are read-only in this version.')
-      return
+      return false
     }
     const snapshot = currentSnapshot()
     if (snapshot) addUndoSnapshot(snapshot)
-    const additions = pages.flatMap(({ pageIndex: target, rects, displayRotation }) => rects.map((rect): PdfOverlay => style === 'highlight'
-      ? { id: makeId('highlight'), type: 'highlight', pageIndex: target, rect, color: [1, 0.86, 0.16], opacity: 0.34 }
-      : { id: makeId(style), type: 'markup', pageIndex: target, style, rect, color: [0.86, 0.15, 0.15], opacity: 0.95, thickness: 1.35, displayRotation }))
-    if (!additions.length) return
     setOverlays((current) => [...current, ...additions])
     setDirty(true)
+    if (message) showToast(message)
+    return true
+  }
+
+  const commentBase = (type: string, target: number) => ({ id: makeId(type), pageIndex: target, author, created: Date.now() })
+
+  /** Mark the selected text: every page the selection touches, as one undo step. */
+  function addTextMarkup(style: TextMarkupStyle, pages: PageMarkupSelection[]) {
+    const marked = pages.filter((page) => page.rects.length)
+    if (style === 'redactText') {
+      addOverlays(marked.flatMap(({ pageIndex: target, rects }) => rects.map((rect): PdfOverlay => ({ id: makeId('redact'), type: 'redact', pageIndex: target, rect }))), 'Marked for redaction. Nothing is removed until you apply it.')
+      return
+    }
+    const { color } = markStyleOf(markStyles, style)
     const label = style === 'highlight' ? 'Highlight' : style === 'underline' ? 'Underline' : 'Strikethrough'
-    showToast(pages.length > 1 ? `${label} added on ${pages.length} pages` : `${label} added`)
+    addOverlays(marked.map(({ pageIndex: target, rects, displayRotation }): PdfOverlay => {
+      const shared = { rect: unionRects(rects), quads: rects, color, displayRotation }
+      return style === 'highlight'
+        ? { ...commentBase('highlight', target), type: 'highlight', ...shared, opacity: 0.34 }
+        : { ...commentBase(style, target), type: 'markup', style, ...shared, opacity: 0.95, thickness: 1.35 }
+    }), marked.length > 1 ? `${label} added on ${marked.length} pages` : `${label} added`)
   }
 
-  function addInk(points: Array<{ x: number; y: number }>, targetPageIndex = pageIndex) {
-    if (passwordProtected) {
-      showToast('Password-protected PDFs are read-only in this version.')
-      return
-    }
+  /** A stroke, or the corners of a measurement, drawn on a page. */
+  function addInk(points: Array<{ x: number; y: number }>, target: number, displayRotation: DisplayRotation) {
     if (points.length < 2) return
-    const snapshot = currentSnapshot()
-    if (snapshot) addUndoSnapshot(snapshot)
-    setOverlays((current) => [...current, {
-      id: makeId('ink'),
-      type: 'ink',
-      pageIndex: targetPageIndex,
-      points,
-      color: [0.86, 0.15, 0.15],
-      opacity: 0.95,
-      thickness: 1.8,
-    }])
-    setDirty(true)
-    showToast('Drawing added')
+    if (tool === 'measureDistance' || tool === 'measureArea') {
+      const mode = tool === 'measureArea' ? 'area' : 'distance'
+      const label = measureLabel(points, mode, measure)
+      addOverlays([{ ...commentBase('measure', target), type: 'measure', mode, points, label, color: [0.1, 0.35, 0.75], displayRotation }], label)
+      return
+    }
+    const { color, thickness } = markStyleOf(markStyles, 'draw')
+    addOverlays([{ ...commentBase('ink', target), type: 'ink', points, color, opacity: 0.95, thickness }], 'Drawing added')
   }
 
-  function addRectangle(rect: PdfRect, targetPageIndex = pageIndex) {
+  /** An area dragged with the rectangle, redaction or link tool. */
+  function addArea(rect: PdfRect, target: number) {
+    if (tool === 'redact') {
+      addOverlays([{ id: makeId('redact'), type: 'redact', pageIndex: target, rect }], '')
+      return
+    }
+    if (tool === 'link') {
+      if (!passwordProtected) setLinkDialog({ pageIndex: target, rect })
+      return
+    }
+    const { color, thickness } = markStyleOf(markStyles, 'rectangle')
+    addOverlays([{ ...commentBase('rectangle', target), type: 'markup', style: 'rectangle', rect, color, opacity: 0.95, thickness }], 'Rectangle added')
+  }
+
+  /** A click with a tool that puts something on the page. */
+  async function placePoint(target: number, point: { x: number; y: number }, displayRotation: DisplayRotation) {
+    if (tool === 'sign') { await placeSignature(target, point, displayRotation); return }
+    if (tool === 'note') {
+      const note: PdfOverlay = { ...commentBase('note', target), type: 'note', rect: { x: point.x, y: point.y - 20, width: 20, height: 20 }, color: markStyleOf(markStyles, 'note').color }
+      if (!addOverlays([note], '')) return
+      setSelectedComment({ pageIndex: target, id: note.id })
+      setCommentsOpen(true)
+      setCommentRequest({ id: note.id, token: Date.now() })
+      return
+    }
+    if (tool !== 'stamp') return
+    const stamp = STAMPS[stampIndex] || STAMPS[0]
+    const height = 40
+    const width = Math.round(stamp.label.length * height * 0.38 + 26)
+    const sideways = displayRotation % 180 === 90
+    const [w, h] = sideways ? [height, width] : [width, height]
+    const overlay: PdfOverlay = { ...commentBase('stamp', target), type: 'stamp', label: stamp.label, color: stamp.color, opacity: 0.9, displayRotation, rect: { x: point.x - w / 2, y: point.y - h / 2, width: w, height: h } }
+    if (addOverlays([overlay], '')) setSelectedComment({ pageIndex: target, id: overlay.id })
+  }
+
+  function changeCommentGeometry(id: string, geometry: { rect?: PdfRect; points?: Array<{ x: number; y: number }> }) {
+    const snapshot = currentSnapshot()
+    if (snapshot) addUndoSnapshot(snapshot)
+    setOverlays((current) => current.map((overlay) => {
+      if (overlay.id !== id) return overlay
+      if (overlay.type === 'measure' && geometry.points) return { ...overlay, points: geometry.points }
+      return { ...overlay, ...geometry } as PdfOverlay
+    }))
+    setDirty(true)
+  }
+
+  /** Change a comment: one added in this session, or one already in the file. */
+  async function changeComment(target: { id: string; pageIndex: number }, change: CommentChange) {
     if (passwordProtected) {
       showToast('Password-protected PDFs are read-only in this version.')
       return
     }
-    const snapshot = currentSnapshot()
-    if (snapshot) addUndoSnapshot(snapshot)
-    setOverlays((current) => [...current, {
-      id: makeId('rectangle'),
-      type: 'markup',
-      pageIndex: targetPageIndex,
-      style: 'rectangle',
-      rect,
-      color: [0.86, 0.15, 0.15],
-      opacity: 0.95,
-      thickness: 1.5,
-    }])
-    setDirty(true)
-    showToast('Rectangle added')
+    if (change.action === 'delete') setSelectedComment(null)
+    if (overlays.some((overlay) => overlay.id === target.id)) {
+      const snapshot = currentSnapshot()
+      if (snapshot) addUndoSnapshot(snapshot)
+      setOverlays((current) => current.flatMap((overlay) => {
+        if (overlay.id !== target.id) return [overlay]
+        const next = changedOverlay(overlay, change, author, makeId('reply'))
+        return next ? [next] : []
+      }))
+      setDirty(true)
+      return
+    }
+    const captured = capturePageMutation()
+    await mutate(
+      { type: 'comment', ...change, ref: target.id, pageIndex: target.pageIndex, author, id: makeId('reply') },
+      change.action === 'delete' ? 'Deleting comment…' : 'Updating comment…',
+      () => finishPageMutation(captured.overlays),
+      captured.snapshot,
+    )
   }
+
+  function handleCommentAction(target: number, id: string, action: CommentChange | { action: 'open' } | { action: 'link'; url?: string; targetPage?: number }) {
+    if (action.action === 'link') {
+      if (!passwordProtected) setLinkDialog({ pageIndex: target, ref: id, url: action.url, targetPage: action.targetPage })
+      return
+    }
+    if (action.action !== 'open') { void changeComment({ id, pageIndex: target }, action); return }
+    setCommentsOpen(true)
+    if (tool === 'edit' || tool === 'addText') changeTool('select')
+    setCommentRequest({ id, token: Date.now() })
+  }
+
+  const redactionMarks = overlays.filter((overlay) => overlay.type === 'redact')
+
+  async function applyRedactions(drawings: 'covered' | 'touched') {
+    setPageDialog(null)
+    if (!bytes) return
+    const captured = capturePageMutation()
+    const marks = captured.overlays.filter((overlay) => overlay.type === 'redact')
+    const pages = new Set(marks.map((mark) => mark.pageIndex))
+    const base = bytes
+    await mutate(
+      { type: 'redact', areas: marks.map((mark) => ({ pageIndex: mark.pageIndex, rect: mark.type === 'redact' ? mark.rect : null })), drawings },
+      'Removing content…',
+      () => {
+        finishPageMutation(captured.overlays.filter((overlay) => !pages.has(overlay.pageIndex)))
+        setFormValues({})
+        setHasInteractiveForms(null)
+        setSelectedComment(null)
+        setActiveSearchMatch(null)
+        showToast(`${marks.length === 1 ? '1 area was' : `${marks.length} areas were`} removed. Save to keep this.`, 'Undo', () => historyActionsRef.current.undo())
+      },
+      captured.snapshot,
+      async () => {
+        // Edits on these pages and typed form values are written first, so
+        // what they put under a mark is removed as well.
+        const baked = await settleScanOverlays(captured.overlays.filter((overlay) => overlay.type !== 'redact' && pages.has(overlay.pageIndex)))
+        if (!baked.length && !Object.keys(formValues).length) return base
+        const report: FlattenReport = await window.simple.flattenOverlays(base, baked, formValues, { report: true })
+        const blocking = blockingProblems({ warnings: report.warnings || [], failures: report.failures || [] })
+        if (blocking.length) throw new Error(`Nothing was redacted. Some changes cannot be written first: ${summarizeProblems(blocking)}`)
+        return normalizeBytes(report.data)
+      },
+    )
+  }
+
+  async function removeHiddenInformation() {
+    if (!window.confirm('Remove the document properties, attachments and scripts? Comments and form fields stay. You can undo this action.')) return
+    const captured = capturePageMutation()
+    await mutate({ type: 'remove-hidden' }, 'Removing hidden information…', () => {
+      finishPageMutation(captured.overlays)
+      showToast('Properties, attachments and scripts were removed')
+    }, captured.snapshot)
+  }
+
+  async function applyPageMarks({ operation, label, done }: PageMarkSubmit) {
+    setPageDialog(null)
+    const captured = capturePageMutation()
+    await mutate({ ...operation, rotations: pageRotations }, label, () => {
+      finishPageMutation(captured.overlays)
+      showToast(done, 'Undo', () => historyActionsRef.current.undo())
+    }, captured.snapshot)
+  }
+
+  async function applyLink(target: { url?: string; targetPage?: number } | null) {
+    const link = linkDialog
+    setLinkDialog(null)
+    if (!link) return
+    const captured = capturePageMutation()
+    await mutate(
+      { type: 'link', action: target ? (link.ref ? 'edit' : 'add') : 'delete', pageIndex: link.pageIndex, rect: link.rect, ref: link.ref, ...target },
+      target ? 'Saving link…' : 'Removing link…',
+      () => { finishPageMutation(captured.overlays); showToast(target ? (link.ref ? 'Link changed' : 'Link added') : 'Link removed') },
+      captured.snapshot,
+    )
+  }
+
+  /** Work on the document as it would be saved, without changing it here. */
+  async function withPreparedOutput(label: string, run: (output: Uint8Array, name: string) => Promise<void>) {
+    if (!bytes || !documentFile) return
+    if (documentOperationRef.current) {
+      showToast('Please wait for the current document operation to finish.')
+      return
+    }
+    documentOperationRef.current = true
+    setBusy(label)
+    try {
+      await run(await preparedBytes(), withoutExtension(documentFile.name))
+    } catch (error) {
+      showToast(errorMessage(error), undefined, undefined, { sticky: true })
+    } finally {
+      documentOperationRef.current = false
+      setBusy('')
+    }
+  }
+
+  function saveProtectedCopy(options: ProtectSubmit) {
+    setPageDialog(null)
+    void withPreparedOutput('Protecting…', async (output, name) => {
+      const target = await window.simple.saveProtected(output, `${name} (protected)`, options)
+      if (target) showToast('Protected copy saved', 'Show file', () => window.simple.showItem(target))
+    })
+  }
+
+  function saveSmallerCopy(options: { dpi: number; quality: number }) {
+    setPageDialog(null)
+    void withPreparedOutput('Making pictures smaller…', async (output, name) => {
+      const result = await window.simple.saveCompressed(output, `${name} (smaller)`, options)
+      if (!result) return
+      const { path } = result
+      if (!path) { showToast('This PDF is already as small as it gets at this quality.'); return }
+      const percent = Math.max(1, Math.round((1 - result.after / result.before) * 100))
+      showToast(`Saved a copy that is ${percent}% smaller`, 'Show file', () => window.simple.showItem(path))
+    })
+  }
+
+  async function splitDocument(parts: SplitPart[]) {
+    setPageDialog(null)
+    if (!(await confirmFormSensitiveOperation('Splitting'))) return
+    await withPreparedOutput('Splitting…', async (output, name) => {
+      const result = await window.simple.splitPdf(output, parts, name)
+      if (result) showToast(`${result.count} files saved`, 'Show files', () => window.simple.showItem(result.path))
+    })
+  }
+
+  function closeComparison() {
+    setComparison((current) => {
+      if (current) for (const side of [current.before, current.after]) void side.pdf.destroy()
+      return null
+    })
+  }
+
+  async function startComparison() {
+    await withPreparedOutput('Opening the other document…', async (output) => {
+      const other = await window.simple.pickForCompare()
+      if (!other || !documentFile) return
+      const [before, after] = await Promise.all([loadPdf(normalizeBytes(other.data)), loadPdf(output)])
+      closeComparison()
+      setComparison({ before: { pdf: before, name: other.name }, after: { pdf: after, name: documentFile.name } })
+    })
+  }
+
+  function closeGroup() {
+    setOpenGroup(null)
+    setCommentsOpen(false)
+    if (tool !== 'select' && tool !== 'hand') changeTool('select')
+  }
+
+  function runRailAction(action: RailAction) {
+    if (!pdf) return
+    if (action in GROUP_TOOLS) {
+      const group = action as ToolGroup
+      if (activeGroup === group) { closeGroup(); return }
+      if (passwordProtected && group !== 'comment') {
+        showToast('Password-protected PDFs are read-only in this version.')
+        return
+      }
+      setOpenGroup(group)
+      setCommentsOpen(group === 'comment')
+      changeTool(GROUP_TOOLS[group][0])
+      return
+    }
+    if (passwordProtected && action !== 'compare') {
+      showToast('Password-protected PDFs are read-only in this version.')
+      return
+    }
+    switch (action) {
+      case 'organize': commitPendingEdits(false); setOrganizing((open) => !open); break
+      case 'export': setExportDialogOpen(true); break
+      case 'combine': void addPages(); break
+      case 'protect': setPageDialog('protect'); break
+      case 'compress': setPageDialog('compress'); break
+      case 'ocr': openOcrDialog('needed'); break
+      case 'compare': void startComparison(); break
+    }
+  }
+
+  function changeMarkStyle(change: { color?: [number, number, number]; thickness?: number }) {
+    const next = { ...markStyles, [tool]: { ...markStyleOf(markStyles, tool), ...change } }
+    setMarkStyles(next)
+    localStorage.setItem(MARK_STYLE_KEY, JSON.stringify(next))
+  }
+
+  // Comments already in the file are read when the panel is first opened.
+  useEffect(() => {
+    if (!pdf || !commentsOpen) return
+    let active = true
+    setCommentsLoading(true)
+    documentComments(pdf)
+      .then((items) => { if (active) setFileComments(items) })
+      .catch(() => { if (active) setFileComments([]) })
+      .finally(() => { if (active) setCommentsLoading(false) })
+    return () => { active = false }
+  }, [pdf, commentsOpen])
 
   // Typing into one text field is one undoable step until another field (or
   // anything else) changes or the typing pauses; each choice is its own step.
@@ -2437,27 +2749,47 @@ export default function App() {
     if (!pdf) return
     try {
       const picked = await window.simple.pickImage()
-      if (!picked) return
+      if (picked) await placeImage(picked, pageIndex)
+    } catch (error) {
+      showToast(errorMessage(error))
+    }
+  }
+
+  /** A picture dropped on a page becomes an object there, selected so it can be moved and resized. */
+  async function placeDroppedImage(file: File, target: number, at: { x: number; y: number }) {
+    if (!pdf) return
+    if (passwordProtected) {
+      showToast('Password-protected PDFs are read-only in this version.')
+      return
+    }
+    try {
+      const native = /^image\/(png|jpeg)$/i.test(file.type)
+      const dataUrl = await blobToDataUrl(native ? file : new Blob([(await convertImageToPng(file)).data], { type: 'image/png' }))
+      if (tool !== 'edit') changeTool('edit')
+      await placeImage({ dataUrl, name: file.name }, target, at)
+    } catch (error) {
+      showToast(errorMessage(error))
+    }
+  }
+
+  /** Put a picture on a page: in its middle, or centred on a place of the page as shown (0 to 1). */
+  async function placeImage(picked: { dataUrl: string; name: string }, target: number, at = { x: 0.5, y: 0.5 }) {
+    if (!pdf) return
+    try {
       const dimensions = await imageDimensions(picked.dataUrl)
-      const page = await pdf.getPage(pageIndex + 1)
-      const pageViewport = page.getViewport({ scale: 1 })
-      // The rect lives in unrotated PDF space; size and orient the image
-      // against the page edges the user sees so it reads correctly as
-      // displayed, and store its pixels in unrotated PDF orientation.
-      const displayRotation = (((((page.rotate || 0) + (pageRotations[pageIndex] || 0)) % 360) + 360) % 360) as DisplayRotation
-      const sideways = displayRotation === 90 || displayRotation === 270
-      const maxWidth = (sideways ? pageViewport.height : pageViewport.width) * 0.48
-      const maxHeight = (sideways ? pageViewport.width : pageViewport.height) * 0.48
-      const scale = Math.min(1, maxWidth / dimensions.width, maxHeight / dimensions.height)
-      const displayedWidth = Math.max(36, dimensions.width * scale)
-      const displayedHeight = Math.max(36, dimensions.height * scale)
-      const width = sideways ? displayedHeight : displayedWidth
-      const height = sideways ? displayedWidth : displayedHeight
-      const left = (pageViewport.width - width) / 2
-      const top = (pageViewport.height - height) / 2
+      const page = await pdf.getPage(target + 1)
+      // Sized and placed on the page as it is shown; the rect is then turned
+      // to unrotated PDF space, and so are the picture's pixels.
+      const displayRotation = (((((page.rotate || 0) + (pageRotations[target] || 0)) % 360) + 360) % 360) as DisplayRotation
+      const pageViewport = page.getViewport({ scale: 1, rotation: displayRotation })
+      const scale = Math.min(1, pageViewport.width * 0.48 / dimensions.width, pageViewport.height * 0.48 / dimensions.height)
+      const width = Math.max(36, dimensions.width * scale)
+      const height = Math.max(36, dimensions.height * scale)
+      const left = clamp(pageViewport.width * at.x - width / 2, 0, Math.max(0, pageViewport.width - width))
+      const top = clamp(pageViewport.height * at.y - height / 2, 0, Math.max(0, pageViewport.height - height))
       const rect = viewportRectToPdf(pageViewport, { left, top, right: left + width, bottom: top + height })
       beginObjectEdit({
-        pageIndex,
+        pageIndex: target,
         kind: 'image',
         rect,
         dataUrl: await normalizeImageOrientation(picked.dataUrl, displayRotation),
@@ -3193,6 +3525,7 @@ export default function App() {
       if (objectEdit) commitObjectEditValue(objectEdit, false)
       setSelectingObjectRegion(false)
     }
+    if (!['select', 'hand', 'redact', 'redactText'].includes(nextTool)) setSelectedComment(null)
     // Reactivating the sign tool reopens the panel to pick another signature.
     setPendingSignature(null)
     setTool(nextTool)
@@ -3244,6 +3577,20 @@ export default function App() {
     if (exportDialogOpen) {
       if (event.key === 'Escape') { event.preventDefault(); setExportDialogOpen(false) }
       else if (event.ctrlKey || event.metaKey) event.preventDefault()
+      return
+    }
+    if (pageDialog || linkDialog) {
+      if (event.key === 'Escape') { event.preventDefault(); setPageDialog(null); setLinkDialog(null) }
+      else if (event.ctrlKey || event.metaKey) event.preventDefault()
+      return
+    }
+    if (organizing || comparison) {
+      const command = (event.ctrlKey || event.metaKey) && !event.altKey ? event.key.toLocaleLowerCase() : ''
+      if (event.key === 'Escape') { event.preventDefault(); setOrganizing(false); closeComparison() }
+      else if (organizing && command === 'z') { event.preventDefault(); if (event.shiftKey) redo(); else undo() }
+      else if (organizing && command === 'y') { event.preventDefault(); redo() }
+      else if (organizing && command === 'a' && pdf) { event.preventDefault(); setSelectedPages(new Set(Array.from({ length: pdf.numPages }, (_, index) => index))) }
+      else if (command) event.preventDefault()
       return
     }
     if (ocrDialog || ocrExportPrompt) {
@@ -3336,7 +3683,9 @@ export default function App() {
       const selected = window.getSelection()
       if (selected && !selected.isCollapsed) { selected.removeAllRanges(); return }
       // With nothing left to cancel, Escape leaves the editing tool: back to reading.
+      if (selectedComment) { setSelectedComment(null); return }
       if (tool !== 'hand' && tool !== 'select') changeTool('select')
+      else if (openGroup) closeGroup()
       return
     }
     if (!pdf || typing) return
@@ -3361,6 +3710,7 @@ export default function App() {
     else if (unmodified && event.key.toLocaleLowerCase() === 't') changeTool('addText')
     else if (unmodified && event.key.toLocaleLowerCase() === 'c') changeTool('crop')
     else if (event.key === 'Delete' && (textEdit || objectEdit)) deleteEditSelection()
+    else if (event.key === 'Delete' && selectedComment) { event.preventDefault(); void changeComment(selectedComment, { action: 'delete' }) }
     // Pages are deleted only from the Pages panel; Delete on a focused
     // bookmark or search result must never offer to delete pages.
     else if (event.key === 'Delete' && (document.activeElement as HTMLElement | null)?.closest('.thumbnails')) deletePages()
@@ -3474,7 +3824,7 @@ export default function App() {
             onChange={(event) => setPasswordDraft(event.target.value)}
             style={{ width: '100%', padding: '7px 9px', border: '1px solid var(--border-strong)', borderRadius: 6 }}
           />
-          {passwordRequest.wrong && <p role="alert" style={{ margin: '8px 0 0', color: '#b42318', fontSize: 11 }}>That password is incorrect.</p>}
+          {passwordRequest.wrong && <p role="alert" style={{ margin: '8px 0 0', color: 'var(--destructive)', fontSize: 12 }}>That password is incorrect.</p>}
         </div>
         <div className="export-dialog-footer">
           <Button variant="secondary" type="button" onClick={() => passwordRequest.resolve(null)}>Cancel</Button>
@@ -3499,7 +3849,7 @@ export default function App() {
             {[...new Set(saveReport.problems.map(problemText))].map((message) => <li key={message}>{message}</li>)}
           </ul>
           {saveReportBlocked && (
-            <p style={{ margin: 0, color: 'var(--muted)', fontSize: 11 }}>Nothing was written and your changes are all still here. Fix them and save again, or save now without these changes.</p>
+            <p style={{ margin: 0, color: 'var(--muted-foreground)', fontSize: 12 }}>Nothing was written and your changes are all still here. Fix them and save again, or save now without these changes.</p>
           )}
         </div>
         <div className="export-dialog-footer">
@@ -3581,9 +3931,42 @@ export default function App() {
         onRecognizeText={() => openOcrDialog('needed')}
         onBookmark={() => { if (pdf) toggleBookmark() }}
         onImmersive={() => { void toggleImmersive() }}
+        onFind={() => { setSidebarOpen(true); setSearchRequestId((request) => request + 1) }}
       />
 
       <div className="document-body">
+        <ToolRail active={organizing ? 'organize' : comparison ? 'compare' : activeGroup} disabled={!pdf} onAction={runRailAction} />
+        <div className="document-main">
+        {activeGroup && pdf && !organizing && !comparison && (
+          <ToolOptions
+            group={activeGroup}
+            tool={tool}
+            onTool={(next) => { setOpenGroup(activeGroup); changeTool(next) }}
+            onClose={closeGroup}
+            {...markStyleOf(markStyles, tool)}
+            onColor={(color) => changeMarkStyle({ color })}
+            onThickness={(thickness) => changeMarkStyle({ thickness })}
+            stamp={stampIndex}
+            onStamp={setStampIndex}
+            commentsOpen={commentsOpen}
+            onToggleComments={() => setCommentsOpen((open) => !open)}
+            onAddImage={() => { void addImageObject() }}
+            onPageMark={setPageDialog}
+            redactionCount={redactionMarks.length}
+            onApplyRedactions={() => setPageDialog('redact')}
+            onClearRedactions={() => {
+              const snapshot = currentSnapshot()
+              if (snapshot) addUndoSnapshot(snapshot)
+              setOverlays((current) => current.filter((overlay) => overlay.type !== 'redact'))
+              setSelectedComment(null)
+              setDirty(true)
+            }}
+            onRemoveHidden={() => { void removeHiddenInformation() }}
+            measure={measure}
+            onMeasure={(next) => { setMeasure(next); saveMeasureSettings(next) }}
+          />
+        )}
+        <div className="document-panes">
         {sidebarOpen && !pdf && <aside className="sidebar" aria-hidden="true" />}
         {sidebarOpen && pdf && (
           <Sidebar
@@ -3693,10 +4076,15 @@ export default function App() {
               onCancelObjectEdit={commitObjectEdit}
               onObjectRegionSelected={() => setSelectingObjectRegion(false)}
               onTextMarkup={addTextMarkup}
-              onInk={(index, points) => addInk(points, index)}
-              onRectangle={(index, rect) => addRectangle(rect, index)}
+              onInk={(index, points, displayRotation) => addInk(points, index, displayRotation)}
+              onRectangle={(index, rect) => addArea(rect, index)}
+              selectedComment={selectedComment}
+              onSelectComment={(index, id) => setSelectedComment(id ? { pageIndex: index, id } : null)}
+              onCommentAction={handleCommentAction}
+              onCommentGeometry={changeCommentGeometry}
+              onPlaceImageAt={(file, index, at) => { void placeDroppedImage(file, index, at) }}
               onCrop={(index, rect) => cropPage(rect, index)}
-              onPlaceSignature={(index, point, displayRotation) => { void placeSignature(index, point, displayRotation) }}
+              onPlaceSignature={(index, point, displayRotation) => { void placePoint(index, point, displayRotation) }}
               onNavigate={goToPage}
               onFormChange={changeFormValue}
               onRequestOcrOffer={requestOcrOffer}
@@ -3753,13 +4141,70 @@ export default function App() {
               if (objectEdit) commitObjectEditValue(objectEdit, false)
               setSelectingObjectRegion(false)
               setTool('select')
+              setOpenGroup(null)
             }}
           />
         )}
+        {commentsOpen && pdf && tool !== 'edit' && tool !== 'addText' && (
+          <CommentsPanel
+            items={[...fileComments, ...pendingComments(overlays)]}
+            loading={commentsLoading}
+            selected={selectedComment?.id ?? null}
+            editRequest={commentRequest}
+            author={author === 'Me' ? '' : author}
+            readOnly={passwordProtected}
+            onAuthor={(name) => { saveCommentAuthor(name); setAuthor(commentAuthor()) }}
+            onSelect={(item) => {
+              if (item.pageIndex !== pageIndex) goToPage(item.pageIndex)
+              setSelectedComment({ pageIndex: item.pageIndex, id: item.id })
+            }}
+            onChange={(item, change) => { void changeComment(item, change) }}
+            onEditStarted={() => setCommentRequest(null)}
+            onClose={() => setCommentsOpen(false)}
+          />
+        )}
+        </div>
+        {organizing && pdf && (
+          <OrganizePages
+            pdf={pdf}
+            current={pageIndex}
+            selected={selectedPages}
+            rotations={pageRotations}
+            onSelect={selectPage}
+            onSelectAll={() => setSelectedPages(new Set(Array.from({ length: pdf.numPages }, (_, index) => index)))}
+            onOpenPage={(index) => { setOrganizing(false); goToPage(index) }}
+            onReorder={reorderPages}
+            onRotate={(degrees) => rotatePages(degrees)}
+            onDelete={() => { void deletePages() }}
+            onDuplicate={() => { void duplicatePages() }}
+            onInsertBlank={() => { void insertBlankPage() }}
+            onInsertFiles={() => { void addPages() }}
+            onImportFiles={importDroppedPages}
+            onExtract={() => { void exportPages() }}
+            onSplit={() => setPageDialog('split')}
+            onClose={() => setOrganizing(false)}
+          />
+        )}
+        {comparison && <CompareView before={comparison.before} after={comparison.after} onClose={closeComparison} />}
+        </div>
       </div>
 
-      {/* While reading, the toolbar already shows the page; the bar appears with a tool's hint or a page selection. */}
-      {pdf && ((tool !== 'hand' && tool !== 'select') || selectedPages.size > 1) && <StatusBar tool={tool} pageIndex={pageIndex} pageCount={pdf.numPages} selectionCount={selectedPages.size} />}
+      {pageDialog && pdf && (() => {
+        const scope = { pageCount: pdf.numPages, currentPage: pageIndex, selectedPages: [...selectedPages].sort((a, b) => a - b) }
+        const close = () => setPageDialog(null)
+        const remove = (kind: 'headerFooter' | 'watermark') => { void applyPageMarks({ operation: { type: 'remove-marks', kind }, label: 'Removing…', done: kind === 'watermark' ? 'Watermark removed' : 'Header and footer removed' }) }
+        switch (pageDialog) {
+          case 'header-footer': return <HeaderFooterDialog scope={scope} fileName={documentFile.name} onSubmit={applyPageMarks} onRemove={() => remove('headerFooter')} onClose={close} />
+          case 'watermark': return <WatermarkDialog scope={scope} onSubmit={applyPageMarks} onRemove={() => remove('watermark')} onClose={close} />
+          case 'crop': return <CropDialog scope={scope} onSubmit={applyPageMarks} onClose={close} />
+          case 'protect': return <ProtectDialog onSubmit={saveProtectedCopy} onClose={close} />
+          case 'compress': return <CompressDialog size={bytes.byteLength} onSubmit={saveSmallerCopy} onClose={close} />
+          case 'split': return <SplitDialog pageCount={pdf.numPages} chapters={bookmarks.flatMap((bookmark) => !bookmark.depth && typeof bookmark.pageIndex === 'number' ? [{ title: bookmark.label, pageIndex: bookmark.pageIndex }] : [])} onSubmit={(parts) => { void splitDocument(parts) }} onClose={close} />
+          default: return <RedactDialog count={redactionMarks.length} pages={new Set(redactionMarks.map((mark) => mark.pageIndex)).size} onSubmit={(drawings) => { void applyRedactions(drawings) }} onClose={close} />
+        }
+      })()}
+      {linkDialog && pdf && <LinkDialog link={linkDialog} pageCount={pdf.numPages} onSubmit={(target) => { void applyLink(target) }} onDelete={() => { void applyLink(null) }} onClose={() => setLinkDialog(null)} />}
+
       {tool === 'sign' && pdf && !pendingSignature && (
         <SignaturePanel
           onUse={setPendingSignature}
