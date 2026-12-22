@@ -188,9 +188,8 @@ export function PrintDialog({ imageUrl, imageName, imageWidth, imageHeight, busy
       >
         <header className="image-print-header">
           <div>
-            <span className="image-print-kicker"><Printer aria-hidden="true" /> Print image</span>
-            <h2 id="image-print-title">Set up your print</h2>
-            <p id="image-print-description">Choose the paper and placement on the left. The right side shows the resulting sheet.</p>
+            <h2 id="image-print-title">Print</h2>
+            <p id="image-print-description" className="sr-only">Choose the printer, paper and placement. The preview shows the resulting sheet.</p>
           </div>
           <button type="button" disabled={locked} aria-label="Close print setup" onClick={onClose}><X /></button>
         </header>
@@ -293,7 +292,7 @@ export function PrintDialog({ imageUrl, imageName, imageWidth, imageHeight, busy
                   <code>{settings.background.toUpperCase()}</code>
                 </div>
               </label>
-              <label className="print-check-control"><input data-print-setting="grayscale" type="checkbox" checked={settings.grayscale} onChange={(event) => update({ grayscale: event.target.checked })} /><span>Print image and transparency background in grayscale</span></label>
+              <label className="print-check-control"><input data-print-setting="grayscale" type="checkbox" checked={settings.grayscale} onChange={(event) => update({ grayscale: event.target.checked })} /><span>Grayscale</span></label>
             </div>
 
             <div className="print-control-section print-last-section">
@@ -307,7 +306,7 @@ export function PrintDialog({ imageUrl, imageName, imageWidth, imageHeight, busy
 
           <section className="image-print-preview" aria-label="Live print preview">
             <div className="print-preview-heading">
-              <div><strong>Print preview</strong><span>{layout.paper.label} · {layout.settings.orientation}</span></div>
+              <div><strong>Preview</strong><span>{layout.paper.label} · {layout.settings.orientation}</span></div>
               <span>{millimetres(layout.image.widthMm)} × {millimetres(layout.image.heightMm)}</span>
             </div>
             <div className="print-preview-stage">
@@ -325,7 +324,6 @@ export function PrintDialog({ imageUrl, imageName, imageWidth, imageHeight, busy
               <span>Scale <strong>{scaleValue}%</strong></span>
             </div>
             {layout.clipped && <p className="print-preview-warning"><AlertTriangle /> Part of the image is outside the printable area and will be cropped.</p>}
-            <p className="print-preview-note">The sheet, margins, crop, position, background and grayscale treatment are passed to the print renderer exactly as shown. A printer may still impose its own unprintable edge.</p>
           </section>
         </div>
 
@@ -333,7 +331,7 @@ export function PrintDialog({ imageUrl, imageName, imageWidth, imageHeight, busy
           <span>{imageName} · {imageWidth.toLocaleString()} × {imageHeight.toLocaleString()} px</span>
           <div>
             <button type="button" disabled={locked} onClick={onClose}>Cancel</button>
-            <button type="button" className="print-submit" disabled={!canPrint} onClick={submit}><Printer />{locked ? 'Sending to printer…' : 'Print now'}</button>
+            <button type="button" className="print-submit" disabled={!canPrint} onClick={submit}><Printer />{locked ? 'Sending to printer…' : 'Print'}</button>
           </div>
         </footer>
       </div>

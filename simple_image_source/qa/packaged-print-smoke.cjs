@@ -162,7 +162,7 @@ async function main() {
       throw new Error(`${error.message}\nPrint handoff state: ${JSON.stringify(state)}\nTargets: ${JSON.stringify(targets.map((target) => ({ title: target.title, url: target.url })))}`)
     }
     printDirectory = ownedPrintDirectory(printSurface.url)
-    assert.equal(dialog.title, 'Set up your print')
+    assert.equal(dialog.title, 'Print')
     assert.equal(dialog.sideBySide, true)
     assert.equal(immediateHandoff.optionsFrozen, true)
     assert.ok(printDirectory, `The packaged print surface was not in an owned temporary directory: ${printSurface.url}`)

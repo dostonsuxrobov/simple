@@ -41,7 +41,7 @@ export function AdjustPanel(props: AdjustPanelProps) {
     <div className="adjust-panel" aria-label="Adjust">
       <div className="inspector-heading">
         <SlidersHorizontal />
-        <div><strong>Adjust</strong><span>{busy ? `Applying… ${Math.round((progress ?? 0) * 100)}%` : 'Preview updates as you drag'}</span></div>
+        <div><strong>Adjust</strong>{busy && <span>Applying… {Math.round((progress ?? 0) * 100)}%</span>}</div>
         <button className="adjust-close" type="button" aria-label="Apply and close" title="Apply and close" disabled={busy} onClick={props.onDone}><X /></button>
       </div>
       <div className="adjust-tabs" role="tablist" aria-label="Adjust">

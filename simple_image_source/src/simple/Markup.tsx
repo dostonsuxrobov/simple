@@ -374,7 +374,10 @@ export function MarkupLayer(props: MarkupLayerProps) {
       >
         {items.map((item) => (item.id === state.editingId ? null : <MarkupGraphic key={item.id} item={item} />))}
         {selectionBox && (
-          <rect className="markup-selection" x={selectionBox.x} y={selectionBox.y} width={selectionBox.width} height={selectionBox.height} vectorEffect="non-scaling-stroke" />
+          <>
+            <rect className="markup-selection is-under" x={selectionBox.x} y={selectionBox.y} width={selectionBox.width} height={selectionBox.height} vectorEffect="non-scaling-stroke" />
+            <rect className="markup-selection" x={selectionBox.x} y={selectionBox.y} width={selectionBox.width} height={selectionBox.height} vectorEffect="non-scaling-stroke" />
+          </>
         )}
         {selected && !editing && handlesOf(selected).map(({ handle, point }) => (
           <rect

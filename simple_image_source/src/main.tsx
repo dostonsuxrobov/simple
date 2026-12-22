@@ -37,6 +37,7 @@ import { INSPECTOR_STORAGE_KEY, inspectorOpenFromStored, storedInspectorOpen } f
 import { PrintDialog } from './PrintDialog'
 import type { ImagePrintSettings } from '../electron/print-layout.mjs'
 import type { ExportFormat, OpenImage, RevisionClock, SaveFormat } from './shared/session.ts'
+import './simple-io/shadcn.css'
 import './styles.css'
 import './simple/simple.css'
 import { carriesImages } from './advanced/dropTransfer.ts'
@@ -1144,7 +1145,6 @@ function App() {
       if (animated && !notices.some((notice) => /animated/i.test(notice))) notices.unshift('Animated image: only the first frame is editable. Save creates a still copy.')
       if (notices.length) notify(notices.join(' '))
       else if (payload.format === 'gif') notify('GIF opened as an editable first frame.')
-      else notify(`${payload.format.toUpperCase()} opened locally.`)
     } finally {
       ready?.close()
       if (url) URL.revokeObjectURL(url)
@@ -2261,6 +2261,9 @@ function App() {
     event.stopPropagation()
   }
 
+  // Colour, size and the colour picker show only while a paint tool is in use.
+  const painting = tool === 'brush' || tool === 'eraser' || tool === 'eyedropper'
+
   return (
     <main
       className="app-shell"
@@ -2294,7 +2297,7 @@ function App() {
         </div>
         <div className="title-actions">
           <button title="Open image (Ctrl+O)" onClick={() => void openDialog()}><FolderOpen /><span>Open</span></button>
-          <div ref={saveGroupRef} className="save-group">
+          <div ref={saveGroupRef} className={`save-group ${dirty || cropAdjusted || pendingSession ? '' : 'is-quiet'}`}>
             <button className="primary-button" disabled={!image || saving || Boolean(exporting) || printing || busy} title="Save (Ctrl+S)" onClick={() => void saveImage(false)}><Save /><span>{saving ? 'Saving…' : 'Save'}</span></button>
             <button
               className="primary-button split-button"
@@ -2344,7 +2347,7 @@ function App() {
                     <span><strong>{option.label}</strong><small>{option.detail}</small></span>
                   </button>
                 ))}
-                <p className="export-note">SVG input is rasterized at its displayed pixel dimensions. Vector paths are not preserved, so SVG export is not offered.</p>
+                {image.sourceFormat === 'svg' && <p className="export-note">SVG input is rasterized at its displayed pixel dimensions. Vector paths are not preserved, so SVG export is not offered.</p>}
               </div>
             )}
           </div>
@@ -2377,7 +2380,7 @@ function App() {
       <section className="toolbar" data-print-background aria-label="Image tools" aria-hidden={printSnapshot ? true : undefined} hidden={advanced.mode === 'advanced' || !showTools}>
         <div className="toolbar-row">
           <div className="tool-group">
-            <button className={tool === 'view' ? 'active' : ''} disabled={toolsDisabled} onClick={() => void chooseTool('view')} title="View"><MousePointer2 /><span>View</span></button>
+            <button className={tool === 'view' && simplePanel !== 'adjust' ? 'active' : ''} disabled={toolsDisabled} onClick={() => void chooseTool('view')} title="View"><MousePointer2 /><span>View</span></button>
             <button className={tool === 'crop' ? 'active' : ''} disabled={toolsDisabled} onClick={beginCrop} title="Crop"><Crop /><span>Crop</span></button>
             <button disabled={toolsDisabled} onClick={() => void rotate(false)} title="Rotate left"><RotateCcw /></button>
             <button disabled={toolsDisabled} onClick={() => void rotate(true)} title="Rotate right"><RotateCw /></button>
@@ -2391,9 +2394,9 @@ function App() {
           <div className="tool-group">
             <button className={tool === 'brush' ? 'active' : ''} disabled={toolsDisabled} onClick={() => void chooseTool('brush')} title="Brush"><Brush /><span>Brush</span></button>
             <button className={tool === 'eraser' ? 'active' : ''} disabled={toolsDisabled} onClick={() => void chooseTool('eraser')} title="Eraser"><Eraser /><span>Eraser</span></button>
-            <label className="color-control" title="Brush color"><input type="color" value={brushColor} onChange={(event) => setBrushColor(event.target.value)} /><span style={{ background: brushColor }} /></label>
-            <button className={`icon-tool ${tool === 'eyedropper' ? 'active' : ''}`} disabled={toolsDisabled} onClick={() => void chooseTool(tool === 'eyedropper' ? paintTool : 'eyedropper')} title="Pick a colour from the image (I; Alt+click while painting)" aria-label="Pick a colour from the image"><Pipette /></button>
-            <label className="size-control"><span>Size</span><input type="range" min="1" max={MAX_BRUSH_SIZE} value={brushSize} onChange={(event) => setBrushSize(Number(event.target.value))} /><output>{brushSize}px</output></label>
+            <label className="color-control" title="Brush color" hidden={!painting}><input type="color" value={brushColor} onChange={(event) => setBrushColor(event.target.value)} /><span style={{ background: brushColor }} /></label>
+            <button hidden={!painting} className={`icon-tool ${tool === 'eyedropper' ? 'active' : ''}`} disabled={toolsDisabled} onClick={() => void chooseTool(tool === 'eyedropper' ? paintTool : 'eyedropper')} title="Pick a colour from the image (I; Alt+click while painting)" aria-label="Pick a colour from the image"><Pipette /></button>
+            <label className="size-control" hidden={!painting}><span>Size</span><input type="range" min="1" max={MAX_BRUSH_SIZE} value={brushSize} onChange={(event) => setBrushSize(Number(event.target.value))} /><output>{brushSize}px</output></label>
           </div>
           <div className="toolbar-spacer" />
           <div className="tool-group">
@@ -2442,7 +2445,7 @@ function App() {
           ref={viewportRef}
           className={`viewport ${image ? '' : 'is-empty'} ${navigation.spaceHeld ? 'is-pan-ready' : ''} ${navigation.panning ? 'is-panning' : ''} ${tool === 'view' && image ? 'is-view-tool' : ''}`}
         >
-          {image && album.paths.length > 1 && (
+          {image && album.paths.length > 1 && tool === 'view' && simplePanel !== 'adjust' && (
             <>
               <button className="album-nav album-prev" title="Previous image (←)" aria-label="Previous image" onClick={() => stepAlbum(-1)}><ChevronLeft /></button>
               <button className="album-nav album-next" title="Next image (→)" aria-label="Next image" onClick={() => stepAlbum(1)}><ChevronRight /></button>
@@ -2452,14 +2455,13 @@ function App() {
           {!image && (
             <div className="welcome">
               <img src="./brand-icon.png" alt="" />
-              <h1>See every detail.</h1>
-              <p>Open, inspect, crop, rotate, adjust, mark up, print, or export a copy as PNG, JPEG, WebP, or PDF without uploading anything.</p>
+              <h1>Open an image</h1>
+              <p>Drop one anywhere in this window, paste with Ctrl+V, or choose a file. Nothing is uploaded.</p>
               <div className="welcome-actions">
-                <button className="welcome-primary" onClick={() => void openDialog()}><ImagePlus /> Open an image</button>
+                <button className="welcome-primary" onClick={() => void openDialog()}><FolderOpen /> Choose a file</button>
                 <button onClick={() => void window.simpleImage.newWindow()}><FileImage /> New window</button>
               </div>
               <div className="format-list">PNG · JPEG · WebP · GIF · BMP · SVG · AVIF</div>
-              <small>Or drop an image anywhere in this window, or paste one with Ctrl+V</small>
             </div>
           )}
           <div
@@ -2541,7 +2543,7 @@ function App() {
               <>
                 <div className="inspector-heading">
                   <FileImage />
-                  <div><strong>Image details</strong><span>Read from this asset</span></div>
+                  <div><strong>Image details</strong></div>
                   <button className="inspector-close" type="button" aria-label="Close image details" title="Close image details (F4)" onClick={() => setInspectorOpen(false)}><X /></button>
                 </div>
                 <dl>
@@ -2552,8 +2554,8 @@ function App() {
                   <div><dt>Color</dt><dd>{image.hasAlpha ? 'RGBA · transparency' : 'RGB · opaque'}</dd></div>
                   <div><dt>File size</dt><dd>{formatBytes(image.size)}</dd></div>
                 </dl>
-                <div className="privacy-note"><span />Processed locally on this computer</div>
-                <div className="inspector-section">
+                <div className="privacy-note">Processed on this computer only</div>
+                <div className="inspector-section" hidden={!painting}>
                   <strong>Painting</strong>
                   <div className="paint-preview"><span style={{ width: Math.min(64, brushSize), height: Math.min(64, brushSize), background: tool === 'eraser' ? 'transparent' : brushColor }} /></div>
                   <div className="paint-values"><span>{tool === 'eraser' ? 'Eraser' : 'Brush'}</span><span>{brushSize} px</span></div>
@@ -2570,7 +2572,7 @@ function App() {
 
       <footer className="statusbar" data-print-background aria-hidden={printSnapshot ? true : undefined} hidden={advanced.mode === 'advanced'}>
         <div>
-          {image ? <><strong>{image.sourceFormat.toUpperCase()}</strong><span>{dimensions.width.toLocaleString()} × {dimensions.height.toLocaleString()} px</span><span>{formatBytes(image.size)}</span></> : <span>Local image workspace</span>}
+          {image ? <><strong>{image.sourceFormat.toUpperCase()}</strong><span>{dimensions.width.toLocaleString()} × {dimensions.height.toLocaleString()} px</span><span>{formatBytes(image.size)}</span></> : <span>No image open</span>}
           {image && readout.readout && (
             <span className="pixel-readout">
               x {readout.readout.x} y {readout.readout.y}

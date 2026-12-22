@@ -209,7 +209,7 @@ app.whenReady().then(async () => {
       await fs.writeFile(path.join(__dirname, 'print-smoke-result.json'), JSON.stringify(result, null, 2), 'utf8')
     }
     if (
-      defaultLayout.title !== 'Set up your print'
+      defaultLayout.title !== 'Print'
       || defaultLayout.paper !== 'letter'
       || defaultLayout.orientation !== 'portrait'
       || defaultLayout.scaleMode !== 'fit'
