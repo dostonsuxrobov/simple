@@ -121,7 +121,25 @@ async function largeMerges() {
   }
 }
 
+// A link over whole columns stays on the filled cells, and the rest is announced.
+async function largeLinkRange() {
+  const book = new ExcelJS.Workbook()
+  const sheet = book.addWorksheet('Main')
+  sheet.getCell('A1').value = 'inside'
+  sheet.getCell('D1').value = 'outside'
+  const zip = await JSZip.loadAsync(Buffer.from(await book.xlsx.writeBuffer()))
+  const part = 'xl/worksheets/sheet1.xml'
+  zip.file(part, (await zip.file(part).async('string')).replace('</sheetData>', '</sheetData><hyperlinks><hyperlink ref="A1:B1048576" location="Main!D1"/></hyperlinks>'))
+  const { payload, mergeBase } = await importWorkbookBytes('links.xlsx', await zip.generateAsync({ type: 'nodebuffer' }))
+  assert.equal(payload.workbook.sheets[0].cells.A1.hyperlink, '#Main!D1')
+  assert.equal(payload.workbook.sheets[0].cells.D1.hyperlink, undefined)
+  assert.match(JSON.stringify(payload.warnings), /covers a very large range/)
+  const again = await importWorkbookBytes('links.xlsx', await serializeWorkbook(payload.workbook, 'xlsx', { baseBytes: mergeBase, sourceFormat: 'xlsx' }))
+  assert.equal(again.payload.workbook.sheets[0].cells.A1.hyperlink, '#Main!D1')
+}
+
 async function main() {
+  await largeLinkRange()
   await largeMerges()
   await largeNames()
   await dateFormattedResults()

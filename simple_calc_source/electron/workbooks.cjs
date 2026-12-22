@@ -1011,11 +1011,25 @@ function rangeAddresses(ref, limit = 10_000) {
   return addresses
 }
 
-/** Attach hyperlinks ExcelJS could not attach: in-workbook places, formula cells, range refs. */
+/**
+ * Attach hyperlinks ExcelJS could not attach: in-workbook places, formula cells, range refs.
+ * Returns whether a link covers a range too large to visit; there only filled cells get it.
+ */
 function applyCapturedHyperlinks(cells, links, stats) {
+  let oversized = false
   for (const link of Array.isArray(links) ? links : []) {
     const single = normalizeAddress(link.ref)
-    const addresses = single ? [single] : rangeAddresses(link.ref) || []
+    let addresses = single ? [single] : rangeAddresses(link.ref)
+    if (!addresses) {
+      const range = normalizeRange(String(link.ref || ''))
+      if (!range) continue
+      const { s, e } = XLSX.utils.decode_range(range)
+      oversized = true
+      addresses = Object.keys(cells).filter((address) => {
+        const { r, c } = XLSX.utils.decode_cell(address)
+        return r >= s.r && r <= e.r && c >= s.c && c <= e.c
+      })
+    }
     for (const address of addresses) {
       let cell = cells[address]
       if (!cell) {
@@ -1027,6 +1041,7 @@ function applyCapturedHyperlinks(cells, links, stats) {
       if (link.tooltip) cell.hyperlinkTooltip = link.tooltip
     }
   }
+  return oversized
 }
 
 function isCheckboxRule(rule) {
@@ -1176,7 +1191,9 @@ function excelJSSheetToModel(worksheet, index, stats, warnings, date1904 = false
     model.dataValidationsTruncated = true
     warnings.push(`Sheet "${worksheet.name}" has more than ${MAX_VALIDATION_AREAS.toLocaleString('en-US')} separate data-validation ranges; its original rules are kept when saving, so validation changes on that sheet are not saved.`)
   }
-  applyCapturedHyperlinks(cells, hyperlinks, stats)
+  if (applyCapturedHyperlinks(cells, hyperlinks, stats)) {
+    warnings.push(`A link on sheet "${worksheet.name}" covers a very large range; only the cells with content keep it when saving.`)
+  }
   markCheckboxCells(cells, model.dataValidations)
   const conditionalFormattings = Array.isArray(worksheet.conditionalFormattings) ? worksheet.conditionalFormattings : []
   if (conditionalFormattings.length) {
