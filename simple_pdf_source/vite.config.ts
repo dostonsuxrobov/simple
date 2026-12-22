@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { dirname, join } from 'node:path'
 import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 
@@ -135,8 +136,33 @@ function simpleOcrAssets(): Plugin {
   }
 }
 
+/**
+ * Character maps for Asian text and the standard symbol fonts, which many PDFs
+ * use without embedding them. pdf.js reads one only when a document needs it.
+ */
+function pdfJsData(): Plugin {
+  const root = dirname(require.resolve('pdfjs-dist/package.json'))
+  const folders = ['cmaps', 'standard_fonts']
+  return {
+    name: 'simple-pdfjs-data',
+    configureServer(server) {
+      server.middlewares.use((request, response, next) => {
+        const [, folder, name] = /^\/pdfjs\/(cmaps|standard_fonts)\/([\w.-]+)$/.exec(new URL(request.url ?? '/', 'http://localhost').pathname) ?? []
+        if (!folder || !readdirSync(join(root, folder)).includes(name)) return next()
+        response.setHeader('Content-Type', 'application/octet-stream')
+        response.end(readFileSync(join(root, folder, name)))
+      })
+    },
+    generateBundle() {
+      for (const folder of folders) {
+        for (const name of readdirSync(join(root, folder))) this.emitFile({ type: 'asset', fileName: `pdfjs/${folder}/${name}`, source: readFileSync(join(root, folder, name)) })
+      }
+    },
+  }
+}
+
 export default defineConfig({
-  plugins: [react(), simpleOcrAssets()],
+  plugins: [react(), simpleOcrAssets(), pdfJsData()],
   base: './',
   server: {
     port: 5173,

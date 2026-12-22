@@ -20,7 +20,11 @@ export async function loadPdf(bytes: Uint8Array, onPassword?: (update: (password
     // Keep dynamic evaluation disabled for untrusted PDFs. The largest opening
     // wins come from avoiding duplicate work rather than weakening this guard.
     isEvalSupported: false,
-    useWorkerFetch: true,
+    // Read by the page: a worker cannot fetch file:// addresses.
+    useWorkerFetch: false,
+    cMapUrl: new URL('pdfjs/cmaps/', document.baseURI).href,
+    cMapPacked: true,
+    standardFontDataUrl: new URL('pdfjs/standard_fonts/', document.baseURI).href,
     // Retain decoded embedded-font bytes so a text edit can reuse the PDF's
     // original face when it is written back instead of silently substituting.
     fontExtraProperties: true,
