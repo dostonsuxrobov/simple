@@ -3,10 +3,10 @@
  * decorations (never printed or exported), and Word's right-click choices on top of the
  * editor's own context menu: suggestions, Ignore, Ignore all and Add to dictionary.
  *
- * The dictionary is the Windows Spell Checking API reached through the preload bridge
- * (fully offline); src/spellcheck.ts does the tokenizing, caching and batching. Checks
- * run shortly after each committed edit and only look up words not seen before, so
- * typing stays fast. The word being typed is left alone until the caret leaves it.
+ * The dictionary is this computer's own checker (Windows Spell Checking, Aspell or
+ * Hunspell) reached through the preload bridge, fully offline; src/spellcheck.ts does the
+ * tokenizing, caching and batching. Checks run shortly after each committed edit and only
+ * judge changed paragraphs, so typing stays fast; without a checker nothing runs at all. The word being typed is left alone until the caret leaves it.
  * Review > Spelling turns the underlines off and on; the choice is remembered on this
  * computer.
  */
@@ -35,7 +35,7 @@ export interface SpellingOptions {
   focusEditor(): boolean;
   /** Replaces [start, end) of a paragraph as one undoable edit; false when it could not. */
   replaceText(blockId: string, start: number, end: number, text: string): boolean;
-  /** Fallback language when Windows reports none (BCP 47). */
+  /** Fallback language when the system reports none (BCP 47). */
   language?: string;
   /** Called when the on/off state or availability changes (to refresh the ribbon toggle). */
   onStateChange?(): void;
@@ -110,6 +110,8 @@ export function createSpelling(options: SpellingOptions): Spelling {
   let disposed = false;
   let lastCaret = "";
   let shown: SpellIssue[] = [];
+  /** The marks the editor has now; null when it has none or was replaced. */
+  let drawn: readonly SpellIssue[] | null = null;
   const ignoredOnce = new Set<string>();
   const cleanups: Array<() => void> = [];
 
@@ -123,19 +125,27 @@ export function createSpelling(options: SpellingOptions): Spelling {
     return caret ? `${caret.blockId}:${caret.offset}` : "";
   };
 
+  const clear = () => {
+    drawn = null;
+    bridge.clearDecorations();
+  };
+
   const draw = () => {
     if (!checker || !enabled || handle.getMode() === "view") {
-      bridge.clearDecorations();
+      clear();
       return;
     }
     shown = withoutIgnored(checker.issues, ignoredOnce).slice(0, MAX_MARKS);
+    // The same marks stay as they are; the editor places them again with every layout.
+    if (drawn && drawn.length === shown.length && drawn.every((issue, index) => issue.blockId === shown[index].blockId && issue.start === shown[index].start && issue.end === shown[index].end)) return;
+    drawn = shown;
     bridge.setDecorations(checker.decorations(shown));
   };
 
   const run = async () => {
     timer = null;
     firstScheduled = 0;
-    if (!checker || !enabled || disposed) return shown;
+    if (!checker || !enabled || !available || disposed) return shown;
     const current = generation += 1;
     const model = handle.getDocument();
     lastCaret = caretKey();
@@ -146,9 +156,9 @@ export function createSpelling(options: SpellingOptions): Spelling {
       return shown;
     }
     if (disposed || current !== generation) return shown;
-    if (!checker.available && available) {
-      available = false;
-      options.onStateChange?.();
+    if (!checker.available) {
+      setAvailable(false);
+      return shown;
     }
     // An edit landed while words were looked up: check again (cached words are instant).
     if (handle.getDocument() !== model) {
@@ -159,8 +169,20 @@ export function createSpelling(options: SpellingOptions): Spelling {
     return shown;
   };
 
+  const setAvailable = (next: boolean) => {
+    if (next === available) return;
+    available = next;
+    if (!next) {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = null;
+      shown = [];
+      clear();
+    }
+    options.onStateChange?.();
+  };
+
   const schedule = (delay = CHECK_DELAY_MS) => {
-    if (!checker || !enabled || disposed) return;
+    if (!checker || !enabled || !available || disposed) return;
     const now = Date.now();
     if (!firstScheduled) firstScheduled = now;
     if (timer !== null) window.clearTimeout(timer);
@@ -182,8 +204,7 @@ export function createSpelling(options: SpellingOptions): Spelling {
     void Promise.resolve(options.api?.getLanguages?.()).then((languages) => {
       if (!languages) return;
       if (languages.available === false) {
-        available = false;
-        options.onStateChange?.();
+        setAvailable(false);
         return;
       }
       const preferred = languages.preferred || languages.languages?.[0];
@@ -340,20 +361,21 @@ export function createSpelling(options: SpellingOptions): Spelling {
         timer = null;
         generation += 1;
         shown = [];
-        bridge.clearDecorations();
+        clear();
       }
       options.onStateChange?.();
     },
     schedule,
     selectionChanged() {
-      if (!enabled || !checker) return;
+      if (!enabled || !available || !checker) return;
       if (caretKey() !== lastCaret) schedule(120);
     },
     documentReplaced() {
       ignoredOnce.clear();
       shown = [];
-      if (!enabled) {
-        bridge.clearDecorations();
+      drawn = null;
+      if (!enabled || !available) {
+        clear();
         return;
       }
       schedule(0);

@@ -9,12 +9,9 @@ const {
   IMPORT_FORMATS, MAX_FILE_BYTES, MAX_IMPORT_BYTES, OPEN_DIALOG_FILTERS, UNSUPPORTED_FILE_MESSAGE,
   documentOpenKind, isOpenableDocumentPath, validateDocxBytes, wordPackageInfo,
 } = require('./docx-files.cjs')
-const { LEGACY_CONTENT_LABELS, sniffLegacyDocContent, validateLegacyDocBytes } = require('./legacy-doc.cjs')
-const { convertLegacyDocToDocx } = require('./document-files.cjs')
 const { needsOfficeLayout } = require('./document-layout.cjs')
 const { availableExportFormats, exportFormat, validateExportContent } = require('./export-files.cjs')
 const { isStalePrintDirectory, loadPdfForPrinting, printWebContentsSilently, PRINT_DIRECTORY_PREFIX } = require('./print-host.cjs')
-const { composePrintPdf, nativePrintOptions, resolvePrinter, validatePdfBytes } = require('./print-layout.cjs')
 const { createFontCatalog } = require('./document-fonts.cjs')
 const { findOfficeConverter, convertOfficeBytes } = require('./office-converter.cjs')
 const { dialogDefaultPath, isAbsoluteDocumentPath, safeStem, sameFilePath } = require('./document-paths.cjs')
@@ -22,7 +19,6 @@ const { proposedSiblingPath, writeBesideSource } = require('./sibling-save.cjs')
 const { documentShortcutAction } = require('./shortcuts.cjs')
 const { createRecentFiles, createRecoveryStore } = require('./state-files.cjs')
 const { chooseSaveTarget, ensureExtension } = require('./save-target.cjs')
-const { repairDocxPackage } = require('./docx-repair.cjs')
 const { configureSpellingSession, createSpellHost, createUserDictionary, registerSpellingIpc } = require('./spelling.cjs')
 const { registerSharedIo, bridgeArguments } = require('./simple-io/io-ipc.cjs')
 const { sweep } = require('./simple-io/io-core.cjs')
@@ -30,7 +26,13 @@ const { safeWriteFile } = require('./simple-io/safe-write.cjs')
 const guard = require('./simple-io/document-guard.cjs')
 const stores = require('./simple-io/stores.cjs')
 const officeEngine = require('./simple-io/office-engine.cjs')
-const JSZip = require('jszip')
+
+// These bring large libraries (word-extractor, cfb, jszip, pdf-lib) that most windows
+// never need, so each loads when it is first used.
+const legacyDoc = () => require('./legacy-doc.cjs')
+const documentFiles = () => require('./document-files.cjs')
+const docxRepair = () => require('./docx-repair.cjs')
+const printLayout = () => require('./print-layout.cjs')
 
 const IO_MODULE = 'docs'
 
@@ -171,9 +173,9 @@ async function loadLegacyDocBytes(bytes, fileName, sourcePath) {
   }
   // RTF, HTML, web archives and Word 2003 XML saved with a .doc name open
   // natively, as in Word. They are never overwritten with DOCX bytes.
-  const content = sniffLegacyDocContent(bytes)
-  if (content && Object.hasOwn(LEGACY_CONTENT_LABELS, content)) {
-    const converted = await convertLegacyDocToDocx(bytes, { title: fileName })
+  const content = legacyDoc().sniffLegacyDocContent(bytes)
+  if (content && Object.hasOwn(legacyDoc().LEGACY_CONTENT_LABELS, content)) {
+    const converted = await documentFiles().convertLegacyDocToDocx(bytes, { title: fileName })
     return {
       data: new Uint8Array(converted.data),
       name: `${safeStem(fileName)}.docx`,
@@ -191,7 +193,7 @@ async function loadLegacyDocBytes(bytes, fileName, sourcePath) {
   // Prepare the reading/printing view while the editable conversion runs.
   // The bounded engine cache makes the later preview request reuse this work.
   if (await findOfficeConverter()) void convertOfficeBytes({ bytes, inputExtension: 'doc', outputExtension: 'pdf', filter: 'writer_pdf_Export' }).catch(() => {})
-  const converted = await convertLegacyDocToDocx(bytes, { title: fileName })
+  const converted = await documentFiles().convertLegacyDocToDocx(bytes, { title: fileName })
   return {
     data: new Uint8Array(converted.data),
     name: converted.conversionMethod === 'layout' ? fileName : `${safeStem(fileName)}.docx`,
@@ -217,7 +219,7 @@ async function loadLegacyDocBytes(bytes, fileName, sourcePath) {
 async function officeLayoutFor(validated) {
   if (!await findOfficeConverter()) return undefined
   try {
-    const zip = await JSZip.loadAsync(validated)
+    const zip = await require('jszip').loadAsync(validated)
     const parts = Object.keys(zip.files).filter((name) => /^word\/(document|header\d+|footer\d+)\.xml$/.test(name))
     for (const name of parts) {
       const xml = await zip.file(name)?.async('string')
@@ -342,7 +344,7 @@ async function printPdf(input, owner, contents) {
   }
   let printer
   try {
-    printer = resolvePrinter(printers, input?.deviceName)
+    printer = printLayout().resolvePrinter(printers, input?.deviceName)
   } catch (error) {
     return { success: false, failureReason: error instanceof Error ? error.message : String(error) }
   }
@@ -351,7 +353,7 @@ async function printPdf(input, owner, contents) {
   let printWindow = null
   const cleanup = () => fs.rm(directory, { recursive: true, force: true }).catch(() => {})
   try {
-    await fs.writeFile(pdfPath, validatePdfBytes(input?.data))
+    await fs.writeFile(pdfPath, printLayout().validatePdfBytes(input?.data))
     printWindow = new BrowserWindow({
       ...(owner ? { parent: owner } : {}),
       show: false,
@@ -368,7 +370,7 @@ async function printPdf(input, owner, contents) {
       if (url !== pathToFileURL(pdfPath).href) event.preventDefault()
     })
     await loadPdfForPrinting(printWindow, pathToFileURL(pdfPath).href)
-    const options = nativePrintOptions({ ...input, deviceName: printer.name })
+    const options = printLayout().nativePrintOptions({ ...input, deviceName: printer.name })
     const printed = await printWebContentsSilently(printWindow.webContents, options)
     if (printWindow && !printWindow.isDestroyed()) printWindow.destroy()
     await cleanup()
@@ -493,7 +495,7 @@ function registerIpc() {
     if (!['doc', 'docx'].includes(extension)) throw new Error('Unsupported original document format.')
     const bytes = toBytes(input?.data)
     if (!bytes.length || bytes.length > MAX_FILE_BYTES) throw new Error('The original document is empty or too large.')
-    return new Uint8Array(validatePdfBytes(await convertOfficeBytes({ bytes, inputExtension: extension, outputExtension: 'pdf', filter: 'writer_pdf_Export' })))
+    return new Uint8Array(printLayout().validatePdfBytes(await convertOfficeBytes({ bytes, inputExtension: extension, outputExtension: 'pdf', filter: 'writer_pdf_Export' })))
   })
   ipcMain.handle('file:open-dialog', async (event) => {
     const result = await showOpenDialogFor(event, {
@@ -550,11 +552,11 @@ function registerIpc() {
     }
     target = ensureExtension(path.resolve(target), extension)
     if (format === 'doc') data = input.sourceData
-      ? validateLegacyDocBytes(input.sourceData)
-      : validateLegacyDocBytes(await convertOfficeBytes({ bytes: data, inputExtension: 'docx', outputExtension: 'doc', filter: 'MS Word 97' }))
+      ? legacyDoc().validateLegacyDocBytes(input.sourceData)
+      : legacyDoc().validateLegacyDocBytes(await convertOfficeBytes({ bytes: data, inputExtension: 'docx', outputExtension: 'doc', filter: 'MS Word 97' }))
     else if (!input.expectedHash || sha256(data) !== input.expectedHash) {
       // Never alter bytes identical to the file on disk; repair edited packages.
-      const repaired = await repairDocxPackage(data)
+      const repaired = await docxRepair().repairDocxPackage(data)
       data = repaired.bytes
       warnings = repaired.warnings
     }
@@ -585,7 +587,7 @@ function registerIpc() {
     const sourcePath = context.sourcePath
     if (!sourcePath) throw new Error('Simple does not know where the original document is. Use Save as to choose a location.')
     if (input?.sourcePath && !sameFilePath(input.sourcePath, sourcePath)) throw new Error('This window’s original document has changed. Use Save as to choose a location.')
-    const repaired = await repairDocxPackage(validateDocxBytes(input?.data))
+    const repaired = await docxRepair().repairDocxPackage(validateDocxBytes(input?.data))
     const target = await writeBesideSource(sourcePath, repaired.bytes, atomicWrite)
     rememberDocument(event.sender, { sourcePath: target, path: target, kind: 'docx' })
     await recentFiles.add(target)
@@ -615,7 +617,7 @@ function registerIpc() {
       throw new Error('Word 97–2003 (.doc) export needs a local Office engine, and none is installed on this computer. Export a Word document (.docx) instead.')
     }
     if (definition.id === 'docx' || definition.id === 'doc') {
-      const repaired = await repairDocxPackage(validateDocxBytes(data))
+      const repaired = await docxRepair().repairDocxPackage(validateDocxBytes(data))
       data = repaired.bytes
       warnings = repaired.warnings
     }
@@ -626,11 +628,11 @@ function registerIpc() {
       filters: [{ name: definition.label, extensions: [definition.extension.slice(1)] }],
     }, definition.extension)
     if (!target) return null
-    if (definition.id === 'doc') data = validateLegacyDocBytes(await convertOfficeBytes({ bytes: data, inputExtension: 'docx', outputExtension: 'doc', filter: 'MS Word 97' }))
+    if (definition.id === 'doc') data = legacyDoc().validateLegacyDocBytes(await convertOfficeBytes({ bytes: data, inputExtension: 'docx', outputExtension: 'doc', filter: 'MS Word 97' }))
     await atomicWrite(target, data)
     return { path: target, name: path.basename(target), ...(warnings.length ? { warnings } : {}) }
   })
-  ipcMain.handle('file:compose-print-pdf', (_event, input) => composePrintPdf(input))
+  ipcMain.handle('file:compose-print-pdf', (_event, input) => printLayout().composePrintPdf(input))
   ipcMain.handle('print:list-printers', async (event) => (await event.sender.getPrintersAsync()).map(printerSummary))
   ipcMain.handle('file:print-pdf', (event, input) => printPdf(input, callingWindow(event), event.sender))
   ipcMain.handle('recent:list', () => recentFiles.list())

@@ -879,5 +879,54 @@ function editorAdapterDefinitions() {
         ['exportPdf: () => bB("pdf"),', 'exportPdf: (m) => bB("pdf", m),'],
       ],
     },
+    {
+      // The change log only feeds collaboration, which Simple does not offer, yet it kept
+      // every keystroke for the life of the window. Undo keeps the latest 300 steps, and a
+      // step of continuous typing ends after 400 operations.
+      marker: '// SIMPLE_WORDCANVAS_LEAN_HISTORY_V1',
+      edits: [
+        ['return this.version++, this.log.push(Q), this.sink?.(Q), Q;', 'return this.version++, this.sink?.(Q), Q;'],
+        ['B.origin === "typing" && B.time - g.time < vs) {', 'B.origin === "typing" && B.time - g.time < vs && g.ops.length < 400) {'],
+        ['    this.closeRun(), this.undoStack.push(B);\n  }', '    this.closeRun(), this.undoStack.push(B), this.undoStack.length > 300 && this.undoStack.shift();\n  }'],
+      ],
+    },
+    {
+      // The bundled faces are registered without their bytes; Chromium reads a file when
+      // text first uses it. Only the default body face loads at start, a document's own
+      // faces load before its first layout, and a face first used later causes one new
+      // layout. The start document is empty instead of the engine's 23-page sample.
+      marker: '// SIMPLE_WORDCANVAS_LAZY_FONTS_V1',
+      edits: [
+        ['let xQ = null;\n', `let xQ = null;
+const simpleLazyFaces = /* @__PURE__ */ new Set();
+function simpleLazyFace(family, url, face) {
+  const font = new FontFace(family, \`url("\${url.href ?? url}")\`, { weight: face.weight, style: face.style });
+  return simpleLazyFaces.add(font), document.fonts.add(font), font;
+}
+async function simplePreloadFonts(doc) {
+  if (typeof document > "u" || !("fonts" in document)) return;
+  const wanted = /* @__PURE__ */ new Set(), visit = (value) => {
+    if (!value || typeof value != "object") return;
+    if (typeof value.fontFamily == "string") wanted.add(\`\${value.italic ? "italic " : ""}\${value.bold ? 700 : 400} 16px \${AF(BF(value.fontFamily)).clone}\`);
+    if (value.kind === "equation" || value.equation || value.math) wanted.add("400 16px StixTwoMath");
+    for (const key in value) typeof value[key] == "object" && visit(value[key]);
+  };
+  visit(doc.blocks), visit(doc.section), visit(doc.stylesheet), visit(doc.footnotes), visit(doc.endnotes);
+  // Faces loaded here are laid out right away; they need no second layout.
+  for (const faces of await Promise.all([...wanted].map((font) => document.fonts.load(font).catch(() => [])))) for (const face of faces) simpleLazyFaces.delete(face);
+}
+`],
+        ['B = await (await fetch(A)).arrayBuffer(), g = new FontFace("StixTwoMath", B, { weight: "400", style: "normal" });\n      await g.load(), document.fonts.add(g);', 'B = simpleLazyFace("StixTwoMath", A, { weight: "400", style: "normal" });'],
+        ...[['ke', 'CJK'], ['Se', 'Arabic'], ['ue', 'Hebrew']].map(([family, name]) => [
+          `B = await (await fetch(A)).arrayBuffer(), g = Object.values(Bc).map(\n        (I) => new FontFace(${family}, B, { weight: I.weight, style: I.style })\n      );\n      await Promise.all(g.map((I) => I.load()));\n      for (const I of g) document.fonts.add(I);\n      return !0;\n    } catch (A) {\n      return console.warn(\`[wordcanvas] failed to load the bundled ${name}`,
+          `B = Object.values(Bc).map((I) => simpleLazyFace(${family}, A, I));\n      return B.length === 0;\n    } catch (A) {\n      return console.warn(\`[wordcanvas] failed to load the bundled ${name}`,
+        ]),
+        ['    ), g = await Promise.all(B.map((e) => fetch(e.url))), I = g.reduce(', '    );\n    if (B.length > 0) {\n      for (const e of B) simpleLazyFace(e.fam, e.url, Bc[e.style]);\n      await document.fonts.load("400 16px Carlito").catch((e) => console.warn("[wordcanvas] the default font could not be loaded", e)), A?.(1, 1);\n      return;\n    }\n    const g = await Promise.all(B.map((e) => fetch(e.url))), I = g.reduce('],
+        ['  const kB = rD(() => xD(S));\n', '  const kB = rD(() => xD(S));\n  document.fonts.addEventListener("loadingdone", (m) => {\n    !c.signal.aborted && m.fontfaces.some((zA) => simpleLazyFaces.has(zA)) && s.refreshFonts();\n  }, { signal: c.signal });\n'],
+        ['  } else\n    S = Jc();\n  S.stylesheet ||', '  } else\n    S = { section: { pageWidthPx: 816, pageHeightPx: 1056, marginPx: { top: 96, right: 96, bottom: 96, left: 96 } }, blocks: [{ kind: "paragraph", id: Jg(), revision: 0, runs: [{ text: "", style: { ...de, fontFamily: "Calibri, sans-serif" } }], style: gw }] };\n  S.stylesheet ||'],
+        ['h(kA, performance.now() - zA), AA(kA.doc), lA();', 'h(kA, performance.now() - zA), await simplePreloadFonts(kA.doc), AA(kA.doc), lA();'],
+        ['    getDocument: () => s.getDocument(),\n    createChild:', '    getDocument: () => s.getDocument(),\n    preloadFonts: (m) => simplePreloadFonts(m),\n    registerFonts: async (m) => {\n      const zA = await vU({ fonts: m }), k = m.filter((kA) => zA.has(xw(kA.family)));\n      return k.length > 0 && (g.register({ fonts: k }), B.fonts = { ...B.fonts, fonts: [...B.fonts.fonts, ...k] }, s.refreshFonts()), k;\n    },\n    createChild:'],
+      ],
+    },
   ];
 }

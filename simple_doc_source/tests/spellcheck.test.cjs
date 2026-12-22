@@ -134,6 +134,32 @@ test("checker batches unknown words, caches results and reports decoration range
   assert.deepEqual(clicked, ["wrods", 7]);
 });
 
+test("only changed paragraphs are read and judged again", async () => {
+  const { SpellChecker } = await load();
+  const checker = new SpellChecker(fakeBackend(), { language: "en-US" });
+  let reads = 0;
+  const watched = (id, text) => {
+    const block = paragraph(id, text);
+    const runs = block.runs;
+    return Object.defineProperty(block, "runs", { get() { reads += 1; return runs; } });
+  };
+  const first = watched("a", "this is teh test");
+  const second = watched("b", "the wrod");
+  assert.deepEqual((await checker.checkDocument({ blocks: [first, second] })).map((issue) => issue.word), ["teh", "wrod"]);
+  assert.equal(reads, 2);
+  const edited = watched("b", "the word and wrod");
+  const issues = await checker.checkDocument({ blocks: [first, edited] });
+  assert.equal(reads, 3, "the unchanged paragraph is not read again");
+  assert.deepEqual(issues.map((issue) => [issue.word, issue.start]), [["teh", 8], ["wrod", 13]]);
+  // A dictionary change judges every paragraph again.
+  checker.addToDictionary("teh");
+  assert.deepEqual((await checker.checkDocument({ blocks: [first, edited] })).map((issue) => issue.word), ["wrod"]);
+  checker.ignoreAll("wrod");
+  assert.deepEqual(await checker.checkDocument({ blocks: [first, edited] }), []);
+  checker.setUserDictionary({ words: [], ignored: [] });
+  assert.deepEqual((await checker.checkDocument({ blocks: [first, edited] })).map((issue) => issue.word), ["teh", "wrod"]);
+});
+
 test("concurrent checks share in-flight lookups", async () => {
   const { SpellChecker } = await load();
   const backend = fakeBackend();

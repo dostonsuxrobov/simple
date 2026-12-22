@@ -95,6 +95,12 @@ test('without a dictionary on this computer nothing is marked and the switch say
   assert.deepEqual(env.state.decorations, [])
   assert.equal(spelling.available, false)
   assert.deepEqual(changes, [false])
+  // From here on nothing is read or looked up any more.
+  env.handle.getDocument = () => assert.fail('the document is not scanned without a dictionary')
+  assert.deepEqual(await spelling.checkNow(), [])
+  spelling.documentReplaced()
+  spelling.schedule(0)
+  await new Promise((resolve) => setTimeout(resolve, 20))
   const none = createSpelling({ ...env, api: null, notify() {}, focusEditor: () => true, replaceText: () => true })
   assert.equal(none.available, false, 'no preload bridge, no spelling')
   assert.deepEqual(await none.checkNow(), [])

@@ -111,6 +111,8 @@ Ctrl+Backspace and Ctrl+Delete delete to the previous or next word boundary as o
 `editorAdapterDefinitions()` holds small, independent edits of the same editor module. Each has its own marker and runs after SIMPLE_HOOKS, so an install that already carries the hooks takes a new adapter without a reinstall. Never change the edits behind a released marker; add a new marker instead.
 
 - `SIMPLE_WORDCANVAS_PDF_DOCUMENT_V1`: `handle.exportPdf(document?)` exports the given document instead of the live one. The PDF writer embeds PNG and JPEG only, so Simple passes a copy with GIF, BMP and other pictures converted (`src/exporters/images.js`).
+- `SIMPLE_WORDCANVAS_LEAN_HISTORY_V1`: the collaboration change log is no longer kept (`getChangeLog()` stays empty, the version still counts), undo keeps the latest 300 steps, and one step of continuous typing ends after 400 operations.
+- `SIMPLE_WORDCANVAS_LAZY_FONTS_V1`: the bundled faces are registered by URL and Chromium reads each file when text first uses it. The default body face (Carlito Regular) loads at start; `openDocx` and `handle.preloadFonts(document)` load a document's own faces before its first layout; a face first used later causes one `refreshFonts()`. The start document is one empty paragraph instead of the 23-page sample. `handle.registerFonts(fonts)` adds installed fonts to the running editor (measuring, painting and export) and resolves with those that loaded.
 
 ### Verification
 

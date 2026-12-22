@@ -1113,6 +1113,8 @@ async function loadPayload(payload: OpenPayload, options: { recoveryId?: string 
       // or the network, into a new document (the original file is never written).
       const imported = await importDocument(payload.data, { format: importFormat, fileName: payload.name });
       importWarnings = imported.warnings;
+      // The bundled fonts it uses load before its first layout (openDocx does the same).
+      await (handle as unknown as { preloadFonts?: (document: WordDocument) => Promise<void> }).preloadFonts?.(imported.document);
       handle.setDocument(imported.document);
     } else {
       await handle.openDocx(toArrayBuffer(payload.data));
@@ -3538,19 +3540,16 @@ function loadInstalledFonts(): Promise<void> {
   return installedFamiliesLoad;
 }
 
-/**
- * Loads installed fonts into the running editor when the engine can (a future engine
- * hook, feature-detected); otherwise they load the next time a window starts.
- */
+/** Loads installed fonts into the running editor; resolves true when at least one arrived. */
 async function loadFontsNow(families: readonly string[]): Promise<boolean> {
-  const register = (handle as unknown as { registerFonts?: (fonts: CustomFontDef[]) => unknown } | null)?.registerFonts;
+  const register = (handle as unknown as { registerFonts?: (fonts: CustomFontDef[]) => Promise<CustomFontDef[]> } | null)?.registerFonts;
   if (typeof register !== "function" || !families.length) return false;
   const wanted = new Set(families.map(familyKey));
   const fonts = (await fontBridge.getDocumentFonts({ families: [...families] })).filter((font) => wanted.has(familyKey(font.family)) && !readyFonts.has(familyKey(font.family)));
   if (!fonts.length) return false;
-  await register.call(handle, fonts);
-  for (const font of fonts) readyFonts.add(familyKey(font.family));
-  return true;
+  const loaded = await register.call(handle, fonts);
+  for (const font of loaded) readyFonts.add(familyKey(font.family));
+  return loaded.length > 0;
 }
 
 async function applyFont(family: string, entry: FontEntry): Promise<boolean> {
@@ -3573,11 +3572,10 @@ async function noteDocumentFonts() {
   if (!handle) return;
   const unloaded = documentFontFamilies(handle.getDocument()).filter((family) => !readyFonts.has(familyKey(family)));
   if (!unloaded.length) return;
-  await loadInstalledFonts();
-  const installed = unloaded.filter((family) => installedFamilies.some((name) => familyKey(name) === familyKey(family)));
-  if (!installed.length) return;
-  rememberDocumentFonts(localSettings(), installed);
-  if (await loadFontsNow(installed).catch(() => false)) fontPicker?.refresh();
+  // Only these families are looked up; the full list waits until the font box opens.
+  if (!(await loadFontsNow(unloaded).catch(() => false))) return;
+  rememberDocumentFonts(localSettings(), unloaded.filter((family) => readyFonts.has(familyKey(family))));
+  fontPicker?.refresh();
 }
 
 function mountFontPicker() {
@@ -3634,7 +3632,6 @@ function initializeWordFeatures() {
   refreshProofingButtons();
   // The Windows spell checker starts in the background, so the first underlines come quickly.
   if (spelling.enabled) window.setTimeout(() => void (window.simpleDocs as unknown as { spell?: { checkWords?: (words: string[], language?: string) => Promise<unknown> } }).spell?.checkWords?.(["Simple"], spelling?.language).catch(() => {}), 1500);
-  window.setTimeout(() => void loadInstalledFonts(), 2500);
 }
 
 async function initialize() {

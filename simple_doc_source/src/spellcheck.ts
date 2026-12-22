@@ -350,14 +350,23 @@ export function paragraphSpellText(paragraph: Paragraph): string {
   return text;
 }
 
+// The document model is immutable: an edited paragraph is a new object, so the text of
+// an unchanged one is built once.
+const paragraphTexts = new WeakMap<Paragraph, SpellParagraph>();
+
 /** Every paragraph of the body, including paragraphs inside (nested) table cells. */
 export function collectSpellParagraphs(document: DocumentLike): SpellParagraph[] {
   const paragraphs: SpellParagraph[] = [];
   const visit = (blocks: readonly Block[]) => {
     for (const block of blocks) {
       if (block.kind === "paragraph") {
-        const skip = CODE_STYLE.test(block.style?.namedStyle ?? "");
-        paragraphs.push(skip ? { id: block.id, text: paragraphSpellText(block), skip } : { id: block.id, text: paragraphSpellText(block) });
+        let paragraph = paragraphTexts.get(block);
+        if (!paragraph) {
+          const skip = CODE_STYLE.test(block.style?.namedStyle ?? "");
+          paragraph = skip ? { id: block.id, text: paragraphSpellText(block), skip } : { id: block.id, text: paragraphSpellText(block) };
+          paragraphTexts.set(block, paragraph);
+        }
+        paragraphs.push(paragraph);
       } else if (block.kind === "table") {
         for (const row of block.rows) for (const cell of row.cells) visit(cell.blocks);
       }
@@ -412,6 +421,9 @@ interface ParagraphCacheEntry {
   text: string;
   tokens: SpellToken[];
   repeated: SpellIssue[];
+  /** The issues found under `rules` (dictionary, ignored words and options at that time). */
+  issues?: SpellIssue[];
+  rules?: number;
 }
 
 function sameDictionaryCase(word: string, entry: string): boolean {
@@ -442,6 +454,8 @@ export class SpellChecker {
   private sessionIgnored = new Set<string>();
   private lastIssues: SpellIssue[] = [];
   private unavailable = false;
+  /** Grows whenever a finished paragraph could be judged differently. */
+  private rules = 0;
 
   constructor(backend: SpellBackend, options: SpellcheckOptions = {}) {
     this.backend = backend;
@@ -485,6 +499,7 @@ export class SpellChecker {
     }
     if (retokenize) this.paragraphs.clear();
     this.options = next;
+    this.rules += 1;
   }
 
   /** Replaces the user dictionary (from `getUserDictionary()` or a change notification). */
@@ -492,6 +507,7 @@ export class SpellChecker {
     this.userWords.clear();
     for (const entry of dictionary.words ?? []) this.addUserWord(entry);
     this.ignored = new Set((dictionary.ignored ?? []).map((word) => word.normalize("NFC")));
+    this.rules += 1;
   }
 
   private addUserWord(entry: string): void {
@@ -504,11 +520,13 @@ export class SpellChecker {
 
   /** Accepts a word locally at once (the caller persists it through the bridge). */
   addToDictionary(word: string): void {
+    this.rules += 1;
     this.addUserWord(word);
   }
 
   /** "Ignore all": accepts this exact word; `persist: false` keeps it for this session only. */
   ignoreAll(word: string, options: { persist?: boolean } = {}): void {
+    this.rules += 1;
     (options.persist === false ? this.sessionIgnored : this.ignored).add(word.normalize("NFC"));
   }
 
@@ -597,9 +615,12 @@ export class SpellChecker {
 
   /**
    * Checks paragraphs and returns their issues in document order. Pass `caret` to leave
-   * the word being typed alone, as Word does until the caret leaves it.
+   * the word being typed alone, as Word does until the caret leaves it. Only paragraphs
+   * whose text changed since the last check are judged again.
    */
   async checkParagraphs(paragraphs: readonly SpellParagraph[], options: { caret?: DocPosition | null } = {}): Promise<SpellIssue[]> {
+    if (this.unavailable) return this.lastIssues = [];
+    const rules = this.rules;
     const live = new Set<string>();
     const words: string[] = [];
     const entries: Array<[SpellParagraph, ParagraphCacheEntry]> = [];
@@ -608,6 +629,7 @@ export class SpellChecker {
       if (paragraph.skip) continue;
       const entry = this.paragraphEntry(paragraph);
       entries.push([paragraph, entry]);
+      if (entry.rules === rules) continue;
       for (const token of entry.tokens) if (!token.mixedScript && !this.acceptsToken(token)) words.push(token.word);
     }
     for (const id of [...this.paragraphs.keys()]) if (!live.has(id)) this.paragraphs.delete(id);
@@ -617,18 +639,25 @@ export class SpellChecker {
     const caret = options.caret ?? null;
     const issues: SpellIssue[] = [];
     for (const [paragraph, entry] of entries) {
-      const found: SpellIssue[] = [];
-      for (const token of entry.tokens) {
+      const found: SpellIssue[] = entry.rules === rules && entry.issues ? entry.issues : [];
+      if (entry.rules !== rules) for (const token of entry.tokens) {
         if (this.acceptsToken(token)) continue;
         if (token.mixedScript) found.push({ kind: "mixed-script", blockId: paragraph.id, start: token.start, end: token.end, word: token.word });
         else if (verdict.get(token.word)) found.push({ kind: "spelling", blockId: paragraph.id, start: token.start, end: token.end, word: token.word });
       }
-      if (this.options.flagRepeatedWords) {
+      if (entry.rules !== rules && this.options.flagRepeatedWords) {
         for (const repeated of entry.repeated) {
           if (!found.some((issue) => issue.start < repeated.end && repeated.start < issue.end)) found.push({ ...repeated, blockId: paragraph.id });
         }
       }
-      found.sort((a, b) => a.start - b.start);
+      if (entry.rules !== rules) {
+        found.sort((a, b) => a.start - b.start);
+        // Without a dictionary answer nothing is settled yet.
+        if (!this.unavailable && rules === this.rules) {
+          entry.issues = found;
+          entry.rules = rules;
+        }
+      }
       for (const issue of found) {
         if (caret && caret.blockId === issue.blockId && caret.offset >= issue.start && caret.offset <= issue.end) continue;
         issues.push(issue);
@@ -703,6 +732,7 @@ export class SpellChecker {
     this.cache.clear();
     this.suggestionCache.clear();
     this.unavailable = false;
+    this.rules += 1;
   }
 }
 
