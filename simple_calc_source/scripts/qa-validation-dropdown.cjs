@@ -40,7 +40,7 @@ function runElectron(timeoutMs) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'calc-dropdown-'))
   const env = { ...process.env, SIMPLE_CALC_QA_PROFILE: profile }
   delete env.ELECTRON_RUN_AS_NODE
-  const child = require('node:child_process').spawn(require('electron'), [__filename, `--user-data-dir=${profile}`], { env, windowsHide: true, stdio: ['ignore', 'inherit', 'inherit'] })
+  const child = require('node:child_process').spawn(require('./electron-binary.cjs').electronBinary(), [__filename, `--user-data-dir=${profile}`], { env, windowsHide: true, stdio: ['ignore', 'inherit', 'inherit'] })
   return new Promise((resolve) => {
     const timer = setTimeout(() => { killTree(child); resolve('timeout') }, timeoutMs)
     child.on('error', () => { clearTimeout(timer); resolve('error') })

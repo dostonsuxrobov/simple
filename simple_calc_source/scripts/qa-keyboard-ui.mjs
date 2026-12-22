@@ -107,7 +107,7 @@ vite.stderr.on('data', (chunk) => { if (process.env.QA_VERBOSE) process.stderr.w
 const appUrl = `http://127.0.0.1:${vitePort}/`
 await waitForHttp(appUrl)
 
-const electronBinary = require('electron')
+const electronBinary = require('./electron-binary.cjs').electronBinary()
 const electron = spawn(electronBinary, [harnessPath], {
   cwd: root,
   stdio: ['ignore', 'pipe', 'pipe'],

@@ -65,7 +65,7 @@ try {
   await fs.writeFile(entry, `const{dialog}=require('electron');const path=require('node:path');dialog.showSaveDialog=async(_w,o)=>({canceled:false,filePath:o.title.startsWith('Export')?path.join(${JSON.stringify(directory)},'export.'+o.filters[0].extensions[0]):${JSON.stringify(source)}});dialog.showOpenDialog=async()=>({canceled:false,filePaths:[${JSON.stringify(source)}]});require('../../electron/main.cjs');`)
   start(process.execPath, [path.join(root, 'node_modules/vite/bin/vite.js'), '--host', '127.0.0.1', '--port', String(port), '--strictPort'])
   for (let i=0;i<150;i++) { if (await fetch(`http://127.0.0.1:${port}`).then(r=>r.ok).catch(()=>false)) break; await pause(100) }
-  start(require('electron'), [`--remote-debugging-port=${debugPort}`, `--user-data-dir=${profile}`, entry], { VITE_DEV_SERVER_URL:`http://127.0.0.1:${port}` })
+  start(require('./electron-binary.cjs').electronBinary(), [`--remote-debugging-port=${debugPort}`, `--user-data-dir=${profile}`, entry], { VITE_DEV_SERVER_URL:`http://127.0.0.1:${port}` })
   for(let i=0;i<150;i++) { const targets=await fetch(`http://127.0.0.1:${debugPort}/json/list`).then(r=>r.json()).catch(()=>[]);const target=targets.find(t=>t.type==='page'&&t.url.includes(`:${port}`));if(target){client=new Cdp(target.webSocketDebuggerUrl);await client.connect();break}await pause(100) }
   assert.ok(client, 'Electron UI must start')
   await client.wait('window.simpleCalc', 'creation API')

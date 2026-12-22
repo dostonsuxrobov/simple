@@ -7,7 +7,7 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 
 const require = createRequire(import.meta.url)
-const electronPath = require('electron')
+const electronPath = require('./electron-binary.cjs').electronBinary()
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url))
 const root = path.resolve(scriptDirectory, '..')
 const originalFixture = path.join(scriptDirectory, 'fixtures', 'schedule_template.xls')
@@ -54,7 +54,7 @@ async function waitForTarget() {
       const target = targets.find((item) => item.type === 'page' && item.url.startsWith(appUrl))
       if (target?.webSocketDebuggerUrl) return target
     } catch {}
-    if (electron?.exitCode !== null) throw new Error(`Electron exited before its page was ready.\n${electronOutput}`)
+    if (electron?.exitCode !== null || electron.signalCode) throw new Error(`Electron exited before its page was ready.\n${electronOutput}`)
     await pause(100)
   }
   throw new Error(`Timed out waiting for the simple_calc debug target.\n${electronOutput}`)
@@ -82,12 +82,18 @@ class CdpClient {
       if (message.error) request.reject(new Error(message.error.message))
       else request.resolve(message.result)
     })
+    // A window that goes away does not answer: a call under way then fails instead of waiting forever.
+    this.socket.addEventListener('close', () => {
+      for (const request of this.pending.values()) request.reject(new Error('The window closed.'))
+      this.pending.clear()
+    })
     await this.call('Runtime.enable')
   }
 
   call(method, params = {}) {
     const id = ++this.nextId
     return new Promise((resolve, reject) => {
+      if (this.socket.readyState !== WebSocket.OPEN) { reject(new Error('The window closed.')); return }
       this.pending.set(id, { resolve, reject })
       this.socket.send(JSON.stringify({ id, method, params }))
     })

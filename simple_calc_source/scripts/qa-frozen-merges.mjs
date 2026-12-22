@@ -110,7 +110,7 @@ try {
   await fs.writeFile(entry, `const{BrowserWindow,dialog}=require('electron');BrowserWindow.prototype.show=function(){this.webContents.setBackgroundThrottling(false);this.showInactive()};dialog.showSaveDialog=async()=>({canceled:false,filePath:${JSON.stringify(source)}});dialog.showOpenDialog=async()=>({canceled:false,filePaths:[${JSON.stringify(source)}]});require(${JSON.stringify(path.join(root, 'electron', 'main.cjs'))});`)
   start(process.execPath, [path.join(root, 'node_modules/vite/bin/vite.js'), '--host', '127.0.0.1', '--port', String(port), '--strictPort'])
   for (let attempt=0; attempt<150; attempt++) { if (await fetch(`http://127.0.0.1:${port}`).then(response=>response.ok).catch(()=>false)) break; await pause(100) }
-  start(require('electron'), [`--remote-debugging-port=${debugPort}`, `--user-data-dir=${profile}`, entry], { VITE_DEV_SERVER_URL: `http://127.0.0.1:${port}` })
+  start(require('./electron-binary.cjs').electronBinary(), [`--remote-debugging-port=${debugPort}`, `--user-data-dir=${profile}`, entry], { VITE_DEV_SERVER_URL: `http://127.0.0.1:${port}` })
   for (let attempt=0; attempt<150; attempt++) {
     const targets=await fetch(`http://127.0.0.1:${debugPort}/json/list`).then(response=>response.json()).catch(()=>[])
     const target=targets.find(item=>item.type==='page'&&item.url.includes(`:${port}`))

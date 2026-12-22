@@ -7,7 +7,7 @@ if (!process.versions.electron) {
   // The Chromium profile is created and removed here: Windows keeps it locked until Electron exits.
   const profileRoot = require('node:fs').mkdtempSync(path.join(os.tmpdir(), 'calc-print-geometry-'))
   const env = { ...process.env, SIMPLE_CALC_QA_PROFILE: profileRoot }; delete env.ELECTRON_RUN_AS_NODE
-  const result = require('node:child_process').spawnSync(require('electron'), [__filename, ...process.argv.slice(2)], { env, stdio: 'inherit', windowsHide: true })
+  const result = require('node:child_process').spawnSync(require('./electron-binary.cjs').electronBinary(), [__filename, ...process.argv.slice(2)], { env, stdio: 'inherit', windowsHide: true })
   try { require('node:fs').rmSync(profileRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }) } catch {}
   process.exit(result.status ?? 1)
 }
