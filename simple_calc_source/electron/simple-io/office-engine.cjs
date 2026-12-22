@@ -322,6 +322,20 @@ function statusOf(fields) {
   })
 }
 
+/** Where Linux and macOS keep LibreOffice: PATH first, then the usual folders. */
+async function unixCandidates(env) {
+  if (process.platform === 'win32' || !env.PATH) return []
+  const files = []
+  for (const folder of env.PATH.split(path.delimiter)) {
+    if (path.isAbsolute(folder)) files.push(path.join(folder, 'soffice'), path.join(folder, 'libreoffice'))
+  }
+  files.push('/usr/lib/libreoffice/program/soffice', '/usr/lib64/libreoffice/program/soffice', '/snap/bin/libreoffice', '/Applications/LibreOffice.app/Contents/MacOS/soffice')
+  try {
+    for (const name of (await fs.readdir('/opt')).sort().reverse()) if (/^libreoffice/i.test(name)) files.push(path.join('/opt', name, 'program', 'soffice'))
+  } catch { /* no /opt */ }
+  return files.map((file) => ({ source: 'system', path: file }))
+}
+
 async function probeOfficeEngine(env, applicationRoots) {
   const rejected = []
   const explicit = env.SIMPLE_LIBREOFFICE_PATH ? path.resolve(env.SIMPLE_LIBREOFFICE_PATH) : null
@@ -354,9 +368,10 @@ async function probeOfficeEngine(env, applicationRoots) {
   for (const root of [env.ProgramFiles, env['ProgramFiles(x86)']].filter(Boolean)) {
     candidates.push({ source: 'system', path: path.join(root, 'LibreOffice', 'program', 'soffice.exe') })
   }
+  candidates.push(...await unixCandidates(env))
   const seen = new Set()
   for (const candidate of candidates) {
-    const key = candidate.path.toLowerCase()
+    const key = process.platform === 'win32' ? candidate.path.toLowerCase() : candidate.path
     if (seen.has(key)) continue
     seen.add(key)
     if (!await isFile(candidate.path)) continue
@@ -414,7 +429,7 @@ async function getOfficeEngineStatus(options = {}) {
     : defaultApplicationRoots()
   const runtimeDirectory = officeRuntimeDirectory(env)
   const key = JSON.stringify([
-    env.SIMPLE_LIBREOFFICE_PATH || '', runtimeDirectory || '', env.ProgramFiles || '', env['ProgramFiles(x86)'] || '', applicationRoots,
+    env.SIMPLE_LIBREOFFICE_PATH || '', runtimeDirectory || '', env.PATH || '', env.ProgramFiles || '', env['ProgramFiles(x86)'] || '', applicationRoots,
   ])
   const manifestStat = runtimeDirectory ? await statOrNull(path.join(runtimeDirectory, RUNTIME_MANIFEST)) : null
   const manifestMtimeMs = manifestStat ? manifestStat.mtimeMs : null
@@ -523,7 +538,8 @@ function runOfficeConverter(executable, args, timeoutMs = DEFAULT_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     let child
     try {
-      child = spawn(executable, args, { windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'pipe'] })
+      // Its own process group, so a timeout ends soffice.bin too and not only the starter script.
+      child = spawn(executable, args, { windowsHide: true, shell: false, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] })
     } catch (error) {
       reject(new OfficeEngineError('CONVERSION_FAILED', "Simple couldn't convert this file. The original file is unchanged.", { technical: `${error.code || 'ERROR'} spawn ${executable}: ${error.message}` }))
       return
@@ -537,7 +553,9 @@ function runOfficeConverter(executable, args, timeoutMs = DEFAULT_TIMEOUT_MS) {
     const timer = setTimeout(() => {
       timedOut = true
       if (process.platform === 'win32' && child.pid) execFile(systemProgram('taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {})
-      else child.kill('SIGKILL')
+      else {
+        try { process.kill(-child.pid, 'SIGKILL') } catch { child.kill('SIGKILL') }
+      }
     }, Math.max(1, Number(timeoutMs) || DEFAULT_TIMEOUT_MS))
     child.once('error', (error) => {
       clearTimeout(timer)

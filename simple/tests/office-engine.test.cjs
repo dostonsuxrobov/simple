@@ -319,3 +319,26 @@ test('shared office engine source: built-ins only, no setup wording, and the ven
   assert.deepEqual(urls, [], 'no remote addresses in the office engine')
   for (const label of Object.values(engine.FORMAT_LABELS)) assert.doesNotMatch(label, SETUP_WORDING)
 })
+
+test('Linux: an engine on PATH is found, and a timeout ends its whole process group', { skip: process.platform === 'win32' && 'not on Windows', timeout: 20_000 }, async () => {
+  const root = await scratch('unix')
+  try {
+    const bin = path.join(root, 'bin')
+    const executable = path.join(bin, 'soffice')
+    // Like the real starter: the work happens in a child that keeps the pipes open.
+    await touch(executable, '#!/bin/sh\nsleep 15 &\necho $! > "$(dirname "$0")/child"\nwait\n')
+    await fs.chmod(executable, 0o755)
+    const status = await engine.getOfficeEngineStatus({ env: isolatedEnv(root, { PATH: bin }), applicationRoots: [], refresh: true })
+    assert.equal(status.available, true)
+    assert.equal(status.path, executable)
+    assert.equal(status.source, 'system')
+    const started = Date.now()
+    await assert.rejects(engine.runOfficeConverter(executable, [], 400), (error) => error.code === 'CONVERSION_TIMEOUT')
+    assert.ok(Date.now() - started < 3000, 'the timeout does not wait for the child')
+    const child = Number(await fs.readFile(path.join(bin, 'child'), 'utf8'))
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.throws(() => process.kill(child, 0), 'the child is gone')
+  } finally {
+    await remove(root)
+  }
+})
