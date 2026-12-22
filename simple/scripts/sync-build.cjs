@@ -69,6 +69,8 @@ async function sourceFingerprint(sourceRoot) {
     hash.update(await fs.readFile(path.join(sourceRoot, relative)))
     hash.update('\0')
   }
+  // Video imports the shared theme directly; the other workspaces have a vendored copy.
+  if (path.basename(sourceRoot) === 'simple_video_source') hash.update(await fs.readFile(path.join(ROOT, 'shared', 'renderer', 'shadcn.css')))
   return hash.digest('hex')
 }
 

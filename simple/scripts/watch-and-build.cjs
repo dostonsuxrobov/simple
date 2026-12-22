@@ -68,6 +68,8 @@ async function rebuild() {
   pending.clear()
   const shared = sharedChanged
   sharedChanged = false
+  // Video reads the shared theme directly, so no vendored copy marks it as changed.
+  if (shared && !modes.includes('video')) modes.push('video')
   const appFiles = appChanged
   appChanged = false
   try {
