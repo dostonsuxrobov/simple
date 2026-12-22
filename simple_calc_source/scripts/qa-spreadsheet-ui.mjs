@@ -530,16 +530,16 @@ await waitFor("document.querySelector('.welcome')", 'welcome screen')
 const welcomeMetrics = await evaluate(`(() => ({
   title: document.title,
   heading: document.querySelector('.welcome h1')?.textContent,
-  buttons: document.querySelectorAll('.hero-actions button').length,
+  buttons: document.querySelectorAll('.start-actions button').length,
   width: innerWidth,
   height: innerHeight,
 }))()`)
 assert.equal(welcomeMetrics.title, 'simple_calc')
-assert.equal(welcomeMetrics.heading, 'Numbers, without the noise.')
+assert.equal(welcomeMetrics.heading, 'Spreadsheets')
 assert.equal(welcomeMetrics.buttons, 2)
 await screenshot('welcome.png')
 
-await click('.primary-action')
+await click('.start-actions .ui-button')
 await waitFor("document.querySelector('.sheet-viewport')", 'new workbook grid')
 const gridMetrics = await evaluate(`(() => ({
   cells: document.querySelectorAll('.grid-cell').length,

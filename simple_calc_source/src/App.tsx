@@ -1563,6 +1563,10 @@ const GridCellView = memo(function GridCellView({
     ? axisOffset(merge.bottom + 1, defaultRow, rowMetrics) - axisOffset(merge.top, defaultRow, rowMetrics)
     : axisSize(row, defaultRow, rowMetrics)
   const cell = mergedDisplayCell(sheet, merge, sheet.cells[address])
+  // A merge across the freeze boundary covers the freeze line, so its text is never cut.
+  const freezeClass = !merge || pane === 'body' ? ''
+    : merge.top < frozenRowCount && merge.bottom >= frozenRowCount ? ' crosses-frozen-rows'
+      : merge.left < frozenColumnCount && merge.right >= frozenColumnCount ? ' crosses-frozen-columns' : ''
   const pixelRatio = window.devicePixelRatio || 1
   const pixel = (value: number) => Math.round(value * pixelRatio) / pixelRatio
   const paintedLeft = pixel(left), paintedTop = pixel(top)
@@ -1732,7 +1736,7 @@ const GridCellView = memo(function GridCellView({
       id={`cell-${sheet.id}-${address}${continuation ? `-${pane}` : ''}`}
       data-cell-address={address}
       data-cell-pane={pane}
-      className={`grid-cell${cell?.formula ? ' has-formula' : ''}${staleResult ? ' stale-result' : ''}${cell?.note ? ' has-note' : ''}${cell?.style?.fill ? ' has-fill' : ''}${paintedStyle.borderTop !== undefined || paintedStyle.borderBottom !== undefined || paintedStyle.borderLeft !== undefined || paintedStyle.borderRight !== undefined ? ' has-border' : ''}${canOverflow && contentWidth > width ? ' can-overflow' : ''}${pane !== 'body' ? ' is-frozen' : ''}`}
+      className={`grid-cell${cell?.formula ? ' has-formula' : ''}${staleResult ? ' stale-result' : ''}${cell?.note ? ' has-note' : ''}${cell?.style?.fill ? ' has-fill' : ''}${paintedStyle.borderTop !== undefined || paintedStyle.borderBottom !== undefined || paintedStyle.borderLeft !== undefined || paintedStyle.borderRight !== undefined ? ' has-border' : ''}${canOverflow && contentWidth > width ? ' can-overflow' : ''}${pane !== 'body' ? ' is-frozen' : ''}${freezeClass}`}
       style={{ left: paintedLeft, top: paintedTop, width: pixel(left + width) - paintedLeft, height: pixel(top + height) - paintedTop, ...paintedStyle }}
       role={continuation ? 'presentation' : 'gridcell'}
       aria-hidden={continuation || undefined}
@@ -3712,6 +3716,7 @@ function SpreadsheetGrid({
         {frozenRowCount > 0 && (
           <div className="frozen-pane-layer is-row" style={{ width: totalWidth - HEADER_WIDTH, height: frozenHeight }}>
             {renderGridRows('frozen-row')}
+            <i className="freeze-line is-horizontal" aria-hidden="true" />
             {renderSelection('frozen-row')}
             {renderOverlays('frozen-row')}
           </div>
@@ -3719,6 +3724,7 @@ function SpreadsheetGrid({
         {frozenColumnCount > 0 && (
           <div className="frozen-pane-layer is-column" style={{ width: frozenWidth, height: totalHeight - HEADER_HEIGHT }}>
             {renderGridRows('frozen-column')}
+            <i className="freeze-line is-vertical" aria-hidden="true" />
             {renderSelection('frozen-column')}
             {renderOverlays('frozen-column')}
           </div>
@@ -3726,6 +3732,8 @@ function SpreadsheetGrid({
         {frozenRowCount > 0 && frozenColumnCount > 0 && (
           <div className="frozen-pane-layer is-corner" style={{ width: frozenWidth, height: frozenHeight }}>
             {renderGridRows('frozen-corner')}
+            <i className="freeze-line is-horizontal" aria-hidden="true" />
+            <i className="freeze-line is-vertical" aria-hidden="true" />
             {renderSelection('frozen-corner')}
             {renderOverlays('frozen-corner')}
           </div>
@@ -4161,44 +4169,33 @@ function Welcome({ recent, recovery, busy, onNew, onOpen, onRecent, onRemoveRece
       onDragLeave={(event) => { event.preventDefault(); dragDepth.current -= 1; if (dragDepth.current <= 0) setDragging(false) }}
       onDrop={(event) => { dragDepth.current = 0; setDragging(false); onDrop(event) }}
     >
-      <section className="welcome-hero">
-        <div className="hero-mark"><img src={appIcon} alt="simple_calc" /></div>
-        <span className="eyebrow">A calm spreadsheet workspace</span>
-        <h1>Numbers, without the noise.</h1>
-        <p>Open familiar spreadsheet formats, keep formulas intact, and share clean modern workbooks across Excel, Sheets, Numbers, and Calc.</p>
-        <div className="hero-actions">
-          <button type="button" className="primary-action" onClick={onNew} disabled={busy}><FilePlus2 size={17} /> New spreadsheet</button>
-          <button type="button" className="secondary-action" onClick={onOpen} disabled={busy}><FolderOpen size={17} /> Open a file</button>
+      <div className="welcome-content">
+        <h1>Spreadsheets</h1>
+        <p className="welcome-lead">Open a spreadsheet, or drop one anywhere in this window.</p>
+        <div className="start-actions">
+          <button type="button" className="ui-button" onClick={onNew} disabled={busy}><FilePlus2 /> New spreadsheet</button>
+          <button type="button" className="ui-button outline" onClick={onOpen} disabled={busy}><FolderOpen /> Open a file</button>
         </div>
-        <div className={`drop-zone${dragging ? ' is-dragging' : ''}`}>
-          <FileSpreadsheet size={20} />
-          <span>{dragging ? 'Drop to open' : 'Or drop a spreadsheet anywhere'}</span>
-        </div>
-        <div className="format-line"><span>XLSX</span><span>XLS</span><span>XLSB</span><span>ODS</span><span>CSV</span><span>TSV</span><span>NUMBERS</span></div>
-      </section>
-      <aside className="recent-panel">
         {recovery}
-        <div className="recent-heading">
-          <div><span className="eyebrow">Your workspace</span><h2>Recent files</h2></div>
-          <span>{recent.length || '—'}</span>
-        </div>
-        <div className="recent-list">
-          {recent.map((item) => (
-            <div className="recent-item" key={item.path}>
-              <button type="button" className="recent-main" onClick={() => onRecent(item)}>
-                <span className="recent-icon"><FileSpreadsheet size={17} /></span>
-                <span className="recent-copy"><strong>{item.name}</strong><small>{item.path}</small></span>
-                <span className="recent-format">{item.format.toUpperCase()}</span>
-              </button>
-              <button type="button" className="recent-remove" aria-label={`Remove ${item.name} from recents`} onClick={() => onRemoveRecent(item.path)}><X size={13} /></button>
-            </div>
-          ))}
-          {!recent.length && (
-            <div className="recent-empty"><FileSpreadsheet size={22} /><strong>No recent spreadsheets</strong><span>Files stay on this computer and appear here after you open them.</span></div>
-          )}
-        </div>
-        <div className="local-note"><Check size={14} /><p><strong>Local by default.</strong> Your workbook is opened and saved on this computer—there is no upload step.</p></div>
-      </aside>
+        <section className="welcome-section" aria-labelledby="recent-title">
+          <h2 id="recent-title">Recent</h2>
+          {recent.length ? (
+            <ul className="recent-list ui-card">
+              {recent.map((item) => (
+                <li key={item.path}>
+                  <button type="button" className="recent-main" onClick={() => onRecent(item)}>
+                    <FileSpreadsheet />
+                    <span className="recent-copy"><strong>{item.name}</strong><small>{item.path.slice(0, -item.name.length - 1) || item.path}</small></span>
+                    <span className="recent-format">{item.format.toUpperCase()}</span>
+                  </button>
+                  <button type="button" className="recent-remove ui-button ghost icon sm" title="Remove from recent files" aria-label={`Remove ${item.name} from recent files`} onClick={() => onRemoveRecent(item.path)}><X /></button>
+                </li>
+              ))}
+            </ul>
+          ) : <p className="recent-empty ui-card">Spreadsheets you open appear here.</p>}
+        </section>
+      </div>
+      {dragging && <div className="drop-overlay"><FileSpreadsheet /><strong>Drop to open</strong></div>}
     </main>
   )
 }
