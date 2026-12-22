@@ -417,6 +417,16 @@ assert.ok(incremental < 400, `incremental recalculation took ${incremental} ms`)
 }
 
 {
+  // B1 reads A3:A4: A3 is calculated while D1 is still blank, then A4 makes C1 spill into D1.
+  // The half-calculated sum starts again instead of keeping the old A3.
+  const book = workbook(sheet('s1', 'Sum', { A1: f('INDEX(B1:B2,1)'), B1: f('SUM(A3:A4)'), C1: f('SEQUENCE(1,3)'), A3: f('SUM(D1:D1)*2'), A4: f('SUM(C1)') }))
+  const half = new CalculationEngine(book)
+  assert.equal(half.getValue('s1', 'A3'), 4)
+  assert.equal(half.getValue('s1', 'B1'), 5)
+  assert.equal(half.getValue('s1', 'A1'), 5)
+}
+
+{
   // An array formula that reads a blocked array whose spill area it stands in keeps its own spill
   // and follows later edits.
   let shared = workbook(sheet('s1', 'Shared', { B1: v(1), B2: v(2), A5: v(3), A7: f('SORT(B1:B6)'), A9: f('SORT(A5:A8)') }))

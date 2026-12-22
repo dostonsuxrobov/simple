@@ -708,6 +708,7 @@ export class CalculationEngine {
 
   private invalidateFormula(key: Key, changedRects: Rect[], contentChanged = false) {
     this.values.delete(key)
+    for (const reader of this.stack) reader.settled?.delete(key)
     this.stale.delete(key)
     this.removeDependencies(key)
     this.volatileKeys.delete(key)
@@ -735,6 +736,8 @@ export class CalculationEngine {
         return
       }
       const rect = queue.pop()!
+      // A formula being evaluated that has read a changed cell has no dependencies on record yet.
+      for (const reader of this.stack) if (!reader.restart && reader.rects.some((read) => rectsIntersect(read, rect))) reader.restart = true
       // An anchor whose spill area now contains a value (or lost one) must re-check blocking.
       if (!rect.recalculated) for (const [anchor, attempt] of this.spillAttempts) {
         if (!rectsIntersect(attempt, rect)) continue
@@ -1146,7 +1149,6 @@ export class CalculationEngine {
           used.maxCol = Math.max(used.maxCol, region.right + 1)
         }
         // Formulas that read these cells before the array spilled here saw blanks.
-        for (const reader of this.stack) if (reader.rects.some((rect) => rectsIntersect(rect, region))) reader.restart = true
         this.propagate([{ ...region, recalculated: true }])
         if (!this.deps.has(key)) {
           // The spilled values changed something this formula reads. Calculate it again; when that
