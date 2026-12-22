@@ -374,7 +374,8 @@ function registerIpc() {
     if (filePath) {
       const now = await stampFile(filePath).catch(() => null)
       // Same content under a new date (a copied or restored folder) is still the same file.
-      if (now) modified = now.sha256 === doc.stamp.sha256 ? now.mtimeMs : doc.stamp.mtimeMs
+      // Other content never counts as unchanged, also when its size and date are the same.
+      if (now) modified = now.sha256 === doc.stamp.sha256 ? now.mtimeMs : null
       else {
         filePath = null
         guard.bindDocument(input.documentId, { path: null, name: input.name })

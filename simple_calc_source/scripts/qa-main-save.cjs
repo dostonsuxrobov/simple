@@ -115,6 +115,36 @@ async function main() {
   assert.equal(await fs.readFile(shared, 'utf8'), both[0].status === 'fulfilled' ? 'a,b\r\n1,100\r\n' : 'a,b\r\n200,2\r\n')
   await assert.rejects(both[0].status === 'fulfilled' ? handlers.get('workbook:save')(otherEvent, request(second)) : call('workbook:save', request(first)), /changed/i)
 
+  // A worker that dies during a save leaves the file as it was, and the next save works.
+  const crashed = path.join(directory, 'crash.xlsx')
+  await fs.copyFile(path.join(directory, 'New.xlsx'), crashed)
+  const crashBytes = await fs.readFile(crashed)
+  const working = await call('workbook:open-path', crashed)
+  for (let row = 1; row <= 4000; row += 1) working.workbook.sheets[0].cells[`A${row}`] = { value: `row ${row}` }
+  const crashRequest = { documentId: working.documentId, workbook: working.workbook, saveAs: false, format: 'xlsx', suggestedName: 'crash.xlsx', sourceUnmodified: false }
+  const dying = assert.rejects(call('workbook:save', crashRequest), /stopped unexpectedly/)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  await require('../electron/workbook-worker.cjs').stopWorkbookWorker()
+  await dying
+  assert.ok((await fs.readFile(crashed)).equals(crashBytes), 'the original is intact')
+  assert.deepEqual((await fs.readdir(directory)).filter((name) => /tmp|~/i.test(name)), [], 'nothing is left behind')
+  assert.equal((await call('workbook:save', crashRequest)).path, crashed)
+
+  // A recovery copy never replaces a file whose content changed, also with the same size and date.
+  await new Promise((resolve) => setTimeout(resolve, 300))
+  const { atime, mtime, size } = await fs.stat(crashed)
+  await fs.utimes(crashed, atime, new Date(Math.floor(mtime.getTime() / 1000) * 1000))
+  const recovered = await call('workbook:open-path', crashed)
+  await new Promise((resolve) => setTimeout(resolve, 300))
+  const date = (await fs.stat(crashed)).mtime
+  await fs.writeFile(crashed, Buffer.alloc(size, 7))
+  await fs.utimes(crashed, date, date)
+  assert.equal((await call('workbook:restore', { documentId: recovered.documentId, name: 'crash.xlsx', sourceFormat: 'xlsx' })).path, crashed)
+  await assert.rejects(call('workbook:save', { ...crashRequest, documentId: recovered.documentId }), /changed outside Simple/)
+  assert.ok((await fs.readFile(crashed)).equals(Buffer.alloc(size, 7)))
+  await fs.rm(crashed)
+  await assert.rejects(call('workbook:save', { ...crashRequest, documentId: recovered.documentId }), /moved or deleted/)
+
   // CALC-SIE-20: a file without an extension opens by content.
   const plain = path.join(directory, 'export')
   await fs.writeFile(plain, 'a,b\r\n1,2\r\n')

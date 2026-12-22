@@ -43,7 +43,10 @@ async function unchangedSourceBytes(record, required = false) {
 async function assertSourceUnchanged(record) {
   const snapshot = record.sourceSnapshot
   if (!record.path || !snapshot || snapshot.path !== record.path) return
-  const info = await fs.stat(record.path)
+  const info = await fs.stat(record.path).catch((error) => {
+    if (error && error.code === 'ENOENT') error.message = 'This file was moved or deleted. Use Save As to choose where to keep your edits.'
+    throw error
+  })
   if (!info.isFile() || info.size !== snapshot.size || info.mtimeMs !== snapshot.modified) {
     throw new Error('This file changed outside Simple. Reopen it to load those changes, or use Save As to keep your edits in a separate copy.')
   }
