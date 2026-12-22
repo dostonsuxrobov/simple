@@ -88,8 +88,27 @@ async function largeNames() {
   }
 }
 
+// A date format does not turn a formula's error or text result into a broken date.
+async function dateFormattedResults() {
+  const book = new ExcelJS.Workbook()
+  const sheet = book.addWorksheet('Main')
+  const results = { A1: { error: '#N/A' }, A2: 'open', A3: true }
+  for (const [address, result] of Object.entries(results)) {
+    sheet.getCell(address).value = { formula: 'VENDOR.FN()', result }
+    sheet.getCell(address).numFmt = 'm/d/yyyy'
+  }
+  let bytes = Buffer.from(await book.xlsx.writeBuffer())
+  for (let round = 0; round < 2; round += 1) {
+    const { payload, mergeBase } = await importWorkbookBytes('dates.xlsx', bytes)
+    const { cells } = payload.workbook.sheets[0]
+    assert.deepEqual(['A1', 'A2', 'A3'].map((address) => cells[address].result), ['#N/A', 'open', true])
+    bytes = await serializeWorkbook(payload.workbook, 'xlsx', { baseBytes: mergeBase, sourceFormat: 'xlsx' })
+  }
+}
+
 async function main() {
   await largeNames()
+  await dateFormattedResults()
   const source = await fixture()
   const opened = await importWorkbookBytes('parts.xlsx', source)
   assert.equal(opened.payload.workbook.metadata.importedWith, 'exceljs', 'opened by the full reader')

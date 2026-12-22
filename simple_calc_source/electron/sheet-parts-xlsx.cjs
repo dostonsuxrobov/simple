@@ -79,7 +79,12 @@ function installSheetPartPatches() {
         if (typeof model.result === 'number' && model.result >= 1) model.result -= 1462
       }
     }
-    return reconcileCell.call(this, model, options)
+    // In a date-formatted cell only a number is a date: a formula's error, text or TRUE stays.
+    const result = model.type === Enums.ValueType.Formula && model.result !== undefined && typeof model.result !== 'number' ? model.result : undefined
+    if (result === undefined) return reconcileCell.call(this, model, options)
+    model.result = undefined
+    reconcileCell.call(this, model, options)
+    model.result = result
   }
 
   const reconcileSheet = WorksheetXform.prototype.reconcile
