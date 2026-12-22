@@ -366,12 +366,13 @@ export function LinkDialog({ link, pageCount, onSubmit, onDelete, onClose }: { l
 }
 
 export function RedactDialog({ count, pages, onSubmit, onClose }: { count: number; pages: number; onSubmit: (drawings: 'covered' | 'touched') => void; onClose: () => void }) {
-  const [touched, setTouched] = useState(false)
+  const [touched, setTouched] = useState(true)
   return (
     <Dialog title={`Apply ${count === 1 ? '1 redaction' : `${count} redactions`}?`} submitLabel="Remove content" destructive onClose={onClose} onSubmit={() => onSubmit(touched ? 'touched' : 'covered')}>
-      <p>Text, picture parts, comments and form fields under the {count === 1 ? 'mark' : 'marks'} on {pages === 1 ? '1 page' : `${pages} pages`} are removed from the document and the areas are painted black.</p>
-      <label className="dialog-check"><input type="checkbox" checked={touched} onChange={(event) => setTouched(event.target.checked)} /> Also remove drawings that are only partly under a mark</label>
-      <p className="ui-hint">You can undo this until you close the document. After saving and closing, the content cannot be brought back. Keep the original if you may need it.</p>
+      <p>Text, picture parts, drawings, comments with their replies, and form fields under the {count === 1 ? 'mark' : 'marks'} on {pages === 1 ? '1 page' : `${pages} pages`} are removed from the document and the areas are painted black.</p>
+      <label className="dialog-check"><input type="checkbox" checked={touched} onChange={(event) => setTouched(event.target.checked)} /> Remove whole drawings that a mark touches, such as table lines</label>
+      {!touched && <p className="ui-hint">Drawings that stay are painted over, but their hidden part can still be read from the file.</p>}
+      <p className="ui-hint">You can undo this until you close the document. After saving and closing, the content cannot be brought back. Keep the original if you may need it. The document title and bookmarks are not changed; check them if they name what you removed.</p>
     </Dialog>
   )
 }

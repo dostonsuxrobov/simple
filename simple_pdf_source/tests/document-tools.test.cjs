@@ -8,7 +8,7 @@ const { createCanvas } = require('@napi-rs/canvas')
 const { PDFDocument, PDFName, PDFString, StandardFonts, degrees } = require('pdf-lib')
 const { loadMain } = require('./helpers/electron-harness.cjs')
 const { documentContainsText, pageTexts, pdfjs } = require('./helpers/pdf-test-utils.cjs')
-const { compress, protect } = require('../electron/document-tools.cjs')
+const { compress, protect, redact } = require('../electron/document-tools.cjs')
 
 async function rendered(bytes, pageNumber = 1, scale = 1) {
   const { getDocument } = await pdfjs()
@@ -80,6 +80,46 @@ test('redaction removes the text, picture pixels, form values and comments under
     assert.notDeepEqual([...pixels.slice(offset, offset + 3)], [255, 0, 0])
   }
   file.destroy()
+})
+
+test('redaction leaves no copy in replies, pop-ups, thumbnails, private data, replacement text or covered lines', async () => {
+  const doc = await PDFDocument.create()
+  const { context } = doc
+  const font = await doc.embedFont(StandardFonts.Helvetica)
+  const page = doc.addPage([400, 400])
+  page.node.set(PDFName.of('Resources'), context.obj({ Font: { F1: font.ref }, Properties: { P1: { ActualText: PDFString.of('LEAKNAMED') } } }))
+  const form = context.register(context.stream('/Span <</ActualText (LEAKFORM)>> BDC BT /F1 14 Tf 100 300 Td (x) Tj ET EMC', { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 400, 400], Resources: { Font: { F1: font.ref } } }))
+  page.node.setXObject(PDFName.of('Fx'), form)
+  page.node.addContentStream(context.register(context.stream([
+    '/Span <</Lang (en) /ActualText (LEAK\\) (nested) CONTENT)>> BDC BT /F1 14 Tf 100 300 Td (LEAKSHOWN) Tj ET EMC',
+    '/Span /P1 BDC EMC /Fx Do 0 0 1 RG 3 w 120 302 m 130 310 l S',
+    'BT /F1 14 Tf 100 100 Td (PUBLIC /ActualText (kept) text) Tj ET',
+  ].join('\n'))))
+  page.node.set(PDFName.of('Thumb'), context.register(context.stream('LEAKTHUMB', { Width: 3, Height: 1, ColorSpace: 'DeviceRGB', BitsPerComponent: 8 })))
+  page.node.set(PDFName.of('PieceInfo'), context.obj({ App: { Private: PDFString.of('LEAKPRIVATE') } }))
+  const comment = context.register(context.obj({ Type: 'Annot', Subtype: 'Highlight', Rect: [98, 295, 200, 313], Contents: PDFString.of('LEAKNOTE') }))
+  const reply = context.register(context.obj({ Type: 'Annot', Subtype: 'Text', Rect: [0, 0, 0, 0], IRT: comment, Contents: PDFString.of('LEAKREPLY') }))
+  const second = context.register(context.obj({ Type: 'Annot', Subtype: 'Text', Rect: [0, 0, 0, 0], IRT: reply, Contents: PDFString.of('LEAKSECOND') }))
+  const popup = context.register(context.obj({ Type: 'Annot', Subtype: 'Popup', Rect: [300, 10, 380, 50], Parent: comment, Contents: PDFString.of('LEAKPOPUP') }))
+  const other = context.register(context.obj({ Type: 'Annot', Subtype: 'Text', Rect: [10, 10, 30, 30], Contents: PDFString.of('OTHERNOTE') }))
+  page.node.set(PDFName.of('Annots'), context.obj([second, comment, reply, popup, other]))
+
+  const output = await redact(await doc.save(), [{ pageIndex: 0, rect: { x: 98, y: 295, width: 140, height: 18 } }])
+  const { loadMupdf } = require('../electron/mupdf-loader.cjs')
+  const mupdf = await loadMupdf()
+  const file = mupdf.Document.openDocument(output, 'application/pdf')
+  let everything = ''
+  for (let number = 1; number < file.countObjects(); number += 1) {
+    const object = file.newIndirect(number)
+    everything += `${object.resolve()}\n`
+    if (object.isStream()) everything += `${Buffer.from(object.readStream().asUint8Array()).toString('latin1')}\n`
+  }
+  file.destroy()
+  assert.deepEqual([...new Set(everything.match(/LEAK\w*/g))], [])
+  assert.doesNotMatch(everything, /nested/)
+  assert.doesNotMatch(everything, /130 310/, 'the line under the mark is gone')
+  assert.match(everything, /OTHERNOTE/)
+  assert.ok((await pageTexts(output))[0].includes('PUBLIC /ActualText (kept) text'))
 })
 
 test('redaction finds its place on turned and cropped pages', async () => {

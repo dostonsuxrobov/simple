@@ -23,6 +23,109 @@ function rectOf(dict) {
 
 const overlaps = (a, b) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
 
+const REPLACEMENT_KEYS = new Set(['/ActualText', '/Alt', '/E'])
+const SPACE = /[\0\t\n\f\r ]/
+const DELIMITER = /[\0\t\n\f\r ()<>[\]{}/%]/
+
+/**
+ * Take the replacement texts (/ActualText, /Alt, /E) out of a content stream:
+ * they repeat, in plain words, what the page shows.
+ * @param {string} source latin1
+ */
+function withoutReplacementText(source) {
+  let out = ''
+  let kept = 0
+  let position = 0
+  let key = -1
+  let inlineImage = false
+  const skipString = (start) => {
+    if (source[start] === '<') { const end = source.indexOf('>', start); return end < 0 ? source.length : end + 1 }
+    let depth = 0
+    for (let index = start; index < source.length; index += 1) {
+      if (source[index] === '\\') index += 1
+      else if (source[index] === '(') depth += 1
+      else if (source[index] === ')' && (depth -= 1) === 0) return index + 1
+    }
+    return source.length
+  }
+  while (position < source.length) {
+    const character = source[position]
+    if (SPACE.test(character)) { position += 1; continue }
+    if (character === '%') { while (position < source.length && !/[\r\n]/.test(source[position])) position += 1; continue }
+    if (character === '(' || (character === '<' && source[position + 1] !== '<')) {
+      position = skipString(position)
+      if (key >= 0) { out += source.slice(kept, key); kept = position }
+      key = -1
+      continue
+    }
+    key = -1
+    const start = position
+    position += character === '<' || (character === '>' && source[position + 1] === '>') ? 2 : 1
+    if (character === '/' || !DELIMITER.test(character)) while (position < source.length && !DELIMITER.test(source[position])) position += 1
+    const token = source.slice(start, position)
+    if (REPLACEMENT_KEYS.has(token)) key = start
+    else if (token === 'BI') inlineImage = true
+    else if (token === 'ID' && inlineImage) {
+      // Picture bytes can look like anything, so step over them.
+      inlineImage = false
+      const end = /[\0\t\n\f\r ]EI(?=[\0\t\n\f\r ]|$)/g
+      end.lastIndex = position
+      const match = end.exec(source)
+      position = match ? match.index + 3 : source.length
+    }
+  }
+  return kept ? out + source.slice(kept) : source
+}
+
+/** The same for everything a page draws: its own content, the forms it uses and its named property lists. */
+function removeReplacementText(pageObject) {
+  const seen = new Set()
+  const clean = (stream) => {
+    const source = Buffer.from(stream.readStream().asUint8Array()).toString('latin1')
+    const result = withoutReplacementText(source)
+    if (result !== source) stream.writeStream(Buffer.from(result, 'latin1'))
+  }
+  const each = (dictionary, visit) => { if (dictionary.isDictionary()) dictionary.forEach((value) => visit(value)) }
+  const visitResources = (resources) => {
+    if (!resources.isDictionary()) return
+    each(resources.get('Properties'), (list) => { if (list.isDictionary()) for (const key of ['ActualText', 'Alt', 'E']) list.delete(key) })
+    for (const kind of ['XObject', 'Pattern']) {
+      each(resources.get(kind), (value) => {
+        if (!value.isStream() || (value.isIndirect() && seen.has(value.asIndirect()))) return
+        if (value.isIndirect()) seen.add(value.asIndirect())
+        const subtype = value.get('Subtype')
+        if (kind === 'XObject' && !(subtype.isName() && subtype.asName() === 'Form')) return
+        clean(value)
+        visitResources(value.get('Resources'))
+      })
+    }
+  }
+  const contents = pageObject.get('Contents')
+  if (contents.isStream()) clean(contents)
+  else if (contents.isArray()) contents.forEach((value) => { if (value.isStream()) clean(value) })
+  visitResources(pageObject.getInheritable('Resources'))
+}
+
+/** Add the replies and pop-up windows of removed comments; they quote or discuss what was removed. */
+function addDependentAnnotations(pdfDoc, removed) {
+  const lists = pdfDoc.getPages().map((page) => page.node.lookupMaybe(name('Annots'), PDFArray)).filter(Boolean)
+  for (let found = true; found;) {
+    found = false
+    for (const list of lists) {
+      for (let position = list.size() - 1; position >= 0; position -= 1) {
+        const value = list.get(position)
+        const dict = pdfDoc.context.lookup(value)
+        if (!(dict instanceof PDFDict)) continue
+        const popup = dict.lookupMaybe(name('Subtype'), PDFName)?.decodeText() === 'Popup'
+        const target = dict.get(name(popup ? 'Parent' : 'IRT'))
+        if (!(target instanceof PDFRef) || !removed.has(target.tag)) continue
+        if (value instanceof PDFRef && !removed.has(value.tag)) { removed.add(value.tag); found = true }
+        list.remove(position)
+      }
+    }
+  }
+}
+
 /**
  * Remove everything under the marked areas: the text itself (also recognised
  * text behind a scan), picture pixels, drawings, comments, links and form
@@ -30,7 +133,7 @@ const overlaps = (a, b) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b
  * content is not kept in an older revision either.
  * @param {{ pageIndex: number, rect: { x: number, y: number, width: number, height: number } }[]} areas PDF space
  */
-async function redact(data, areas, { drawings = 'covered' } = {}) {
+async function redact(data, areas, { drawings = 'touched' } = {}) {
   const valid = (Array.isArray(areas) ? areas : []).filter(finiteArea)
   if (!valid.length) throw new Error('Mark at least one area to redact first.')
   const byPage = Map.groupBy ? Map.groupBy(valid, (area) => area.pageIndex) : valid.reduce((map, area) => map.set(area.pageIndex, [...(map.get(area.pageIndex) || []), area]), new Map())
@@ -44,6 +147,8 @@ async function redact(data, areas, { drawings = 'covered' } = {}) {
     if (index < 0 || index >= pdfDoc.getPageCount()) throw new Error(`Page ${index + 1} does not exist.`)
     const page = pdfDoc.getPage(index)
     redactedPages.add(page.ref.tag)
+    // A small picture of the page, and private data of the program that made it.
+    for (const key of ['Thumb', 'PieceInfo', 'Metadata']) page.node.delete(name(key))
     const annotations = page.node.lookupMaybe(name('Annots'), PDFArray)
     if (!annotations) continue
     for (let position = annotations.size() - 1; position >= 0; position -= 1) {
@@ -56,6 +161,7 @@ async function redact(data, areas, { drawings = 'covered' } = {}) {
       annotations.remove(position)
     }
   }
+  addDependentAnnotations(pdfDoc, removed)
   // Descriptions of the page for screen readers repeat its text.
   for (const [, object] of pdfDoc.context.enumerateIndirectObjects()) {
     if (!(object instanceof PDFDict) || !object.has(name('S'))) continue
@@ -78,7 +184,8 @@ async function redact(data, areas, { drawings = 'covered' } = {}) {
         const annotation = page.createAnnotation('Redact')
         annotation.setRect([Math.min(corners[0][0], corners[1][0]), Math.min(corners[0][1], corners[1][1]), Math.max(corners[0][0], corners[1][0]), Math.max(corners[0][1], corners[1][1])])
       }
-      page.applyRedactions(true, mupdf.PDFPage.REDACT_IMAGE_PIXELS, drawings === 'touched' ? mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_TOUCHED : mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_COVERED, mupdf.PDFPage.REDACT_TEXT_REMOVE)
+      page.applyRedactions(true, mupdf.PDFPage.REDACT_IMAGE_PIXELS, drawings === 'covered' ? mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_COVERED : mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_TOUCHED, mupdf.PDFPage.REDACT_TEXT_REMOVE)
+      removeReplacementText(page.getObject())
       page.destroy()
       await breathe()
     }

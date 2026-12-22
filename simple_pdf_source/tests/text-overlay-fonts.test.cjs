@@ -21,9 +21,11 @@ function addedText(id, text, y, extra = {}) {
 
 const normalize = (value) => value.replace(/\s+/g, '')
 
-test('CJK, kana, Hangul, emoji and Uzbek text is saved as real glyphs, not invisible .notdef', async () => {
+test('CJK, kana, Hangul, Uzbek and (with an outline emoji font) emoji text is saved as real glyphs, not invisible .notdef', async () => {
   const { invoke } = loadMain()
-  const samples = ['你好 世界 Hello', '日本語テキスト', 'Done ✅', '한국어 텍스트', 'Oʻzbekiston — Ўзбекистон']
+  // An emoji needs an outline emoji font; a colour bitmap font cannot be written into a PDF.
+  const emoji = process.platform === 'win32' || process.platform === 'darwin'
+  const samples = ['你好 世界 Hello', '日本語テキスト', ...(emoji ? ['Done ✅'] : []), '한국어 텍스트', 'Oʻzbekiston — Ўзбекистон']
   const overlays = samples.map((text, index) => addedText(`t${index}`, text, 520 - index * 60))
   const result = await invoke('pdf:flatten-overlays', await blankPage(), overlays, {}, { report: true })
   assert.equal(result.ok, true, JSON.stringify(result.failures))
