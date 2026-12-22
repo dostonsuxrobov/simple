@@ -1,15 +1,17 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const fs = require('node:fs/promises')
+const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
-const { RECENT_LIMIT, mergeRecent, sanitizeRecents } = require('../electron/recent-files.cjs')
+const { RECENT_LIMIT, createRecentStore, mergeRecent, removeRecent, sanitizeRecents } = require('../electron/recent-files.cjs')
 
 test('opening a video puts it first and removes a case-insensitive duplicate on Windows', () => {
-  const firstPath = path.resolve('C:\\Media\\First.mp4')
+  const firstPath = path.resolve('Media/First.mp4')
   const existing = [
     { path: firstPath.toUpperCase(), name: 'stale name', openedAt: 10 },
-    { path: path.resolve('C:\\Media\\Other.webm'), name: 'Other.webm', openedAt: 9 },
+    { path: path.resolve('Media/Other.webm'), name: 'Other.webm', openedAt: 9 },
   ]
   const result = mergeRecent(existing, firstPath, 20, 'win32')
   assert.equal(result.length, 2)
@@ -33,3 +35,35 @@ test('malformed stored state becomes an empty recent list', () => {
   assert.deepEqual(sanitizeRecents(null), [])
   assert.deepEqual(sanitizeRecents({}), [])
 })
+
+test('removing a video keeps a path that differs only in case, except on Windows', () => {
+  const list = [
+    { path: path.resolve('/media/Trip.mp4'), name: 'Trip.mp4', openedAt: 2 },
+    { path: path.resolve('/media/trip.mp4'), name: 'trip.mp4', openedAt: 1 },
+  ]
+  assert.deepEqual(removeRecent(list, '/media/Trip.mp4', 'linux').map((item) => item.name), ['trip.mp4'])
+  assert.deepEqual(removeRecent(list, '/media/TRIP.mp4', 'win32'), [])
+})
+
+async function withStore(run) {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'simple-video-recents-'))
+  const target = path.join(directory, 'profile', 'video-recents.json')
+  try { await run(createRecentStore(() => target), target) } finally { await fs.rm(directory, { recursive: true, force: true }) }
+}
+
+test('simultaneous changes to the recent list are applied one after another', () => withStore(async (store, target) => {
+  const names = Array.from({ length: RECENT_LIMIT }, (_, index) => path.resolve(`/media/${index}.mp4`))
+  await Promise.all([...names.map((name) => store.add(name)), store.remove(names[3])])
+  const saved = JSON.parse(await fs.readFile(target, 'utf8'))
+  assert.deepEqual(saved.map((item) => item.path), names.filter((_, index) => index !== 3).reverse())
+  assert.deepEqual(await fs.readdir(path.dirname(target)), ['video-recents.json'], 'no temporary files are left behind')
+}))
+
+test('a list that cannot be written rejects that change only', () => withStore(async (store, target) => {
+  await fs.mkdir(target, { recursive: true })
+  await assert.rejects(store.add('/media/a.mp4'))
+  assert.deepEqual(await store.list(), [])
+  await fs.rmdir(target)
+  await store.add('/media/b.mp4')
+  assert.deepEqual((await store.list()).map((item) => item.name), ['b.mp4'])
+}))

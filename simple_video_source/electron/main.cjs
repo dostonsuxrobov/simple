@@ -7,7 +7,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { SUPPORTED_EXTENSIONS, isSupportedVideoPath, supportedPaths } = require('./routing.cjs')
-const { mergeRecent, sanitizeRecents } = require('./recent-files.cjs')
+const { createRecentStore } = require('./recent-files.cjs')
 const {
   FRAME_FORMATS,
   assertCopyTarget,
@@ -27,63 +27,13 @@ const MAX_VIDEO_BYTES = 1024 * 1024 * 1024 * 1024
 const RECENT_FILE = 'video-recents.json'
 let ready = false
 const pendingMacPaths = []
-let recentMutations = Promise.resolve()
+const recents = createRecentStore(() => path.join(app.getPath('userData'), RECENT_FILE))
 const printSessions = new Map()
 const PRINT_SESSION_MAX_AGE = 15 * 60 * 1000
 
 function callingWindow(event) {
   const window = BrowserWindow.fromWebContents(event.sender)
   return window && !window.isDestroyed() ? window : null
-}
-
-function recentStatePath() {
-  return path.join(app.getPath('userData'), RECENT_FILE)
-}
-
-async function readRecents() {
-  try {
-    return sanitizeRecents(JSON.parse(await fs.readFile(recentStatePath(), 'utf8')))
-  } catch {
-    return []
-  }
-}
-
-async function writeRecents(recents) {
-  const target = recentStatePath()
-  const token = crypto.randomUUID()
-  const temporary = `${target}.${token}.tmp`
-  const backup = `${target}.${token}.bak`
-  let backedUp = false
-  await fs.mkdir(path.dirname(target), { recursive: true })
-  await fs.writeFile(temporary, JSON.stringify(sanitizeRecents(recents), null, 2), 'utf8')
-  try {
-    try {
-      await fs.rename(target, backup)
-      backedUp = true
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error
-    }
-    await fs.rename(temporary, target)
-    if (backedUp) await fs.rm(backup, { force: true })
-  } catch (error) {
-    await fs.rm(temporary, { force: true }).catch(() => {})
-    if (backedUp) await fs.rename(backup, target).catch(() => {})
-    throw error
-  }
-}
-
-function mutateRecents(updater) {
-  const mutation = recentMutations.then(async () => {
-    const next = sanitizeRecents(await updater(await readRecents()))
-    await writeRecents(next)
-    return next
-  })
-  recentMutations = mutation.then(() => undefined, () => undefined)
-  return mutation
-}
-
-async function addRecent(filePath) {
-  await mutateRecents((current) => mergeRecent(current, filePath))
 }
 
 async function checkedVideo(filePath) {
@@ -100,7 +50,8 @@ async function checkedVideo(filePath) {
 
 async function videoPayload(filePath) {
   const { resolved, stat } = await checkedVideo(filePath)
-  await addRecent(resolved)
+  // The list is a convenience: a full disk or a read-only profile must not stop playback.
+  recents.add(resolved).catch((error) => console.warn(`The recent-video list could not be saved: ${error.message}`))
   return {
     path: resolved,
     name: path.basename(resolved),
@@ -343,15 +294,9 @@ function registerIpc() {
     return true
   })
 
-  ipcMain.handle('recent:list', async () => {
-    await recentMutations
-    return readRecents()
-  })
-  ipcMain.handle('recent:remove', async (_event, filePath) => {
-    const resolved = path.resolve(String(filePath || ''))
-    return mutateRecents((current) => current.filter((item) => item.path.toLowerCase() !== resolved.toLowerCase()))
-  })
-  ipcMain.handle('recent:clear', () => mutateRecents(() => []))
+  ipcMain.handle('recent:list', () => recents.list())
+  ipcMain.handle('recent:remove', (_event, filePath) => recents.remove(String(filePath || '')))
+  ipcMain.handle('recent:clear', () => recents.clear())
   ipcMain.handle('shell:show-item', (_event, filePath) => {
     if (typeof filePath !== 'string' || !isSupportedVideoPath(filePath)) return false
     shell.showItemInFolder(path.resolve(filePath))
@@ -498,6 +443,8 @@ if (!gotLock) {
   })
 }
 
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit()
+app.on('window-all-closed', async () => {
+  if (process.platform === 'darwin') return
+  await recents.idle()
+  if (!BrowserWindow.getAllWindows().length) app.quit()
 })

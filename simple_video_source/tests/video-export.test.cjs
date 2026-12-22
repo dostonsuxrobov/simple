@@ -13,10 +13,10 @@ const {
 } = require('../electron/video-export.cjs')
 
 test('export names retain the real format and include a deterministic frame timestamp', () => {
-  assert.equal(suggestedCopyName('C:\\Media\\My clip.MP4'), 'My clip copy.MP4')
+  assert.equal(suggestedCopyName(path.join('Media', 'My clip.MP4')), 'My clip copy.MP4')
   assert.equal(frameTimestamp(3723.9), '01-02-03.900')
   assert.equal(frameTimestamp(-5), '00-00-00')
-  assert.equal(suggestedFrameName('C:\\Media\\My clip.MP4', 'png', 62), 'My clip frame 00-01-02.png')
+  assert.equal(suggestedFrameName(path.join('Media', 'My clip.MP4'), 'png', 62), 'My clip frame 00-01-02.png')
   assert.equal(suggestedFrameName('/media/clip.webm', 'jpeg', 0), 'clip frame 00-00-00.jpg')
   assert.notEqual(suggestedFrameName('clip.webm', 'png', 1.25), suggestedFrameName('clip.webm', 'png', 1.75))
   assert.equal(frameTimestamp(59.9998), '00-01-00')

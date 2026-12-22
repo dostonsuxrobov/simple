@@ -95,6 +95,7 @@ function App() {
   const dragDepth = useRef(0)
   const printOpeningRef = useRef(false)
   const openRequestRef = useRef(0)
+  const ratePickedByPointer = useRef(false)
   const [file, setFile] = useState<VideoFilePayload | null>(null)
   const [openGeneration, setOpenGeneration] = useState(0)
   const [recents, setRecents] = useState<RecentVideo[]>([])
@@ -511,7 +512,7 @@ function App() {
         return
       }
       const nativeTextSelected = Boolean(window.getSelection()?.toString().trim())
-      if ((event.ctrlKey || event.metaKey) && key === 'c' && file && !nativeTextSelected && !target?.closest('input, select, textarea, [contenteditable="true"]')) {
+      if ((event.ctrlKey || event.metaKey) && key === 'c' && file && !nativeTextSelected && !target?.closest('input:not([type="range"]), textarea')) {
         event.preventDefault()
         void copyCurrentFrame()
         return
@@ -521,7 +522,11 @@ function App() {
         window.simpleVideo.exitFullscreen()
         return
       }
-      if (target?.closest('input, select, textarea')) return
+      // Text fields keep their keys and the speed list its own navigation. Sliders do not:
+      // after a click on the seek bar the arrow keys still have to seek by 5 seconds.
+      if (target?.closest('input:not([type="range"]), textarea')) return
+      if (target?.closest('select') && !/^[a-z,<>?]$/.test(key)) return
+      if (event.ctrlKey || event.metaKey || event.altKey) return
       if (target?.closest('button') && (event.code === 'Space' || key === 'enter')) return
       if (event.key === '?' || (event.key === '/' && event.shiftKey)) {
         event.preventDefault()
@@ -573,6 +578,11 @@ function App() {
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [changeVolume, chooseFile, closePrintDialog, copyCurrentFrame, exportBusy, exportOpen, file, frameContextMenu, fullscreen, openExportDialog, openPrintDialog, printOpening, printSession, rate, revealControls, seekBy, selectRate, shortcutsOpen, togglePlay, volume])
+
+  /** A click on a player button must not leave Space bound to that button; Tab still focuses it. */
+  const keepKeyboardOnPlayer = (event: React.MouseEvent) => {
+    if (event.target instanceof Element && event.target.closest('button')) event.preventDefault()
+  }
 
   const handleDragEnter = (event: DragEvent) => {
     event.preventDefault()
@@ -681,7 +691,7 @@ function App() {
             onShowShortcuts={() => setShortcutsOpen(true)}
           />
         ) : (
-          <div className={`player-shell${controlsVisible ? '' : ' controls-hidden'}`} onMouseMove={revealControls} onMouseLeave={() => playing && !moreOpen && !infoOpen && setControlsVisible(false)}>
+          <div className={`player-shell${controlsVisible ? '' : ' controls-hidden'}`} onMouseDown={keepKeyboardOnPlayer} onMouseMove={revealControls} onMouseLeave={() => playing && !moreOpen && !infoOpen && setControlsVisible(false)}>
             <div
               className="video-stage"
               onDoubleClick={() => window.simpleVideo.toggleFullscreen()}
@@ -837,7 +847,15 @@ function App() {
                 />
                 <span className="time-readout">{formatTime(currentTime)} <i>/</i> {formatTime(duration)}</span>
                 <span className="control-spacer" />
-                <label className="rate-control" title="Playback speed"><Gauge /><select value={rate} onChange={(event) => selectRate(Number(event.target.value))}>{PLAYBACK_RATES.map((value) => <option key={value} value={value}>{value}×</option>)}</select><ChevronDown /></label>
+                <label className="rate-control" title="Playback speed"><Gauge /><select
+                  value={rate}
+                  onPointerDown={() => { ratePickedByPointer.current = true }}
+                  onKeyDown={() => { ratePickedByPointer.current = false }}
+                  onChange={(event) => {
+                    selectRate(Number(event.target.value))
+                    if (ratePickedByPointer.current) event.currentTarget.blur()
+                  }}
+                >{PLAYBACK_RATES.map((value) => <option key={value} value={value}>{value}×</option>)}</select><ChevronDown /></label>
                 <button type="button" onClick={cycleFit} title={`Display: ${fitLabel}`}><Expand /></button>
                 <button type="button" onClick={() => window.simpleVideo.toggleFullscreen()} title="Fullscreen (F)"><Maximize2 /></button>
               </div>
