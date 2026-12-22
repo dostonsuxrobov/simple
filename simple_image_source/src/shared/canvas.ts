@@ -39,6 +39,25 @@ export function releaseCanvas(canvas: HTMLCanvasElement | OffscreenCanvas | null
   canvas.height = 1
 }
 
+/** Canvas matrix that turns a stored `width` x `height` picture upright for an EXIF orientation. */
+export function uprightMatrix(orientation: number, width: number, height: number): [number, number, number, number, number, number] {
+  switch (orientation) {
+    case 2: return [-1, 0, 0, 1, width, 0]
+    case 3: return [-1, 0, 0, -1, width, height]
+    case 4: return [1, 0, 0, -1, 0, height]
+    case 5: return [0, 1, 1, 0, 0, 0]
+    case 6: return [0, 1, -1, 0, height, 0]
+    case 7: return [0, -1, -1, 0, height, width]
+    case 8: return [0, -1, 1, 0, 0, width]
+    default: return [1, 0, 0, 1, 0, 0]
+  }
+}
+
+/** Upright size of a stored `width` x `height` picture with an EXIF orientation. */
+export function uprightSize(orientation: number, width: number, height: number): { width: number; height: number } {
+  return orientation >= 5 ? { width: height, height: width } : { width, height }
+}
+
 /** Runs `use` with a scratch canvas and always releases it afterwards. */
 export async function withScratchCanvas<T>(
   width: number,

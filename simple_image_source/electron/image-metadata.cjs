@@ -247,9 +247,12 @@ function patchXmp(input, { width = null, height = null } = {}) {
   return Buffer.from(text, 'utf8')
 }
 
-/** Color space and description of an ICC profile, and whether it is an sRGB profile. */
+/**
+ * Color space and description of an ICC profile, whether it is an sRGB profile, and whether Chromium ignores it
+ * (`ignored`: the pixels reached the canvas unconverted, so the profile still belongs to them).
+ */
 function iccInfo(icc) {
-  const info = { colorSpace: null, description: '', srgb: false }
+  const info = { colorSpace: null, description: '', srgb: false, ignored: false }
   try {
     if (icc.length < 132 || icc.subarray(36, 40).toString('latin1') !== 'acsp') return info
     info.colorSpace = icc.subarray(16, 20).toString('latin1').trim()
@@ -274,8 +277,72 @@ function iccInfo(icc) {
       break
     }
   } catch { /* an unreadable profile is treated as not sRGB */ }
-  info.srgb = info.colorSpace === 'RGB' && /sRGB|IEC\s*61966-2[.-]1/i.test(info.description)
+  info.ignored = hasEmptyToneCurve(icc)
+  info.srgb = info.colorSpace === 'RGB' && /sRGB|IEC\s*61966-2[.-]1/i.test(info.description) && describesSrgb(icc)
   return info
+}
+
+/** A tone curve written as "curv" with no entries (linear): Chromium skips the whole profile (seen in Electron 43). */
+function hasEmptyToneCurve(icc) {
+  try {
+    const count = Math.min(icc.readUInt32BE(128), 200)
+    for (let index = 0; index < count && 144 + index * 12 <= icc.length; index += 1) {
+      const entry = 132 + index * 12
+      const offset = icc.readUInt32BE(entry + 4)
+      if (/^[rgb]TRC$/.test(icc.subarray(entry, entry + 4).toString('latin1')) && icc.subarray(offset, offset + 4).toString('latin1') === 'curv' && icc.readUInt32BE(offset + 8) === 0) return true
+    }
+  } catch { /* judged like any other profile */ }
+  return false
+}
+
+const SRGB_COLORANTS = { rXYZ: [0.4361, 0.2225, 0.0139], gXYZ: [0.3851, 0.7169, 0.0971], bXYZ: [0.1431, 0.0606, 0.7141] }
+
+/** Linear light (0..1) of a profile's tone curve at `value`, or null for a curve this module does not read. */
+function toneCurveAt(curve, value) {
+  const type = curve.subarray(0, 4).toString('latin1')
+  if (type === 'curv') {
+    const count = curve.readUInt32BE(8)
+    if (count === 0) return value
+    if (count === 1) return value ** (curve.readUInt16BE(12) / 256)
+    const position = value * (count - 1)
+    const low = Math.floor(position)
+    const at = (index) => curve.readUInt16BE(12 + Math.min(index, count - 1) * 2) / 65535
+    return at(low) + (at(low + 1) - at(low)) * (position - low)
+  }
+  if (type !== 'para') return null
+  const kind = curve.readUInt16BE(8)
+  const p = (index) => curve.readInt32BE(12 + index * 4) / 65536
+  if (kind === 0) return value ** p(0)
+  if (kind === 1) return value >= -p(2) / p(1) ? (p(1) * value + p(2)) ** p(0) : 0
+  if (kind === 2) return value >= -p(2) / p(1) ? (p(1) * value + p(2)) ** p(0) + p(3) : p(3)
+  if (kind === 3) return value >= p(4) ? (p(1) * value + p(2)) ** p(0) : p(3) * value
+  if (kind === 4) return value >= p(4) ? (p(1) * value + p(2)) ** p(0) + p(5) : p(3) * value + p(6)
+  return null
+}
+
+/**
+ * A name is not enough: "GIMP built-in Linear sRGB" and "DisplayP3 ... srgbtrc" are not sRGB, and pixels that were
+ * converted to sRGB would change their look under such a profile. The primaries and tone curve decide where the
+ * profile has them (a profile made of lookup tables is judged by its name alone).
+ */
+function describesSrgb(icc) {
+  try {
+    const count = Math.min(icc.readUInt32BE(128), 200)
+    for (let index = 0; index < count && 144 + index * 12 <= icc.length; index += 1) {
+      const entry = 132 + index * 12
+      const name = icc.subarray(entry, entry + 4).toString('latin1')
+      const data = icc.subarray(icc.readUInt32BE(entry + 4), icc.readUInt32BE(entry + 4) + icc.readUInt32BE(entry + 8))
+      const colorant = SRGB_COLORANTS[name]
+      if (colorant && colorant.some((value, axis) => Math.abs(data.readInt32BE(8 + axis * 4) / 65536 - value) > 0.02)) return false
+      if (['rTRC', 'gTRC', 'bTRC'].includes(name)) {
+        for (const [value, linear] of [[0.2, 0.0331], [0.5, 0.214]]) {
+          const actual = toneCurveAt(data, value)
+          if (actual != null && Math.abs(actual - linear) > 0.012) return false
+        }
+      }
+    }
+    return true
+  } catch { return false }
 }
 
 function filterPhotoshopResources(irb) {
@@ -463,6 +530,22 @@ function fidelityWarnings(source, outputFormat = null) {
   return warnings
 }
 
+/** What the saved file no longer has from its source, as user-facing sentences (from spliceMetadata's `dropped`). */
+function droppedWarnings(source, dropped) {
+  const warnings = []
+  const lost = []
+  for (const entry of dropped) {
+    const profile = /^ICC profile(?: \((.*)\))?: colors were converted to sRGB$/.exec(entry)
+    if (!profile) lost.push(entry)
+    // The CMYK sentence of fidelityWarnings already says it.
+    else if (source.colorModel !== 'cmyk' && source.colorModel !== 'ycck') {
+      warnings.push(`The colors were converted from ${profile[1] || 'the original color profile'} to sRGB.`)
+    }
+  }
+  if (lost.length) warnings.push(`Not kept from the original: ${lost.join(', ')}.`)
+  return warnings
+}
+
 // #endregion extraction
 
 // #region splicing
@@ -535,7 +618,7 @@ function planParts(source, outputFormat, dimensions, colorProfile) {
   }
   if (source.icc) {
     const info = iccInfo(source.icc)
-    if (colorProfile === 'keep' || (colorProfile !== 'drop' && info.srgb)) {
+    if (colorProfile === 'keep' || (colorProfile !== 'drop' && (info.srgb || info.ignored))) {
       parts.icc = source.icc
       kept.push(iccLabel(info))
     } else {
@@ -702,6 +785,7 @@ function spliceMetadata(outputValue, source, options = {}) {
 
 module.exports = {
   crc32,
+  droppedWarnings,
   extractMetadata,
   fidelityWarnings,
   hasMetadata,

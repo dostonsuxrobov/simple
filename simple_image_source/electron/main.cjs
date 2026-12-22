@@ -20,7 +20,7 @@ const {
   validateImageBytes,
   validateImageDimensions,
 } = require('./image-files.cjs')
-const { extractMetadata, fidelityWarnings, metadataSize, spliceMetadata } = require('./image-metadata.cjs')
+const { droppedWarnings, extractMetadata, fidelityWarnings, metadataSize, spliceMetadata } = require('./image-metadata.cjs')
 const { ensurePdfExtension, imageToPdfBytes } = require('./pdf-export.cjs')
 const { buildPrintHtml, computePrintLayout, electronPrintOptions } = require('./print-layout.cjs')
 const { cleanupStalePrintDirectories, createOwnedPrintDirectory, removePrintDirectory } = require('./print-temp.cjs')
@@ -227,8 +227,8 @@ async function checkDiskConflict(event, source, targetPath) {
 function openPayload(inspected, original, location, sender) {
   const metadata = metadataFormat(inspected.format) ? extractMetadata(original) : null
   const orientation = metadata?.orientation ?? null
-  // JPEG frame headers use sensor axes; report the upright size the renderer will decode.
-  const swap = inspected.format === 'jpeg' && orientation >= 5 && orientation <= 8
+  // JPEG and WebP headers use sensor axes; report the upright size the renderer will draw.
+  const swap = ['jpeg', 'webp'].includes(inspected.format) && orientation >= 5 && orientation <= 8
   // Only a later save needs the hash, so opening does not wait for it.
   const digest = digestOf(original)
   digest.catch(() => {})
@@ -543,6 +543,11 @@ function registerIpc() {
     if (contentFormat !== 'psd') {
       // A PSD's own blocks describe the layered file, not the flattened picture saved from it.
       let original = (source?.format !== 'psd' && source?.metadata) || null
+      // Several other images were opened since: read the blocks again if the file is still the one that was opened.
+      if (!original && source && !source.metadata && source.path && metadataFormat(source.format) && source.format !== 'psd') {
+        const again = await readExistingImage(source.path)
+        if (again && source.digest && await digestOf(again) === await source.digest) original = extractMetadata(again)
+      }
       if (!original && replaced) original = extractMetadata(replaced)
       if (!original && !source && typeof input?.sourcePath === 'string' && input.sourcePath.length <= 32_768) {
         const sourceBytes = await readExistingImage(input.sourcePath)
@@ -555,6 +560,7 @@ function registerIpc() {
         if (input?.preserveMetadata !== false) {
           const spliced = spliceMetadata(bytes, original, { colorProfile: input?.colorProfile })
           metadata = { kept: spliced.kept, dropped: spliced.dropped }
+          warnings.push(...droppedWarnings(original, spliced.dropped))
           if (spliced.bytes !== bytes) {
             try {
               validateImageBytes(spliced.bytes, extension)

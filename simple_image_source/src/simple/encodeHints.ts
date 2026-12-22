@@ -50,6 +50,32 @@ function u32le(bytes: Uint8Array, offset: number): number {
   return (bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16) | (bytes[offset + 3] << 24)) >>> 0
 }
 
+/**
+ * EXIF orientation (1..8) of a WebP. Chromium turns JPEG and PNG pictures upright but not WebP, so the app does it:
+ * otherwise a phone picture shows on its side here and changes direction in other programs once it is saved.
+ */
+export function webpOrientation(bytes: Uint8Array): number {
+  if (bytes.length < 30 || ascii(bytes, 0, 4) !== 'RIFF' || ascii(bytes, 8, 4) !== 'WEBP' || ascii(bytes, 12, 4) !== 'VP8X' || !(bytes[20] & 0x08)) return 1
+  for (let offset = 12, guard = 0; guard < 65_536 && offset + 8 <= bytes.length; guard += 1) {
+    const size = u32le(bytes, offset + 4)
+    if (ascii(bytes, offset, 4) !== 'EXIF') { offset += 8 + size + (size & 1); continue }
+    const start = offset + 8 + (ascii(bytes, offset + 8, 4) === 'Exif' ? 6 : 0)
+    const end = Math.min(bytes.length, offset + 8 + size)
+    const little = ascii(bytes, start, 2) === 'II'
+    if (start + 10 > end || (!little && ascii(bytes, start, 2) !== 'MM')) return 1
+    const u16 = (at: number) => (little ? bytes[at] | (bytes[at + 1] << 8) : (bytes[at] << 8) | bytes[at + 1])
+    const directory = start + (little ? u32le(bytes, start + 4) : ((u16(start + 4) << 16) | u16(start + 6)) >>> 0)
+    if (directory + 2 > end) return 1
+    for (let index = 0, entry = directory + 2; index < u16(directory) && entry + 12 <= end; index += 1, entry += 12) {
+      if (u16(entry) !== 0x0112) continue
+      const value = u16(entry + 8)
+      return u16(entry + 2) === 3 && value >= 1 && value <= 8 ? value : 1
+    }
+    return 1
+  }
+  return 1
+}
+
 /** True when the WebP's image bitstream is VP8L (lossless): first chunk VP8L, or VP8X followed by VP8L before any VP8. */
 export function isLosslessWebp(bytes: Uint8Array): boolean {
   if (bytes.length < 20 || ascii(bytes, 0, 4) !== 'RIFF' || ascii(bytes, 8, 4) !== 'WEBP') return false

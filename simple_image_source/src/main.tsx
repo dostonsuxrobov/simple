@@ -44,7 +44,7 @@ import { carriesImages } from './advanced/dropTransfer.ts'
 import { pixelsHaveAlpha, useAdvancedMode } from './advanced/useAdvancedMode.tsx'
 import type { LookId, PixelBuffer, QuickAdjust, ResampleMethod } from './imaging/types.ts'
 import { cropBuffer, hasTransparency } from './imaging/buffer.ts'
-import { putBuffer, readCanvasPixels } from './shared/canvas.ts'
+import { putBuffer, readCanvasPixels, uprightMatrix, uprightSize } from './shared/canvas.ts'
 import { getImagingClient } from './shared/workerClient.ts'
 import { cssFont, drawShape, drawText } from './shared/vector.ts'
 import type { AspectPreset, CropHandle } from './simple/cropMath.ts'
@@ -69,7 +69,7 @@ import type { GeometryOp, HistoryEntry, HistoryState, PatchRecorder } from './si
 import { clipRect, createPatchRecorder, geometryEntry, pushEntry, redoEntry, snapshotEntry, undoEntry } from './simple/simpleHistory.ts'
 import { createCanvasSurface, cropCanvas, encodeCanvas, imageContext, readRegion, regionHasTransparency, replaceCanvasPixels, rgbHex, rotatedRegionCanvas, sampleColor, transformCanvas } from './simple/ops.ts'
 import type { EncodeHints } from './simple/encodeHints.ts'
-import { NO_ENCODE_HINTS, encodeHintsFor, isOpaqueFile, saveQuality } from './simple/encodeHints.ts'
+import { NO_ENCODE_HINTS, encodeHintsFor, isOpaqueFile, saveQuality, webpOrientation } from './simple/encodeHints.ts'
 import { MIN_ZOOM, clampZoom, isPanEvent, usePointerReadout, useViewportNavigation } from './simple/useViewportNavigation.ts'
 import { CropOptions, LevelLineLayer } from './simple/CropOptions.tsx'
 import { ResizeDialog } from './simple/ResizeDialog.tsx'
@@ -136,7 +136,7 @@ interface StrokeState {
   element: HTMLCanvasElement
 }
 
-const SUPPORTED = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'avif', 'psd']
+const SUPPORTED = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'avif', 'jfif', 'jpe', 'jif', 'apng', 'ico', 'svgz', 'psd']
 const EXPORT_OPTIONS: ReadonlyArray<{ format: ExportFormat; label: string; detail: string }> = [
   { format: 'png', label: 'PNG image', detail: 'Lossless and transparency-safe' },
   { format: 'jpeg', label: 'JPEG image', detail: 'Compact for photos; transparent areas become white' },
@@ -234,6 +234,11 @@ function stepBrushSize(size: number, direction: 1 | -1) {
   if (direction > 0) return BRUSH_LADDER.find((value) => value > size) ?? MAX_BRUSH_SIZE
   for (let index = BRUSH_LADDER.length - 1; index >= 0; index -= 1) if (BRUSH_LADDER[index] < size) return BRUSH_LADDER[index]
   return 1
+}
+
+/** The sentence for the user without Electron's "Error invoking remote method 'file:save': IoError:" in front. */
+function plainMessage(message: string) {
+  return message.replace(/^Error invoking remote method '[^']*': (?:[A-Za-z]*Error: )?/, '')
 }
 
 function messageOf(error: unknown, fallback: string) {
@@ -397,8 +402,10 @@ function App() {
 
   const notify = useCallback((message: string, tone: 'normal' | 'error' = 'normal') => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current)
-    setToast({ message, tone })
-    toastTimerRef.current = window.setTimeout(() => setToast(null), tone === 'error' ? 5200 : 3200)
+    const text = plainMessage(message)
+    setToast({ message: text, tone })
+    // A longer message (what a save could not keep) stays long enough to be read.
+    toastTimerRef.current = window.setTimeout(() => setToast(null), tone === 'error' || text.length > 80 ? 5200 : 3200)
   }, [])
 
   // While straightening, the document box is the turned image's frame.
@@ -1050,18 +1057,20 @@ function App() {
     const url = ready ? null : URL.createObjectURL(blob)
     try {
       let picture: HTMLImageElement | ImageBitmap
-      let size: Dimensions
+      let stored: Dimensions
       if (ready) {
         picture = ready
-        size = { width: ready.width, height: ready.height }
+        stored = { width: ready.width, height: ready.height }
       } else {
         const decoded = new Image()
         decoded.decoding = 'async'
         decoded.src = url as string
         await decoded.decode()
         picture = decoded
-        size = { width: decoded.naturalWidth, height: decoded.naturalHeight }
+        stored = { width: decoded.naturalWidth, height: decoded.naturalHeight }
       }
+      const orientation = payload.format === 'webp' ? webpOrientation(payload.data) : 1
+      const size = uprightSize(orientation, stored.width, stored.height)
       if (request !== loadRequestRef.current) return
       if (!size.width || !size.height) throw new Error('The image has no drawable pixels.')
       if (size.width > MAX_CANVAS_DIMENSION || size.height > MAX_CANVAS_DIMENSION || size.width * size.height > MAX_CANVAS_PIXELS) {
@@ -1075,7 +1084,10 @@ function App() {
       canvas.height = size.height
       const context = context2d()
       context.clearRect(0, 0, canvas.width, canvas.height)
+      context.save()
+      context.transform(...uprightMatrix(orientation, stored.width, stored.height))
       context.drawImage(picture, 0, 0)
+      context.restore()
       // Most photographs say in their header that they have no transparency: no need to read every pixel back.
       const hasAlpha = isOpaqueFile(payload.format, payload.data) ? false : canvasHasTransparency(canvas)
       const animated = Boolean(extras.animated)
@@ -1316,7 +1328,7 @@ function App() {
       let saveFormat = formatOverride ?? advanced.effectiveSaveFormat()
       let showDialog = forceDialog || !current.path || saveFormat !== current.saveFormat
       // IMAGE-SIE-14: JPEG cannot keep transparency; say so before writing white.
-      if (saveFormat === 'jpeg' && advanced.mode !== 'advanced' && imageRef.current?.hasAlpha) {
+      if (saveFormat === 'jpeg' && await advanced.outputHasTransparency()) {
         const choice = await askChoice(
           'JPEG can’t keep transparency',
           'Transparent and erased areas will be saved as white. Save a PNG copy to keep them.',
@@ -1402,7 +1414,7 @@ function App() {
       savingRef.current = false
       setSaving(false)
     }
-  }, [advanced.confirmPsdOverwrite, advanced.effectiveSaveFormat, advanced.encodePsd, advanced.mode, advanced.settle, advanced.withOutputCanvas, advanced.wouldLoseLayers, applyCrop, askChoice, documentMeta, exporting, isPristine, notify, printing, reflectDirty])
+  }, [advanced.confirmPsdOverwrite, advanced.effectiveSaveFormat, advanced.encodePsd, advanced.mode, advanced.outputHasTransparency, advanced.settle, advanced.withOutputCanvas, advanced.wouldLoseLayers, applyCrop, askChoice, documentMeta, exporting, isPristine, notify, printing, reflectDirty])
 
   const openPrintDialog = useCallback(async (invoker?: HTMLElement | null) => {
     const canvas = canvasRef.current
@@ -1503,22 +1515,27 @@ function App() {
       const data = format === 'psd'
         ? await advanced.encodePsd()
         : new Uint8Array(await (await advanced.withOutputCanvas((output) => canvasToBlob(output, format))).arrayBuffer())
-      const result = await window.simpleImage.saveImage({
+      const input: SaveImageInput & { sourceToken?: string; sourcePath?: string } = {
         data,
         path: null,
         name: current.name,
         format,
         forceDialog: true,
         purpose: 'export',
-      })
-      if (result) notify(`Exported ${result.name}`)
+      }
+      // The original's EXIF, resolution and text go into the copy too, and the reply says what could not.
+      const { sourceToken } = documentMeta()
+      if (sourceToken) input.sourceToken = sourceToken
+      if (pdfSourceRef.current) input.sourcePath = pdfSourceRef.current
+      const result = await window.simpleImage.saveImage(input) as (SavedImage & { warnings?: string[]; stillOfAnimation?: boolean }) | null
+      if (result) notify([`Exported ${result.name}${result.stillOfAnimation ? ' as a still copy of the first frame' : ''}`, ...(result.warnings ?? [])].join('. ').replace(/\.\. /g, '. '))
       else notify(`${format === 'jpeg' ? 'JPEG' : format.toUpperCase()} export was canceled.`)
     } catch (error) {
       notify(error instanceof Error ? error.message : 'The image could not be exported.', 'error')
     } finally {
       setExporting(null)
     }
-  }, [advanced.encodePsd, advanced.mode, advanced.settle, advanced.withOutputCanvas, exporting, notify, printing])
+  }, [advanced.encodePsd, advanced.mode, advanced.settle, advanced.withOutputCanvas, documentMeta, exporting, notify, pdfSource, printing])
 
   const copyImageToClipboard = useCallback(async () => {
     const canvas = canvasRef.current

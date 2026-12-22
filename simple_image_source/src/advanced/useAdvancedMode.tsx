@@ -96,6 +96,8 @@ export interface AdvancedModeController extends AdvancedModeApi {
   discard(): void
   /** Pixel size the output paths produce right now. */
   outputSize(): { readonly width: number; readonly height: number } | null
+  /** Whether the picture the output paths produce right now has transparent pixels. */
+  outputHasTransparency(): Promise<boolean>
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -594,6 +596,11 @@ export function useAdvancedMode(deps: AdvancedModeDeps): AdvancedModeController 
     return canvas ? { width: canvas.width, height: canvas.height } : null
   }, [])
 
+  const outputHasTransparency = useCallback(async (): Promise<boolean> => {
+    const current = modeRef.current === 'advanced' ? handleRef.current : null
+    return current ? current.hasTransparency() : depsRef.current.getImage()?.hasAlpha ?? false
+  }, [])
+
   const confirmPsdOverwrite = useCallback((image: OpenImage): Promise<'copy' | 'overwrite' | 'cancel'> => {
     // Text layers stay editable (Photoshop re-renders them), so only real losses are listed.
     const summary = summarizePsdIssues(image.psdIssues, ['text-rerender'])
@@ -756,6 +763,7 @@ export function useAdvancedMode(deps: AdvancedModeDeps): AdvancedModeController 
     dropAsLayers,
     discard,
     outputSize,
+    outputHasTransparency,
     view,
     dialog: dialogNode,
   }

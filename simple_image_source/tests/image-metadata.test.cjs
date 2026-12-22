@@ -11,6 +11,7 @@ const {
   crc32,
   extractMetadata,
   fidelityWarnings,
+  droppedWarnings,
   iccInfo,
   patchExif,
   readJpegSegments,
@@ -153,6 +154,30 @@ function iccProfile(description, colorSpace = 'RGB ') {
   return profile
 }
 
+/** A matrix profile with real primaries and one tone curve for all channels. */
+function matrixProfile(description, colorants, curve) {
+  const s15 = (value) => { const data = Buffer.alloc(4); data.writeInt32BE(Math.round(value * 65536)); return data }
+  const base = iccProfile(description)
+  const tags = [
+    ['desc', base.subarray(144)],
+    ...['rXYZ', 'gXYZ', 'bXYZ'].map((name, index) => [name, Buffer.concat([Buffer.from('XYZ \0\0\0\0', 'latin1'), ...colorants[index].map(s15)])]),
+    ...['rTRC', 'gTRC', 'bTRC'].map((name) => [name, Buffer.concat([Buffer.from('para\0\0\0\0', 'latin1'), Buffer.from([0, curve.length === 1 ? 0 : 3, 0, 0]), ...curve.map(s15)])]),
+  ]
+  const table = Buffer.alloc(4 + tags.length * 12)
+  table.writeUInt32BE(tags.length, 0)
+  let offset = 128 + table.length
+  tags.forEach(([name, data], index) => {
+    table.write(name, 4 + index * 12, 'latin1')
+    table.writeUInt32BE(offset, 8 + index * 12)
+    table.writeUInt32BE(data.length, 12 + index * 12)
+    offset += data.length
+  })
+  return Buffer.concat([base.subarray(0, 128), table, ...tags.map(([, data]) => data)])
+}
+
+const SRGB_PRIMARIES = [[0.436, 0.2225, 0.0139], [0.3851, 0.7169, 0.0971], [0.1431, 0.0606, 0.7139]]
+const P3_PRIMARIES = [[0.5151, 0.2412, -0.0011], [0.292, 0.6922, 0.0419], [0.1571, 0.0666, 0.7841]]
+const SRGB_CURVE = [2.4, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045]
 const SRGB_ICC = iccProfile('sRGB IEC61966-2.1')
 const ADOBE_ICC = iccProfile('Adobe RGB (1998)')
 
@@ -509,13 +534,59 @@ async function loadMain(temporaryRoot, dialogResults) {
     await new Promise((resolve) => setTimeout(resolve, 50))
   } finally {
     Module._load = originalLoad
-    process.env.TEMP = previous[0]
-    process.env.TMP = previous[1]
+    // Assigning undefined would leave the text "undefined", and a later test would make a folder of that name.
+    ;['TEMP', 'TMP'].forEach((name, index) => {
+      if (previous[index] === undefined) delete process.env[name]
+      else process.env[name] = previous[index]
+    })
   }
   const rendererUrl = pathToFileURL(path.join(__dirname, '..', 'dist', 'index.html')).href
   const sender = { id: 7, getURL: () => rendererUrl, once: () => {} }
   return { dialogCalls, invoke: (channel, ...args) => handlers.get(channel)({ sender, senderFrame: { url: rendererUrl } }, ...args) }
 }
+
+test('a profile counts as sRGB by its primaries and tone curve, not only by its name', () => {
+  assert.equal(iccInfo(matrixProfile('sRGB IEC61966-2.1', SRGB_PRIMARIES, SRGB_CURVE)).srgb, true)
+  assert.equal(iccInfo(matrixProfile('sRGB, simple gamma', SRGB_PRIMARIES, [2.2])).srgb, true, 'the usual approximation of the sRGB curve')
+  assert.equal(iccInfo(matrixProfile('GIMP built-in Linear sRGB', SRGB_PRIMARIES, [1])).srgb, false)
+  assert.equal(iccInfo(matrixProfile('DisplayP3-elle-V2-srgbtrc.icc', P3_PRIMARIES, SRGB_CURVE)).srgb, false)
+  const source = extractMetadata(cameraJpeg({ icc: matrixProfile('GIMP built-in Linear sRGB', SRGB_PRIMARIES, [1]) }))
+  const spliced = spliceMetadata(makeJpeg(), source)
+  assert.equal(extractMetadata(spliced.bytes).icc, null, 'pixels converted to sRGB never get the linear profile back')
+  assert.deepEqual(droppedWarnings(source, spliced.dropped), ['The colors were converted from GIMP built-in Linear sRGB to sRGB.'])
+  const empty = matrixProfile('Adobe RGB, linear', P3_PRIMARIES, [1])
+  empty.write('curv\0\0\0\0\0\0\0\0', empty.indexOf('para'), 'latin1')
+  assert.deepEqual([iccInfo(empty).ignored, iccInfo(ADOBE_ICC).ignored], [true, false])
+  assert.deepEqual(extractMetadata(spliceMetadata(makeJpeg(), extractMetadata(cameraJpeg({ icc: empty }))).bytes).icc, empty, 'Chromium did not convert these pixels: the profile stays')
+  assert.deepEqual(droppedWarnings(source, ['IPTC', 'PNG text']), ['Not kept from the original: IPTC, PNG text.'])
+})
+
+test('an export keeps the metadata and says what is lost, also after many other images were opened', async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'simple-image-export-'))
+  try {
+    const dialogResults = []
+    const { invoke } = await loadMain(directory, dialogResults)
+    const photo = path.join(directory, 'photo.jpg')
+    await fs.writeFile(photo, cameraJpeg({ icc: ADOBE_ICC }))
+    const opened = await invoke('file:open-path', photo)
+    const other = path.join(directory, 'other.jpg')
+    await fs.writeFile(other, cameraJpeg())
+    for (let index = 0; index < 8; index += 1) await invoke('file:open-path', other)
+    const copy = path.join(directory, 'copy.jpg')
+    const send = { data: new Uint8Array(makeJpeg({ width: 3000, height: 4000 })), path: null, name: 'photo.jpg', format: 'jpeg', forceDialog: true, purpose: 'export', sourceToken: opened.sourceToken }
+    dialogResults.push({ canceled: false, filePath: copy })
+    const exported = await invoke('file:save', send)
+    assert.equal(readTiff(extractMetadata(await fs.readFile(copy)).exif).ifd0[0x010f], 'Canon')
+    assert.match(exported.warnings.join(' '), /converted from Adobe RGB \(1998\) to sRGB/)
+    // The file is another picture by now: its metadata must not be mixed in.
+    await fs.writeFile(photo, makeJpeg())
+    dialogResults.push({ canceled: false, filePath: copy })
+    await invoke('file:save', send)
+    assert.equal(extractMetadata(await fs.readFile(copy)).exif, null)
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true })
+  }
+})
 
 test('file:save splices source metadata, reports fidelity warnings and protects animations', async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'simple-image-save-'))

@@ -13,6 +13,8 @@ import type { DroppedImages } from './dropTransfer.ts'
 import type { PlacedImage } from './commands.ts'
 import { placeImages, runDocumentJob } from './commands.ts'
 import { fitInside } from './toolGeometry.ts'
+import { uprightMatrix, uprightSize } from '../shared/canvas.ts'
+import { webpOrientation } from '../simple/encodeHints.ts'
 
 /** Pages of one PDF added as layers at most. */
 const PDF_LAYER_PAGES = 10
@@ -39,14 +41,19 @@ function listNames(names: readonly string[]): string {
 // ---------------------------------------------------------------------------------------------
 
 /** Draws a picture at `size` and returns its pixels. */
-function drawPixels(source: CanvasImageSource, size: Size): PixelBuffer {
+function drawPixels(source: CanvasImageSource, size: Size, stored: Size | null = null, orientation = 1): PixelBuffer {
   const scratch = new OffscreenCanvas(size.width, size.height)
   try {
     const context = scratch.getContext('2d', { willReadFrequently: true })
     if (!context) throw new Error('could not be drawn')
     context.imageSmoothingEnabled = true
     context.imageSmoothingQuality = 'high'
-    context.drawImage(source, 0, 0, size.width, size.height)
+    if (stored && orientation > 1) {
+      const upright = uprightSize(orientation, stored.width, stored.height)
+      context.scale(size.width / upright.width, size.height / upright.height)
+      context.transform(...uprightMatrix(orientation, stored.width, stored.height))
+      context.drawImage(source, 0, 0, stored.width, stored.height)
+    } else context.drawImage(source, 0, 0, size.width, size.height)
     const pixels = context.getImageData(0, 0, size.width, size.height)
     return { width: size.width, height: size.height, data: pixels.data }
   } finally {
@@ -55,7 +62,7 @@ function drawPixels(source: CanvasImageSource, size: Size): PixelBuffer {
   }
 }
 
-async function decodeAddress(url: string, name: string, canvas: Size, add: (image: PlacedImage) => boolean): Promise<string | null> {
+async function decodeAddress(url: string, name: string, canvas: Size, add: (image: PlacedImage) => boolean, orientation = 1): Promise<string | null> {
   const picture = new Image()
   picture.decoding = 'async'
   picture.src = url
@@ -64,13 +71,14 @@ async function decodeAddress(url: string, name: string, canvas: Size, add: (imag
   } catch {
     return `${name} could not be read as an image`
   }
-  const size = { width: picture.naturalWidth, height: picture.naturalHeight }
+  const stored = { width: picture.naturalWidth, height: picture.naturalHeight }
+  const size = uprightSize(orientation, stored.width, stored.height)
   if (!size.width || !size.height) return `${name} has no size of its own`
   if (size.width > LIMITS.maxDimension || size.height > LIMITS.maxDimension || size.width * size.height > LIMITS.maxPixels) {
     return `${name} is larger than 50 megapixels`
   }
   const fitted = fitInside(size, canvas)
-  add({ name: layerNameOfFile(name), pixels: drawPixels(picture, fitted), scaled: fitted.width !== size.width || fitted.height !== size.height })
+  add({ name: layerNameOfFile(name), pixels: drawPixels(picture, fitted, stored, orientation), scaled: fitted.width !== size.width || fitted.height !== size.height })
   return null
 }
 
@@ -117,7 +125,8 @@ const decodeInBrowser: DropDecoder = async (source, canvas, add) => {
   const blob = source.type || extension !== 'svg' ? source : new Blob([await source.arrayBuffer()], { type: 'image/svg+xml' })
   const url = URL.createObjectURL(blob)
   try {
-    return await decodeAddress(url, source.name, canvas, add)
+    const orientation = extension === 'webp' || source.type === 'image/webp' ? webpOrientation(new Uint8Array(await source.arrayBuffer())) : 1
+    return await decodeAddress(url, source.name, canvas, add, orientation)
   } finally {
     URL.revokeObjectURL(url)
   }
