@@ -114,6 +114,8 @@ export interface PendingEditAt {
   token: number
 }
 
+export type SelectionReader = (selection: Selection) => { rects: PdfRect[]; displayRotation: DisplayRotation } | null
+
 interface PdfPageProps {
   pdf: PDFDocumentProxy
   pageIndex: number
@@ -136,8 +138,8 @@ interface PdfPageProps {
   onCommitObjectEdit: () => void
   onCancelObjectEdit: () => void
   onObjectRegionSelected: () => void
-  onHighlight: (rects: PdfRect[]) => void
-  onTextMarkup: (style: 'underline' | 'strikeout', rects: PdfRect[], displayRotation: DisplayRotation) => void
+  /** Gives the viewer this page's part of a text selection (which can cover several pages). */
+  registerSelectionReader: (reader: SelectionReader | null) => void
   onInk: (points: Array<{ x: number; y: number }>) => void
   onRectangle: (rect: PdfRect) => void
   onCrop: (rect: PdfRect) => void
@@ -411,8 +413,8 @@ export const PdfPage = memo(function PdfPage({
   pdf, pageIndex, zoom, rotation, tool, overlays, formValues, textEdit, objectEdit, activeSearchMatch, selectingObjectRegion,
   onPageReady, onRequestTextEdit, onTextEditChange, onCommitTextEdit, onCancelTextEdit,
   onRequestObjectEdit, onObjectEditChange, onCommitObjectEdit, onCancelObjectEdit,
-  onObjectRegionSelected, onHighlight, onCrop, onPlaceSignature, onNavigate, onFormChange,
-  onTextMarkup, onInk, onRectangle, onRequestOcrOffer, pendingEditAt, onPendingEditAtHandled, onScanEditPrepared,
+  onObjectRegionSelected, registerSelectionReader, onCrop, onPlaceSignature, onNavigate, onFormChange,
+  onInk, onRectangle, onRequestOcrOffer, pendingEditAt, onPendingEditAtHandled, onScanEditPrepared,
 }: PdfPageProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const surfaceRef = useRef<HTMLDivElement>(null)
@@ -436,6 +438,9 @@ export const PdfPage = memo(function PdfPage({
   const textLayerPageRef = useRef<PDFPageProxy | null>(null)
   // Where the current press started, so only a plain click (not a drag) offers recognition.
   const offerPressRef = useRef<{ x: number; y: number } | null>(null)
+  // The newest picture selection; an older one still being decoded is dropped.
+  const imageRequestRef = useRef(0)
+  useEffect(() => () => { imageRequestRef.current += 1 }, [pdf, tool])
   const [cropDraft, setCropDraft] = useState<ViewerRect | null>(null)
   const [cropOrigin, setCropOrigin] = useState<{ x: number; y: number } | null>(null)
   // A crop that was drawn but not applied ends with the Crop tool (or Escape): it must not
@@ -1535,7 +1540,7 @@ export const PdfPage = memo(function PdfPage({
       }
       return
     }
-    // Markup tools operate on a real DOM Range in handleMouseUp. A click with
+    // Markup tools operate on a real DOM Range (ContinuousPdfViewer). A click with
     // no range intentionally does nothing; a PDF.js text item may represent a
     // complete line and must never be mistaken for a focused selection.
     if (tool === 'highlight' || tool === 'underline' || tool === 'strikeout') return
@@ -1581,13 +1586,12 @@ export const PdfPage = memo(function PdfPage({
     })
   }
 
-  function commitTextMarkupSelection() {
-    if (!['highlight', 'underline', 'strikeout'].includes(tool) || !viewport || !surfaceRef.current || !textLayerRef.current) return
-    window.setTimeout(() => {
-      const selection = window.getSelection()
+  useEffect(() => {
+    if (!viewport) return
+    registerSelectionReader((selection) => {
       const surface = surfaceRef.current
       const textLayer = textLayerRef.current
-      if (!selection || selection.isCollapsed || !surface || !textLayer) return
+      if (!surface || !textLayer) return null
       const bounds = surface.getBoundingClientRect()
       const rects = selectionClientRectsWithin(selection, textLayer)
         .map((rect) => ({
@@ -1598,16 +1602,14 @@ export const PdfPage = memo(function PdfPage({
         }))
         .filter((rect) => rect.right - rect.left > 2 && rect.bottom - rect.top > 2)
         .map((rect) => viewportRectToPdf(viewport, rect))
-      if (rects.length) {
-        if (tool === 'highlight') onHighlight(rects)
-        else onTextMarkup(tool as 'underline' | 'strikeout', rects, displayRotation)
-        selection.removeAllRanges()
-      }
-    }, 0)
-  }
+      return { rects, displayRotation }
+    })
+    return () => registerSelectionReader(null)
+  }, [viewport, displayRotation, registerSelectionReader])
 
   function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     offerPressRef.current = null
+    imageRequestRef.current += 1
     if (!viewport) return
     const target = event.target as HTMLElement
     if (target.closest('[data-edit-ui="true"],button,input,textarea,select')) return
@@ -1695,10 +1697,6 @@ export const PdfPage = memo(function PdfPage({
   }
 
   function handlePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
-    if (tool === 'highlight' || tool === 'underline' || tool === 'strikeout') {
-      commitTextMarkupSelection()
-      return
-    }
     if (tool === 'edit' && regionOrigin) {
       if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
       const draft = regionDraft
@@ -1755,6 +1753,27 @@ export const PdfPage = memo(function PdfPage({
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
     setCropOrigin(null)
     setCropDraft((draft) => draft && draft.width >= 16 && draft.height >= 16 ? draft : null)
+  }
+
+  /** Select a picture of the page; its pixels are decoded again when PDF.js has released them. */
+  async function selectImageCandidate(candidate: DetectedPageObject) {
+    const request = ++imageRequestRef.current
+    const dataUrl = candidate.dataUrl || await candidate.loadDataUrl?.().catch(() => undefined)
+    // Something else was clicked, or Edit was left, while the picture was read.
+    if (request !== imageRequestRef.current) return
+    onRequestObjectEdit({
+      candidateId: candidate.id,
+      pageIndex,
+      kind: candidate.kind,
+      rect: candidate.rect,
+      originalRect: candidate.rect,
+      dataUrl: dataUrl || captureRect(candidate.rect),
+      opacity: 1,
+      cover: true,
+      displayRotation,
+      label: candidate.label,
+      modified: false,
+    })
   }
 
   function startTransform(event: ReactPointerEvent<HTMLElement>, target: 'text' | 'object', mode: 'move' | 'resize', handle?: ResizeHandle) {
@@ -2319,19 +2338,7 @@ export const PdfPage = memo(function PdfPage({
               aria-label="Select image"
               onClick={(event) => {
                 event.stopPropagation()
-                onRequestObjectEdit({
-                  candidateId: candidate.id,
-                  pageIndex,
-                  kind: candidate.kind,
-                  rect: candidate.rect,
-                  originalRect: candidate.rect,
-                  dataUrl: candidate.dataUrl || captureRect(candidate.rect),
-                  opacity: 1,
-                  cover: true,
-                  displayRotation,
-                  label: candidate.label,
-                  modified: false,
-                })
+                void selectImageCandidate(candidate)
               }}
             />
           )

@@ -42,18 +42,36 @@ function matrixWith(current: Matrix, next: unknown): Matrix {
   return matrix ? pdfjs.Util.transform(current, matrix) as Matrix : current
 }
 
-function imageObject(page: PDFPageProxy, objectId: string): Promise<PdfImageData | null> {
+/** Images used on several pages ("g_…") are kept with the document, the others with their page. */
+function imageStore(page: PDFPageProxy, objectId: string) {
+  return objectId.startsWith('g_') ? page.commonObjs : page.objs
+}
+
+/** The decoded image if PDF.js still holds it. */
+function loadedImage(page: PDFPageProxy, objectId: string): PdfImageData | null {
   try {
-    return Promise.resolve(page.objs.get(objectId) as PdfImageData)
+    return imageStore(page, objectId).get(objectId) as PdfImageData || null
   } catch {
-    return new Promise((resolve) => {
-      try {
-        page.objs.get(objectId, (value: PdfImageData) => resolve(value || null))
-      } catch {
-        resolve(null)
-      }
-    })
+    return null
   }
+}
+
+/** Waits for a decoded image, but never forever: a damaged one may not arrive at all. */
+function imageObject(page: PDFPageProxy, objectId: string, timeoutMs = 8000): Promise<PdfImageData | null> {
+  const loaded = loadedImage(page, objectId)
+  if (loaded) return Promise.resolve(loaded)
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), timeoutMs)
+    const finish = (value: PdfImageData | null) => {
+      clearTimeout(timer)
+      resolve(value)
+    }
+    try {
+      imageStore(page, objectId).get(objectId, (value: PdfImageData) => finish(value || null))
+    } catch {
+      finish(null)
+    }
+  })
 }
 
 function decodedImageCanvas(image: PdfImageData): HTMLCanvasElement | null {
@@ -152,8 +170,9 @@ export function detectPageObjects(page: PDFPageProxy, pageIndex: number): Promis
   return request
 }
 
-async function extractPageObjects(page: PDFPageProxy, pageIndex: number): Promise<DetectedPageObject[]> {
-  const list = await page.getOperatorList()
+type OperatorList = Awaited<ReturnType<PDFPageProxy['getOperatorList']>>
+
+function pageObjectCandidates(list: OperatorList, pageIndex: number): PendingPageObject[] {
   const candidates: PendingPageObject[] = []
   const stack: Matrix[] = []
   let matrix: Matrix = [...IDENTITY]
@@ -244,7 +263,7 @@ async function extractPageObjects(page: PDFPageProxy, pageIndex: number): Promis
 
   // Some producers paint the same image through nested forms. Keep the largest
   // unique bounds and avoid a stack of indistinguishable selection outlines.
-  const unique = candidates.filter((candidate, index) => !candidates.some((other, otherIndex) => {
+  return candidates.filter((candidate, index) => !candidates.some((other, otherIndex) => {
     if (otherIndex >= index) return false
     const tolerance = 0.75
     return Math.abs(other.rect.x - candidate.rect.x) < tolerance
@@ -253,19 +272,36 @@ async function extractPageObjects(page: PDFPageProxy, pageIndex: number): Promis
       && Math.abs(other.rect.height - candidate.rect.height) < tolerance
   }))
 
-  return Promise.all(unique.map(async ({ matrix, imageObjectId, imageData, ...candidate }) => {
-    const decoded = imageData || (imageObjectId ? await imageObject(page, imageObjectId) : null)
-    let materialized = false
+}
+
+async function extractPageObjects(page: PDFPageProxy, pageIndex: number): Promise<DetectedPageObject[]> {
+  const candidates = pageObjectCandidates(await page.getOperatorList(), pageIndex)
+  return candidates.map(({ matrix, imageObjectId, imageData, ...candidate }) => {
     let dataUrl: string | undefined
+    // PDF.js closes large bitmaps a few seconds after it painted them; drawing
+    // one then throws, which only means that it has to be decoded again.
+    const materialize = (image: PdfImageData | null | undefined, placement: Matrix) => {
+      if (dataUrl || !image) return dataUrl
+      try {
+        dataUrl = placedImageDataUrl(image, placement, candidate.rect)
+      } catch {
+        dataUrl = undefined
+      }
+      return dataUrl
+    }
     return {
       ...candidate,
       get dataUrl() {
-        if (!materialized) {
-          dataUrl = decoded ? placedImageDataUrl(decoded, matrix, candidate.rect) : undefined
-          materialized = true
-        }
-        return dataUrl
+        return dataUrl || materialize(imageData || (imageObjectId ? loadedImage(page, imageObjectId) : null), matrix)
+      },
+      async loadDataUrl() {
+        if (this.dataUrl) return dataUrl
+        // Decoded again, the image can have another id; its place in the
+        // page's operators is what stays the same.
+        const again = pageObjectCandidates(await page.getOperatorList(), pageIndex).find((item) => item.id === candidate.id)
+        if (!again) return undefined
+        return materialize(again.imageData || (again.imageObjectId ? await imageObject(page, again.imageObjectId) : null), again.matrix)
       },
     }
-  }))
+  })
 }

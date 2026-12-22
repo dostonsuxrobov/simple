@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { DragEvent as ReactDragEvent, RefObject } from 'react'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import { GripVertical } from 'lucide-react'
-import type { ActiveSearchMatch, DisplayRotation, PageObjectEdit, PageTextEdit, PdfOverlay, PdfRect, ToolMode } from '../types'
+import type { ActiveSearchMatch, DisplayRotation, PageMarkupSelection, PageObjectEdit, PageTextEdit, PdfOverlay, PdfRect, TextMarkupStyle, ToolMode } from '../types'
 import { isImportableTransferFile, pageDropEdge, pageDropInsertIndex, type PageDropEdge } from '../lib/pageTransfer'
 import {
   collectSelectedPdfText,
@@ -14,7 +14,7 @@ import {
 import type { PdfTextContentItemLike, TextCaretPoint } from '../lib/textSelection'
 import { getPageTextContent } from '../lib/pdf'
 import { isTypingTarget } from '../lib/utils'
-import { PdfPage, type PendingEditAt } from './PdfPage'
+import { PdfPage, type PendingEditAt, type SelectionReader } from './PdfPage'
 import type { ScanPreparation } from '../lib/ocr/scanEdit'
 
 interface PageSize {
@@ -49,8 +49,7 @@ interface ContinuousPdfViewerProps {
   onCommitObjectEdit: () => void
   onCancelObjectEdit: () => void
   onObjectRegionSelected: () => void
-  onHighlight: (pageIndex: number, rects: PdfRect[]) => void
-  onTextMarkup: (pageIndex: number, style: 'underline' | 'strikeout', rects: PdfRect[], displayRotation: DisplayRotation) => void
+  onTextMarkup: (style: TextMarkupStyle, pages: PageMarkupSelection[]) => void
   onInk: (pageIndex: number, points: Array<{ x: number; y: number }>) => void
   onRectangle: (pageIndex: number, rect: PdfRect) => void
   onCrop: (pageIndex: number, rect: PdfRect) => void
@@ -67,7 +66,8 @@ interface ContinuousPdfViewerProps {
 }
 
 const PAGE_VERTICAL_CHROME = 40
-const POINTER_TEXT_TOOLS: ToolMode[] = ['select', 'edit', 'highlight', 'underline', 'strikeout']
+const TEXT_MARKUP_TOOLS: ToolMode[] = ['highlight', 'underline', 'strikeout']
+const POINTER_TEXT_TOOLS: ToolMode[] = ['select', 'edit', ...TEXT_MARKUP_TOOLS]
 // An idle selection keeps the pages between its ends mounted (unmounting
 // nodes inside a live Range makes Chromium repaint it elsewhere), but only up
 // to this span; longer selections keep just their end pages, and copy fills
@@ -80,8 +80,7 @@ const NAVIGATION_SUPPRESS_MS = 700
 
 interface PageScopedHandlers {
   onPageReady: (size: PageSize) => void
-  onHighlight: (rects: PdfRect[]) => void
-  onTextMarkup: (style: 'underline' | 'strikeout', rects: PdfRect[], displayRotation: DisplayRotation) => void
+  registerSelectionReader: (reader: SelectionReader | null) => void
   onInk: (points: Array<{ x: number; y: number }>) => void
   onRectangle: (rect: PdfRect) => void
   onCrop: (rect: PdfRect) => void
@@ -171,6 +170,7 @@ export function ContinuousPdfViewer(props: ContinuousPdfViewerProps) {
   const pinnedPagesRef = useRef<Array<number | undefined>>([])
   const propsRef = useRef(props)
   const pageHandlersRef = useRef(new Map<number, PageScopedHandlers>())
+  const selectionReadersRef = useRef(new Map<number, SelectionReader>())
   const previousRotationsRef = useRef<Record<number, number>>(rotations)
   const quietPageChangesRef = useRef(new Map<number, number>())
   const visiblePagesRef = useRef(new Set<number>())
@@ -423,6 +423,47 @@ export function ContinuousPdfViewer(props: ContinuousPdfViewerProps) {
       document.removeEventListener('pointercancel', handlePointerFinished, true)
     }
   }, [pdf, viewerRef])
+
+  // Highlight, underline and strikethrough mark the whole selection when the
+  // pointer is released, wherever that is: over another page, between two
+  // pages or outside the window. Choosing the tool with text already selected
+  // marks that text at once, as Acrobat does.
+  useEffect(() => {
+    const root = viewerRef.current
+    if (!root || !TEXT_MARKUP_TOOLS.includes(tool)) return
+    let pressed = false
+    let timer = 0
+    const markSelection = () => {
+      const selection = window.getSelection()
+      if (!selection || selection.isCollapsed || !selectionNodeIsPdfText(root, selection.anchorNode)) return
+      const pages: PageMarkupSelection[] = []
+      for (const [pageIndex, read] of [...selectionReadersRef.current].sort(([a], [b]) => a - b)) {
+        const part = read(selection)
+        if (part?.rects.length) pages.push({ pageIndex, ...part })
+      }
+      if (!pages.length) return
+      propsRef.current.onTextMarkup(tool as TextMarkupStyle, pages)
+      selection.removeAllRanges()
+    }
+    const handleDown = (event: PointerEvent) => { pressed = event.button === 0 }
+    const handleUp = () => {
+      if (!pressed) return
+      pressed = false
+      window.clearTimeout(timer)
+      timer = window.setTimeout(markSelection, 0)
+    }
+    const handleCancel = () => { pressed = false }
+    timer = window.setTimeout(markSelection, 0)
+    root.addEventListener('pointerdown', handleDown, true)
+    window.addEventListener('pointerup', handleUp, true)
+    window.addEventListener('pointercancel', handleCancel, true)
+    return () => {
+      window.clearTimeout(timer)
+      root.removeEventListener('pointerdown', handleDown, true)
+      window.removeEventListener('pointerup', handleUp, true)
+      window.removeEventListener('pointercancel', handleCancel, true)
+    }
+  }, [pdf, tool, viewerRef])
 
   // Clicking anywhere in the document gives it keyboard focus (as Acrobat
   // does), even where a tool cancels the pointerdown default, so page keys
@@ -953,8 +994,10 @@ export function ContinuousPdfViewer(props: ContinuousPdfViewerProps) {
             return { ...current, [index]: scaled }
           })
         },
-        onHighlight: (rects) => propsRef.current.onHighlight(index, rects),
-        onTextMarkup: (style, rects, displayRotation) => propsRef.current.onTextMarkup(index, style, rects, displayRotation),
+        registerSelectionReader: (reader) => {
+          if (reader) selectionReadersRef.current.set(index, reader)
+          else selectionReadersRef.current.delete(index)
+        },
         onInk: (points) => propsRef.current.onInk(index, points),
         onRectangle: (rect) => propsRef.current.onRectangle(index, rect),
         onCrop: (rect) => propsRef.current.onCrop(index, rect),
@@ -1073,8 +1116,7 @@ export function ContinuousPdfViewer(props: ContinuousPdfViewerProps) {
                 onCommitObjectEdit={sharedHandlers.onCommitObjectEdit}
                 onCancelObjectEdit={sharedHandlers.onCancelObjectEdit}
                 onObjectRegionSelected={sharedHandlers.onObjectRegionSelected}
-                onHighlight={pageHandlers.onHighlight}
-                onTextMarkup={pageHandlers.onTextMarkup}
+                registerSelectionReader={pageHandlers.registerSelectionReader}
                 onInk={pageHandlers.onInk}
                 onRectangle={pageHandlers.onRectangle}
                 onCrop={pageHandlers.onCrop}

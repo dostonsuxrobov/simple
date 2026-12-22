@@ -68,7 +68,9 @@ import type {
   DisplayRotation,
   DocumentPayload,
   FlattenReport,
+  InsertResult,
   OpenDocument,
+  PageMarkupSelection,
   PageObjectEdit,
   PageTextEdit,
   PdfFormValue,
@@ -77,6 +79,7 @@ import type {
   PdfSaveProblem,
   RecentFile,
   ScanEditInfo,
+  TextMarkupStyle,
   TextOverlay,
   ToolMode,
 } from './types'
@@ -537,6 +540,9 @@ export default function App() {
   // Pages (per document proxy) where the offer was declined or nothing was found: not offered again.
   const ocrQuietPagesRef = useRef(new WeakMap<PDFDocumentProxy, Set<number>>())
   const fitRequestGenerationRef = useRef(0)
+  // The page a fitted zoom is measured on, and the last page reached only by scrolling.
+  const fitPageRef = useRef(0)
+  const scrolledToPageRef = useRef<number | null>(null)
   const editSelectionGenerationRef = useRef(0)
   const lastSelectedPage = useRef(0)
   const undoStackRef = useRef<Snapshot[]>([])
@@ -1783,6 +1789,21 @@ export default function App() {
     }, captured.snapshot)
   }
 
+  /** Pages were added; name the files that could not be, and anything that changed on the way in. */
+  function reportImport(message: string, result: InsertResult) {
+    const skipped = result.skipped || []
+    const warnings = result.warnings || []
+    if (!skipped.length && !warnings.length) {
+      showToast(message)
+      return
+    }
+    const notes = [
+      ...skipped.map((item) => `${item.name} was not added: ${item.reason}`),
+      ...warnings,
+    ]
+    showToast(`${message}. ${notes.slice(0, 3).join(' ')}${notes.length > 3 ? ` (and ${notes.length - 3} more)` : ''}`, undefined, undefined, { sticky: true })
+  }
+
   async function addPages() {
     if (!bytes || !pdf) return
     if (documentOperationRef.current) {
@@ -1819,7 +1840,7 @@ export default function App() {
           setTextEdit(null)
           setObjectEdit(null)
           setDirty(true)
-          showToast(`${result.added} ${result.added === 1 ? 'page' : 'pages'} added`)
+          reportImport(`${result.added} ${result.added === 1 ? 'page' : 'pages'} added`, result)
         },
         rollback: () => rollbackDocumentBytes(bytes),
       }
@@ -1877,7 +1898,7 @@ export default function App() {
           setTextEdit(null)
           setObjectEdit(null)
           setDirty(true)
-          showToast(`${result.added} ${result.added === 1 ? 'page' : 'pages'} added where dropped`)
+          reportImport(`${result.added} ${result.added === 1 ? 'page' : 'pages'} added where dropped`, result)
         },
         rollback: () => rollbackDocumentBytes(bytes),
       }
@@ -1998,6 +2019,7 @@ export default function App() {
           ? ` - page ${job.pageIndices[0] + 1}`
           : ' - selected pages'
       let exportedPath: string | null = null
+      let skippedImages = 0
 
       if (job.format === 'pdf') {
         exportedPath = await window.simple.exportAsPdf({
@@ -2045,7 +2067,12 @@ export default function App() {
           imageSessionId = ''
         } else {
           setBusy('Extracting document text…')
-          const pages = await extractPdfText(exportPdf, job.pageIndices)
+          const pages = await extractPdfText(exportPdf, job.pageIndices, {
+            // Plain text has no pictures: reading them would only cost time.
+            images: job.format !== 'txt',
+            onProgress: (done, total) => { if (total > 1) setBusy(`Extracting document text… page ${done} of ${total}`) },
+            onImagesSkipped: (count) => { skippedImages = count },
+          })
           exportedPath = await window.simple.exportTextDocument({
             format: job.format,
             pages,
@@ -2055,7 +2082,12 @@ export default function App() {
         }
       }
 
-      if (exportedPath) showToast('Export completed', 'Show file', () => window.simple.showItem(exportedPath as string))
+      if (exportedPath) {
+        const message = skippedImages
+          ? `Export completed without ${skippedImages === 1 ? '1 picture' : `${skippedImages} pictures`}: the file reached its picture limit. Export fewer pages at a time to keep them all.`
+          : 'Export completed'
+        showToast(message, 'Show file', () => window.simple.showItem(exportedPath as string), { sticky: skippedImages > 0 })
+      }
     } catch (error) {
       showToast(errorMessage(error))
     } finally {
@@ -2165,47 +2197,22 @@ export default function App() {
     )
   }
 
-  function addHighlights(rects: PdfRect[], targetPageIndex = pageIndex) {
+  /** Mark the selected text: every page the selection touches, as one undo step. */
+  function addTextMarkup(style: TextMarkupStyle, pages: PageMarkupSelection[]) {
     if (passwordProtected) {
       showToast('Password-protected PDFs are read-only in this version.')
       return
     }
     const snapshot = currentSnapshot()
     if (snapshot) addUndoSnapshot(snapshot)
-    const additions: PdfOverlay[] = rects.map((rect) => ({
-      id: makeId('highlight'),
-      type: 'highlight',
-      pageIndex: targetPageIndex,
-      rect,
-      color: [1, 0.86, 0.16],
-      opacity: 0.34,
-    }))
+    const additions = pages.flatMap(({ pageIndex: target, rects, displayRotation }) => rects.map((rect): PdfOverlay => style === 'highlight'
+      ? { id: makeId('highlight'), type: 'highlight', pageIndex: target, rect, color: [1, 0.86, 0.16], opacity: 0.34 }
+      : { id: makeId(style), type: 'markup', pageIndex: target, style, rect, color: [0.86, 0.15, 0.15], opacity: 0.95, thickness: 1.35, displayRotation }))
+    if (!additions.length) return
     setOverlays((current) => [...current, ...additions])
     setDirty(true)
-    showToast(`${additions.length === 1 ? 'Highlight' : 'Highlights'} added`)
-  }
-
-  function addTextMarkup(style: 'underline' | 'strikeout', rects: PdfRect[], targetPageIndex = pageIndex, displayRotation: DisplayRotation = 0) {
-    if (passwordProtected) {
-      showToast('Password-protected PDFs are read-only in this version.')
-      return
-    }
-    const snapshot = currentSnapshot()
-    if (snapshot) addUndoSnapshot(snapshot)
-    const additions: PdfOverlay[] = rects.map((rect) => ({
-      id: makeId(style),
-      type: 'markup',
-      pageIndex: targetPageIndex,
-      style,
-      rect,
-      color: [0.86, 0.15, 0.15],
-      opacity: 0.95,
-      thickness: 1.35,
-      displayRotation,
-    }))
-    setOverlays((current) => [...current, ...additions])
-    setDirty(true)
-    showToast(`${additions.length === 1 ? 'Markup' : 'Markups'} added`)
+    const label = style === 'highlight' ? 'Highlight' : style === 'underline' ? 'Underline' : 'Strikethrough'
+    showToast(pages.length > 1 ? `${label} added on ${pages.length} pages` : `${label} added`)
   }
 
   function addInk(points: Array<{ x: number; y: number }>, targetPageIndex = pageIndex) {
@@ -3015,6 +3022,7 @@ export default function App() {
   }
 
   const updateCurrentPageFromScroll = useCallback((index: number) => {
+    scrolledToPageRef.current = index
     setPageIndex(index)
     setSelectedPages((current) => {
       if (current.size > 1) return current
@@ -3027,9 +3035,10 @@ export default function App() {
     if (!pdf || !viewerRef.current) return
     const requestGeneration = ++fitRequestGenerationRef.current
     try {
-      const currentPage = await pdf.getPage(pageIndex + 1)
+      const fitPage = clamp(fitPageRef.current, 0, pdf.numPages - 1)
+      const currentPage = await pdf.getPage(fitPage + 1)
       if (requestGeneration !== fitRequestGenerationRef.current) return
-      const pageRotation = (((currentPage.rotate || 0) + (pageRotations[pageIndex] || 0)) % 360 + 360) % 360
+      const pageRotation = (((currentPage.rotate || 0) + (pageRotations[fitPage] || 0)) % 360 + 360) % 360
       const viewport = currentPage.getViewport({ scale: 1, rotation: pageRotation })
       const viewer = viewerRef.current
       // A fitted zoom rebuilds every text span. Keep the currently selected
@@ -3041,7 +3050,19 @@ export default function App() {
       if (requestGeneration !== fitRequestGenerationRef.current) return
       showToast(errorMessage(error))
     }
-  }, [pdf, pageIndex, pageRotations, zoomMode, showToast])
+  }, [pdf, pageRotations, zoomMode, showToast])
+
+  // The zoom fits the page the user went to. A page that only came into view
+  // by scrolling never changes it: in a file with portrait and landscape pages
+  // that moved the pages under the pointer, which changed the page again, and so on.
+  useEffect(() => {
+    const scrolled = scrolledToPageRef.current === pageIndex
+    scrolledToPageRef.current = null
+    if (scrolled || fitPageRef.current === pageIndex) return
+    fitPageRef.current = pageIndex
+    if (pdf && zoomMode !== 'custom') void fitView()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pageIndex])
 
   useEffect(() => {
     if (!pdf || zoomMode === 'custom') return
@@ -3080,6 +3101,7 @@ export default function App() {
   function changeFit(mode: 'fit' | 'width' | 'actual' | 'custom') {
     if (mode === 'actual') { changeZoom(1); return }
     if (mode === 'custom') return
+    fitPageRef.current = pageIndex
     setZoomMode(mode)
     void fitView(mode)
   }
@@ -3670,8 +3692,7 @@ export default function App() {
               onCommitObjectEdit={commitObjectEdit}
               onCancelObjectEdit={commitObjectEdit}
               onObjectRegionSelected={() => setSelectingObjectRegion(false)}
-              onHighlight={(index, rects) => addHighlights(rects, index)}
-              onTextMarkup={(index, style, rects, displayRotation) => addTextMarkup(style, rects, index, displayRotation)}
+              onTextMarkup={addTextMarkup}
               onInk={(index, points) => addInk(points, index)}
               onRectangle={(index, rect) => addRectangle(rect, index)}
               onCrop={(index, rect) => cropPage(rect, index)}

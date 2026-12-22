@@ -334,6 +334,23 @@ export interface PageTextEdit {
   selectionEnd?: number
 }
 
+/** Pages added from other files. A file that could not be added is listed in `skipped`. */
+export interface InsertResult {
+  data: Uint8Array
+  added: number
+  skipped?: Array<{ name: string; code?: string | null; reason: string }>
+  warnings?: string[]
+}
+
+/** The part of a text selection that lies on one page, ready to be marked. */
+export interface PageMarkupSelection {
+  pageIndex: number
+  rects: PdfRect[]
+  displayRotation: DisplayRotation
+}
+
+export type TextMarkupStyle = 'highlight' | 'underline' | 'strikeout'
+
 export interface DetectedPageObject {
   id: string
   pageIndex: number
@@ -341,6 +358,8 @@ export interface DetectedPageObject {
   rect: PdfRect
   /** Pixels decoded from the actual PDF image XObject, without page text. */
   dataUrl?: string
+  /** The same pixels, decoded again when PDF.js has already released them. */
+  loadDataUrl?: () => Promise<string | undefined>
   label: string
 }
 
@@ -451,8 +470,8 @@ export interface SimpleApi {
     formValues?: Record<string, PdfFormValue>,
     documentEdits?: DocumentEdits,
   ): Promise<Uint8Array>
-  insertFiles: (data: Uint8Array, insertIndex: number) => Promise<{ data: Uint8Array; added: number } | null>
-  insertDroppedFiles: (data: Uint8Array, insertIndex: number, files: Array<{ name: string; data: ArrayBuffer }>) => Promise<{ data: Uint8Array; added: number }>
+  insertFiles: (data: Uint8Array, insertIndex: number) => Promise<InsertResult | null>
+  insertDroppedFiles: (data: Uint8Array, insertIndex: number, files: Array<{ name: string; data: ArrayBuffer }>) => Promise<InsertResult>
   pickImage: () => Promise<{ dataUrl: string; name: string } | null>
   exportAsPdf: (input: { data: Uint8Array; indices: number[]; fullDocument: boolean; suggestedName: string }) => Promise<string | null>
   exportTextDocument: (input: { format: 'docx' | 'txt' | 'md' | 'html'; pages: ExportTextPage[]; title: string; baseName: string }) => Promise<string | null>

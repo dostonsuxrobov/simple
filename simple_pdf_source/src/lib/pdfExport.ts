@@ -52,6 +52,8 @@ export interface ExtractTextOptions {
   images?: boolean
   /** Called after each page, for a progress message. */
   onProgress?: (done: number, total: number) => void
+  /** Called once at the end when pictures were left out because of the size limits. */
+  onImagesSkipped?: (count: number) => void
 }
 
 interface TextContentItem {
@@ -584,18 +586,24 @@ function multiply(m1: number[], m2: number[]) {
   ]
 }
 
-/**
- * One page of the layout model. `fonts` maps pdf.js font ids to PDF font
- * names; `images` are pictures already encoded as PNG or JPEG.
- */
-export function buildPageLayout(input: {
+export interface PageLayoutInput {
   pageNumber: number
   width: number
   height: number
   items: unknown[]
   fonts?: Record<string, string>
   images?: PlacedImage[]
-}): PageLayoutDraft {
+}
+
+/** A line at the top or bottom edge of a page that holds nothing but a number. */
+export interface PageNumberCandidate {
+  edge: 'top' | 'bottom'
+  value: number
+  /** Written out as "Page 3". */
+  labelled: boolean
+}
+
+function inputLines(input: PageLayoutInput) {
   const items = (input.items || []).filter(isTextItem)
   const frame = dominantFrame(items)
   const fontCache = new Map<string, FontInfo>()
@@ -605,14 +613,56 @@ export function buildPageLayout(input: {
   }
   const framed = items.filter((item) => !item.str || inFrame(item, frame))
   const others = items.filter((item) => item.str && !inFrame(item, frame))
-  let lines = buildLines(framed, frame, fonts)
-  // Running headers and footers that are only a page number are left out.
+  return { frame, fonts, others, lines: buildLines(framed, frame, fonts) }
+}
+
+function pageNumberCandidate(line: Line, frame: Frame, vertical: number): PageNumberCandidate | null {
+  const text = lineText(line, ' ')
+  if (!PAGE_NUMBER_PATTERN.test(text)) return null
+  const fromBottom = frame.cos >= 0 && frame.sin >= 0 ? line.v : vertical + line.v
+  const edge = fromBottom < vertical * 0.08 ? 'bottom' : fromBottom > vertical * 0.92 ? 'top' : null
+  return edge && { edge, value: Number(/\d+/.exec(text)?.[0]), labelled: /page/i.test(text) }
+}
+
+/**
+ * Decides which lone numbers at the page edges are page numbers: those that
+ * count up with the pages. A title "2024" or a figure at the bottom of a page
+ * does not, and stays in the export.
+ */
+export function pageNumberTest(inputs: PageLayoutInput[]) {
+  const pagesByOffset = new Map<string, Set<number>>()
+  for (const input of inputs) {
+    const { frame, lines } = inputLines(input)
+    const vertical = Math.abs(frame.sin) > 0.5 ? input.width : input.height
+    for (const line of lines) {
+      const candidate = pageNumberCandidate(line, frame, vertical)
+      if (!candidate) continue
+      const key = `${candidate.edge}:${candidate.value - input.pageNumber}`
+      if (!pagesByOffset.has(key)) pagesByOffset.set(key, new Set())
+      pagesByOffset.get(key)?.add(input.pageNumber)
+    }
+  }
+  return (pageNumber: number) => (candidate: PageNumberCandidate) => {
+    const offset = candidate.value - pageNumber
+    // "Page 3" on page 3 says what it is even when it is the only page exported.
+    if (candidate.labelled && offset === 0) return true
+    const pages = pagesByOffset.get(`${candidate.edge}:${offset}`)?.size || 0
+    // Two years in a row (2024, 2025) can be titles; three are a sequence.
+    return pages >= (candidate.value >= 1900 && candidate.value <= 2100 && offset !== 0 ? 3 : 2)
+  }
+}
+
+/**
+ * One page of the layout model. `fonts` maps pdf.js font ids to PDF font
+ * names; `images` are pictures already encoded as PNG or JPEG.
+ */
+export function buildPageLayout(input: PageLayoutInput, isPageNumber: (candidate: PageNumberCandidate) => boolean = () => false): PageLayoutDraft {
+  const { frame, fonts, others, lines: allLines } = inputLines(input)
   const vertical = Math.abs(frame.sin) > 0.5 ? input.width : input.height
-  lines = lines.filter((line) => {
-    const text = lineText(line, ' ')
-    if (!PAGE_NUMBER_PATTERN.test(text)) return true
-    const fromBottom = frame.cos >= 0 && frame.sin >= 0 ? line.v : vertical + line.v
-    return !(fromBottom < vertical * 0.08 || fromBottom > vertical * 0.92)
+  // Running headers and footers that are only a page number are left out.
+  const lines = allLines.filter((line) => {
+    const candidate = pageNumberCandidate(line, frame, vertical)
+    return !candidate || !isPageNumber(candidate)
   })
   const sizes: Record<string, number> = {}
   for (const line of lines) {
@@ -878,7 +928,7 @@ function resolvedObject(store: PdfObjects | undefined, id: string) {
   })
 }
 
-interface ImageBudget { bytes: number, count: number }
+interface ImageBudget { bytes: number, count: number, skipped: number }
 
 interface OperatorPage {
   getOperatorList?: () => Promise<{ fnArray: number[], argsArray: unknown[][] }>
@@ -906,13 +956,17 @@ async function pageImages(page: OperatorPage, list: { fnArray: number[], argsArr
   }
   const images: PlacedImage[] = []
   for (const item of placed) {
-    if (budget.count >= MAX_IMAGES || budget.bytes >= MAX_IMAGE_BYTES) break
     const [a, b, c, d] = item.matrix
     const width = Math.hypot(a, b)
     const height = Math.hypot(c, d)
     if (width < 6 || height < 6) continue
     // A picture covering the page under real text is a scan or a background.
     if (width * height >= pageArea * 0.85 && textChars >= 20) continue
+    // Past the limits pictures are only counted, so the export can say so.
+    if (budget.count >= MAX_IMAGES || budget.bytes >= MAX_IMAGE_BYTES) {
+      budget.skipped += 1
+      continue
+    }
     const decoded = item.inline || await resolvedObject(item.id?.startsWith('g_') ? page.commonObjs : page.objs, item.id || '') as DecodedImage | null
     if (!decoded || typeof decoded !== 'object') continue
     const encoded = await encodeImage(decoded).catch(() => null)
@@ -956,8 +1010,8 @@ function fontNames(page: ExtractPage, items: unknown[]) {
  * and text exports. Each page keeps `text` (its plain text with line breaks).
  */
 export async function extractPdfText(pdf: PDFDocumentProxy, pageIndices: number[], options: ExtractTextOptions = {}): Promise<StructuredTextPage[]> {
-  const drafts: PageLayoutDraft[] = []
-  const budget: ImageBudget = { bytes: 0, count: 0 }
+  const inputs: PageLayoutInput[] = []
+  const budget: ImageBudget = { bytes: 0, count: 0, skipped: 0 }
   for (const pageIndex of pageIndices) {
     const page = await pdf.getPage(pageIndex + 1) as unknown as ExtractPage
     try {
@@ -975,13 +1029,15 @@ export async function extractPdfText(pdf: PDFDocumentProxy, pageIndices: number[
       } catch {
         images = []
       }
-      drafts.push(buildPageLayout({ pageNumber: pageIndex + 1, width, height, items: content.items, fonts: fontNames(page, content.items), images }))
+      inputs.push({ pageNumber: pageIndex + 1, width, height, items: content.items, fonts: fontNames(page, content.items), images })
     } finally {
       page.cleanup()
     }
-    options.onProgress?.(drafts.length, pageIndices.length)
+    options.onProgress?.(inputs.length, pageIndices.length)
   }
-  return finishLayout(drafts)
+  if (budget.skipped) options.onImagesSkipped?.(budget.skipped)
+  const isPageNumber = pageNumberTest(inputs)
+  return finishLayout(inputs.map((input) => buildPageLayout(input, isPageNumber(input.pageNumber))))
 }
 
 function canvasBlob(canvas: HTMLCanvasElement, mimeType: string, quality?: number) {

@@ -15,6 +15,7 @@ function createHarness() {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'simple-pdf-harness-'))
   process.env.TEMP = temp
   process.env.TMP = temp
+  process.env.TMPDIR = temp
   process.once('exit', () => {
     try { fs.rmSync(temp, { recursive: true, force: true, maxRetries: 3 }) } catch { /* best effort */ }
   })

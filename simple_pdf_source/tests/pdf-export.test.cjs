@@ -245,7 +245,7 @@ test('the layout model finds headings, emphasis, paragraphs, lists, tables and p
     item('After the table.', 72, 480), item('2', 168, 485, { size: 7 }), eol,
     item('3', 300, 30),
   ]
-  const draft = buildPageLayout({ pageNumber: 1, width: 612, height: 792, items, fonts: { body: 'ABCDEF+TimesNewRomanPSMT', bold: 'ABCDEF+Arial-BoldMT', italic: 'ABCDEF+TimesNewRomanPS-ItalicMT' } })
+  const draft = buildPageLayout({ pageNumber: 1, width: 612, height: 792, items, fonts: { body: 'ABCDEF+TimesNewRomanPSMT', bold: 'ABCDEF+Arial-BoldMT', italic: 'ABCDEF+TimesNewRomanPS-ItalicMT' } }, (candidate) => candidate.edge === 'bottom' && candidate.value === 3)
   const [page] = finishLayout([draft])
   const summary = page.blocks.map((block) => {
     if (block.type === 'table') return ['table', block.rows.map((row) => row.map((cell) => cell.map((line) => line.runs.map((run) => run.text).join('')).join(' ')))]
@@ -268,6 +268,52 @@ test('the layout model finds headings, emphasis, paragraphs, lists, tables and p
   assert.equal(page.blocks.at(-1).lines[0].runs.at(-1).superscript, true)
   assert.match(page.text, /^Annual Report\n\nIntro with emphasis and\n/)
   assert.doesNotMatch(page.text, /\n3$/)
+})
+
+function fakePdf(pageItems, extra = {}) {
+  return {
+    getPage: async (number) => ({
+      getTextContent: async () => ({ items: pageItems[number - 1].map(([str, y]) => ({ str, transform: [12, 0, 0, 12, 72, y], width: str.length * 6, height: 12, fontName: 'f', hasEOL: true })) }),
+      view: [0, 0, 612, 792],
+      cleanup() {},
+      ...extra,
+    }),
+  }
+}
+
+test('only numbers that count up with the pages are dropped as page numbers', async () => {
+  const { extractPdfText } = rendererExportHelpers()
+  const body = (name) => [`Body of ${name} with enough text.`, 400]
+  const texts = async (pageItems, indices = pageItems.map((_, index) => index)) => (await extractPdfText(fakePdf(pageItems), indices)).map((page) => page.text)
+  // A title page "2024" and the figures at the foot of two pages stay.
+  assert.deepEqual(await texts([[['2024', 750], body('one')], [body('two'), ['118', 30]], [body('three'), ['97', 30]]]), [
+    '2024\n\nBody of one with enough text.', 'Body of two with enough text.\n\n118', 'Body of three with enough text.\n\n97',
+  ])
+  // Folios go, also when they start at another number.
+  assert.deepEqual(await texts([[body('one'), ['41', 30]], [body('two'), ['42', 30]], [body('three'), ['43', 30]]]), [
+    'Body of one with enough text.', 'Body of two with enough text.', 'Body of three with enough text.',
+  ])
+  assert.deepEqual(await texts([[['2024', 750], body('one')], [['2025', 750], body('two')]]), [
+    '2024\n\nBody of one with enough text.', '2025\n\nBody of two with enough text.',
+  ])
+  // One page alone: only a number that says it is the page.
+  assert.deepEqual(await texts([[body('one'), ['1', 30]]]), ['Body of one with enough text.\n\n1'])
+  assert.deepEqual(await texts([[body('one'), ['Page 1 of 4', 30]]]), ['Body of one with enough text.'])
+})
+
+test('pictures left out by the export limits are counted', async () => {
+  const { extractPdfText } = rendererExportHelpers()
+  const pictures = 405
+  const pdf = fakePdf([[['Body', 400]]], {
+    getOperatorList: async () => ({
+      fnArray: Array.from({ length: pictures * 4 }, (_, index) => [10, 12, 86, 11][index % 4]),
+      argsArray: Array.from({ length: pictures * 4 }, (_, index) => [[], [20, 0, 0, 20, 5, 5], [{ width: 8, height: 8, kind: 3, data: new Uint8Array(8 * 8 * 4).fill(255) }], []][index % 4]),
+    }),
+  })
+  let skipped = 0
+  const [page] = await extractPdfText(pdf, [0], { onImagesSkipped: (count) => { skipped = count } })
+  assert.equal(page.blocks.filter((block) => block.type === 'image').length, 400)
+  assert.equal(skipped, 5)
 })
 
 test('renderer text extraction releases a page after a failed text read', async () => {

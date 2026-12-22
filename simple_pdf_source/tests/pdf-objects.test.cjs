@@ -24,7 +24,7 @@ function harness() {
   } }
   const source = fs.readFileSync(path.join(__dirname,'../src/lib/pageObjects.ts'),'utf8')
   const compiled = ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText
-  vm.runInNewContext(compiled,{exports,require:()=>({pdfjs}),document})
+  vm.runInNewContext(compiled,{exports,require:()=>({pdfjs}),document,setTimeout:(fn)=>setTimeout(fn,20),clearTimeout})
   function page(count=30,size=80) {
     const fnArray=[],argsArray=[]
     for(let index=0;index<count;index++) {
@@ -59,4 +59,36 @@ test('selected oversized PDF image bounds cannot allocate an unbounded output ca
   const placed=h.canvases[1]
   assert.ok(placed.width<=8192&&placed.height<=8192)
   assert.ok(placed.width*placed.height<=16_000_000)
+})
+
+function onePicturePage(id, stores) {
+  let lists=0
+  return {
+    getOperatorList:async()=>({fnArray:[1,3,4,2],argsArray:[[],[80,0,0,80,0,0],[typeof id==='function'?id(lists++):id],[]]}),
+    objs:stores.objs||{get(){throw new Error('not resolved')}},
+    commonObjs:stores.commonObjs||{get(){throw new Error('not resolved')}},
+  }
+}
+
+test('a picture shared by several pages is read from the document store', async () => {
+  const h=harness()
+  const [object]=await h.detect(onePicturePage('g_d0_img_p0_1',{commonObjs:{get:()=>({width:100,height:100,bitmap:{}})}}),0)
+  assert.match(object.dataUrl,/^data:image\/png/)
+})
+
+test('a picture that never arrives does not hang detection or selection', async () => {
+  const h=harness()
+  const never={get(_id,callback){if(!callback)throw new Error('not resolved')}}
+  const [object]=await h.detect(onePicturePage('img_1',{objs:never}),0)
+  assert.equal(object.dataUrl,undefined)
+  assert.equal(await object.loadDataUrl(),undefined)
+})
+
+test('a picture PDF.js has closed is decoded again on selection', async () => {
+  const h=harness()
+  const images={img_1:{width:100,height:100,get bitmap(){throw new Error('InvalidStateError')}},img_2:{width:100,height:100,bitmap:{}}}
+  const [object]=await h.detect(onePicturePage((list)=>list?'img_2':'img_1',{objs:{get:(id)=>images[id]}}),0)
+  assert.equal(object.dataUrl,undefined)
+  assert.match(await object.loadDataUrl(),/^data:image\/png/)
+  assert.match(object.dataUrl,/^data:image\/png/)
 })

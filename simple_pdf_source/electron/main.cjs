@@ -54,6 +54,7 @@ const { FontLibrary, loadFaceFile } = require('./font-fallback.cjs')
 const { applyFormValues, verifyFormValues } = require('./form-fill.cjs')
 const { createTextBackgroundCache } = require('./text-background-cache.cjs')
 const { changedOnDisk, createWindowDocuments } = require('./window-documents.cjs')
+const { createDragTemp, sweepStale } = require('./drag-temp.cjs')
 
 // Text that cannot fit its box is reduced down to this size before it is
 // allowed to run past the box (it is never dropped).
@@ -64,8 +65,8 @@ const NATIVE_RUN_ASCENT = 0.8
 let isQuitting = false
 let fontkitModule
 let pdfLibModule
-let dragExportDirectory = null
 const imageExportSessions = new Map()
+const dragTemp = createDragTemp()
 // Which window shows which PDF, and the file's size and modified time when
 // that window last read or wrote it (keyed by webContents id).
 const windowDocuments = createWindowDocuments({ fileKey: stores.fileKey })
@@ -1771,8 +1772,7 @@ function registerIpc() {
   })
 
   ipcMain.handle('pdf:start-page-drag', async (event, data, indices, suggestedName) => {
-    if (!dragExportDirectory) dragExportDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'simple-page-drag-'))
-    const dragDirectory = await fs.mkdtemp(path.join(dragExportDirectory, 'drag-'))
+    const dragDirectory = dragTemp.next()
     const fileName = `${safeBaseName(suggestedName || 'Exported page')}.pdf`
     const targetPath = path.join(dragDirectory, fileName)
     await atomicWrite(targetPath, await exportedPages(data, indices, fileName))
@@ -1888,6 +1888,7 @@ if (!gotLock) {
 
   app.whenReady().then(async () => {
     void cleanupStalePrintDirectories()
+    void sweepStale()
     registerIpc()
     registerSharedIo({
       ipcMain,
@@ -1917,7 +1918,9 @@ app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit()
 })
 
+// before-quit can still be cancelled by an unsaved document; will-quit cannot.
+app.on('will-quit', () => dragTemp.removeAll())
+
 app.on('before-quit', () => {
   isQuitting = true
-  if (dragExportDirectory) fs.rm(dragExportDirectory, { recursive: true, force: true }).catch(() => {})
 })
