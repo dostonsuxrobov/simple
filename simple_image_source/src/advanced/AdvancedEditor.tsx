@@ -161,8 +161,8 @@ interface InitialDocument {
   readonly width: number
   readonly height: number
   readonly ppi: number
-  /** Bottom to top. */
-  readonly layers: readonly Layer[]
+  /** Bottom to top. Emptied once the document store has them, so they are not held for the whole session. */
+  layers: readonly Layer[]
   readonly guides?: Guides
   readonly baseLabel: string
   readonly issues: readonly PsdFidelityIssue[]
@@ -332,6 +332,7 @@ function createEditorSession(host: AdvancedHost, initial: InitialDocument, isSus
     baseLabel: initial.baseLabel,
     revision: liveHost.currentRevision(),
   })
+  initial.layers = []
   setExternalBytes(initial.externalBytes)
   const detachCommands = attachCommands(store)
   const compositor = createCompositor(store)

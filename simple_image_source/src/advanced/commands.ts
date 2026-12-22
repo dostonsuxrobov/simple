@@ -328,6 +328,9 @@ export function attachCommands(store: StoreKey): () => void {
   return () => {
     runtime.unsubscribe?.()
     runtime.unsubscribe = null
+    runtime.clipboard = null
+    runtime.lastSelection = null
+    runtime.previousSelection = null
   }
 }
 

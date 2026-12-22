@@ -628,5 +628,6 @@ test('a disposed store refuses changes', () => {
   assert.throws(() => store.transact('x', 'layer', () => {}), /closed/)
   assert.throws(() => store.beginStroke(layer.id, 'pixels', 'B', 'brush'), /closed/)
   store.dispose()
+  assert.equal(store.getState().layers.length, 0, 'a closed document lets go of its pixels')
   assert.ok(composite.compositeRect(store.getState(), { x: 0, y: 0, width: 2, height: 2 }))
 })

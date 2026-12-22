@@ -1259,6 +1259,8 @@ export function createDocumentStore(init: DocumentStoreInit): AdvancedDocumentSt
         disposed = true
         listeners.clear()
         history.dispose()
+        // Old closures can keep a closed document reachable for a while: its pixels must not stay with it.
+        state = { ...state, layers: [], activeLayerId: null, editTarget: 'pixels', selection: null }
       }
     },
     hasOpenStroke: () => stroke !== null,

@@ -190,6 +190,11 @@ interface Session {
   readonly stale: boolean
 }
 
+/** An ended session stays reachable from old closures: a Photoshop document it was opened with must not stay with it. */
+function releasePixels(session: Session | null): void {
+  if (session?.initial.kind === 'document') Object.assign(session.initial.document, { layers: [], composite: null })
+}
+
 // ---------------------------------------------------------------------------------------------
 // Error boundary: an editor crash must never take the Simple shell (and its unsaved image) down
 // ---------------------------------------------------------------------------------------------
@@ -256,6 +261,7 @@ export function useAdvancedMode(deps: AdvancedModeDeps): AdvancedModeController 
   // ----- session lifecycle -------------------------------------------------------------------
 
   const startSession = useCallback((initial: AdvancedInitialContent, stale: boolean) => {
+    releasePixels(sessionRef.current)
     sessionKeyRef.current += 1
     setSession({ key: sessionKeyRef.current, initial, entryRevision: depsRef.current.revisions.current(), stale })
     setHandle(null)
@@ -268,6 +274,7 @@ export function useAdvancedMode(deps: AdvancedModeDeps): AdvancedModeController 
     const pending = dialogRef.current
     if (pending && pending.kind !== 'flatten') pending.resolve('cancel')
     setDialog(null)
+    releasePixels(sessionRef.current)
     setSession(null)
     setHandle(null)
     setFailure(null)
