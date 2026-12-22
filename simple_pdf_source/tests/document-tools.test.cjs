@@ -202,6 +202,45 @@ test('a smaller copy resamples large pictures and looks the same', async () => {
   assert.ok(again.report.after <= data.byteLength)
 })
 
+test('a smaller copy keeps every picture and its colours: transparency, CMYK, palettes, spot colours', async () => {
+  const [width, height] = [600, 400]
+  const samples = (components, at) => {
+    const bytes = Buffer.alloc(width * height * components)
+    for (let y = 0; y < height; y += 1) for (let x = 0; x < width; x += 1) bytes.set(at(x, y), (y * width + x) * components)
+    return bytes
+  }
+  const grain = (x, y) => ((x * 73856093 ^ y * 19349663) >>> 5) % 17
+  const photo = (x, y) => [x * 220 / width + grain(x, y), y * 220 / height + grain(y, x), 130 + grain(x + 7, y)]
+  const disc = (x, y) => [Math.max(0, Math.min(255, (180 - Math.hypot(x - 300, y - 200)) * 6))]
+  const spot = () => ['Separation', 'Spot', 'DeviceCMYK', { FunctionType: 2, Domain: [0, 1], C0: [0, 0, 0, 0], C1: [0, 1, 1, 0], N: 1 }]
+  const palette = (doc) => ['Indexed', 'DeviceRGB', 3, doc.context.register(doc.context.stream(Buffer.from([255, 255, 255, 200, 0, 0, 0, 90, 200, 0, 0, 0])))]
+  const kinds = {
+    transparent: (picture) => picture({ ColorSpace: 'DeviceRGB', SMask: picture({ ColorSpace: 'DeviceGray' }, samples(1, disc)) }, samples(3, photo)),
+    matte: (picture) => picture({ ColorSpace: 'DeviceRGB', SMask: picture({ ColorSpace: 'DeviceGray', Matte: [0, 0, 0] }, samples(1, disc)) }, samples(3, (x, y) => photo(x, y).map((value) => value * disc(x, y)[0] / 255))),
+    cmyk: (picture) => picture({ ColorSpace: 'DeviceCMYK' }, samples(4, (x, y) => [x * 250 / width, y * 200 / height, 250 - x * 250 / width, grain(x, y)])),
+    palette: (picture, doc) => picture({ ColorSpace: palette(doc) }, samples(1, (x, y) => [(Math.floor(x / 60) + Math.floor(y / 50)) % 4])),
+    spot: (picture) => picture({ ColorSpace: spot() }, samples(1, (x) => [x * 250 / width])),
+  }
+  const doc = await PDFDocument.create()
+  const picture = (entries, bytes) => doc.context.register(doc.context.flateStream(bytes, { Type: 'XObject', Subtype: 'Image', Width: width, Height: height, BitsPerComponent: 8, ...entries }))
+  for (const make of Object.values(kinds)) {
+    const page = doc.addPage([200, 160])
+    page.node.set(PDFName.of('Resources'), doc.context.obj({ XObject: { I: make(picture, doc) } }))
+    page.node.set(PDFName.of('Contents'), doc.context.register(doc.context.stream('0.8 0.9 1 rg 0 0 200 160 re f q 150 0 0 100 25 30 cm /I Do Q')))
+  }
+  const source = await doc.save()
+  const { data, report } = await compress(source, { dpi: 150, quality: 70 })
+  assert.ok(report.images >= 2)
+  assert.ok(data.byteLength < source.byteLength)
+  for (const [index, kind] of Object.keys(kinds).entries()) {
+    const [before, after] = [await rendered(source, index + 1, 2), await rendered(data, index + 1, 2)]
+    // The middles of the palette's squares, away from their edges.
+    for (const [x, y] of [[65, 85], [95, 110], [200, 160], [215, 135], [245, 185], [335, 235]]) {
+      before.at(x, y).forEach((value, channel) => assert.ok(Math.abs(value - after.at(x, y)[channel]) < 22, `${kind} at ${x},${y}: ${before.at(x, y)} / ${after.at(x, y)}`))
+    }
+  }
+})
+
 test('splitting writes each part as its own PDF', async () => {
   const harness = loadMain()
   const electron = require('electron')

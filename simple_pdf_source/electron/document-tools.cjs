@@ -264,11 +264,23 @@ const filterNames = (stream) => {
   return value.isArray() ? Array.from({ length: value.length }, (_, index) => value.get(index).asName()) : []
 }
 
+/** 1, 3 or 4 when samples are plain grey, RGB or CMYK amounts that may be averaged; 0 for anything else. */
+function plainComponents(space) {
+  if (space.isName()) return { DeviceGray: 1, DeviceRGB: 3, DeviceCMYK: 4 }[space.asName()] || 0
+  if (!space.isArray()) return 0
+  const kind = space.get(0).asName()
+  if (kind === 'CalGray') return 1
+  if (kind === 'CalRGB') return 3
+  const count = kind === 'ICCBased' ? space.get(1).get('N') : null
+  return count?.isNumber() && [1, 3, 4].includes(count.asNumber()) ? count.asNumber() : 0
+}
+
 /**
  * Make the file smaller: pictures stored at a higher resolution than they are
  * shown at are resampled to `dpi`, pictures are stored as JPEG when that is
- * smaller, and unused or repeated objects are dropped. Text, drawings, masks
- * and black-and-white scans are not changed.
+ * smaller, and unused or repeated objects are dropped. Text, drawings and
+ * black-and-white scans are not changed, nor are pictures with a palette, spot
+ * colours or Lab colours, whose numbers JPEG would turn into other colours.
  */
 async function compress(data, { dpi = 150, quality = 70, onProgress } = {}) {
   const mupdf = await loadMupdf()
@@ -294,50 +306,79 @@ async function compress(data, { dpi = 150, quality = 70, onProgress } = {}) {
       if (index % 20 === 19) await breathe()
     }
     const count = document.countObjects()
+    // Transparency masks are pictures too. One made for its picture's exact
+    // pixels (/Matte) ties the two together, so both stay as they are.
+    const masks = new Set()
+    const tied = new Set()
+    const pictures = []
     for (let number = 1; number < count; number += 1) {
+      // Never resolve() these: an object held that way loses its stream when
+      // the file is saved with its duplicates removed, and the picture with it.
       const object = document.newIndirect(number)
-      let resolved
-      try { resolved = object.resolve() } catch { continue }
-      if (!object.isStream() || resolved.get('Subtype').isNull() || resolved.get('Subtype').asName() !== 'Image') continue
-      if (!resolved.get('ImageMask').isNull() && resolved.get('ImageMask').asBoolean()) continue
-      const [width, height] = [resolved.get('Width').asNumber(), resolved.get('Height').asNumber()]
-      const bits = resolved.get('BitsPerComponent')
+      let picture = false
+      try { picture = object.isStream() && object.get('Subtype').isName() && object.get('Subtype').asName() === 'Image' } catch { continue }
+      if (!picture) continue
+      pictures.push({ number, object })
+      const mask = object.get('SMask')
+      if (!mask.isIndirect()) continue
+      masks.add(mask.asIndirect())
+      if (!mask.get('Matte').isNull()) { tied.add(number); tied.add(mask.asIndirect()) }
+    }
+    for (const { number, object } of pictures) {
+      if (tied.has(number)) continue
+      if (!object.get('ImageMask').isNull() && object.get('ImageMask').asBoolean()) continue
+      const [width, height] = [object.get('Width').asNumber(), object.get('Height').asNumber()]
+      const bits = object.get('BitsPerComponent')
       // Colour-key masks name exact colours, which JPEG would change.
-      if ((bits.isNumber() && bits.asNumber() === 1) || resolved.get('Mask').isArray() || width * height < 10000) continue
-      const filters = filterNames(resolved)
+      if ((bits.isNumber() && bits.asNumber() === 1) || object.get('Mask').isArray() || width * height < 10000) continue
+      const filters = filterNames(object)
       if (filters.some((filter) => filter === 'JBIG2Decode' || filter === 'CCITTFaxDecode')) continue
+      if (object.get('SMaskInData').isNumber() && object.get('SMaskInData').asNumber()) continue
+      const isMask = masks.has(number)
+      const components = plainComponents(object.get('ColorSpace'))
+      if (!components || (isMask && components !== 1)) continue
       const pointsPerPixel = shown.get(`${width}x${height}`)
       if (!pointsPerPixel) continue
       const currentDpi = 72 / pointsPerPixel
       const scale = currentDpi > dpi * 1.2 ? dpi / currentDpi : 1
       const originalLength = object.readRawStream().getLength()
-      if (scale === 1 && filters.includes('DCTDecode')) continue
+      if (scale === 1 && (isMask || filters.includes('DCTDecode'))) continue
       let image
       let pixmap
       let small
       try {
         image = document.loadImage(object)
-        const components = image.getNumberOfComponents()
-        const space = components === 1 ? mupdf.ColorSpace.DeviceGray : mupdf.ColorSpace.DeviceRGB
+        // The numbers keep their meaning: resampled in the picture's own colour
+        // space, which stays, so that every reader shows the same colours.
+        const space = image.getColorSpace()
+        if (!space || space.getNumberOfComponents() !== components) continue
         const size = [Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale))]
         small = new mupdf.Pixmap(space, [0, 0, ...size], false)
         small.clear(255)
-        const plain = new mupdf.Image(pixmap = image.toPixmap().convertToColorSpace(space, false))
+        const plain = new mupdf.Image(pixmap = image.toPixmap())
         const device = new mupdf.DrawDevice(mupdf.Matrix.identity, small)
         device.fillImage(plain, [size[0], 0, 0, size[1], 0, 0], 1)
         device.close()
         device.destroy()
         plain.destroy()
-        const jpeg = small.asJPEG(quality)
+        const update = (filter) => {
+          if (filter) object.put('Filter', document.newName(filter))
+          object.put('BitsPerComponent', 8)
+          object.put('Width', size[0])
+          object.put('Height', size[1])
+          for (const key of ['DecodeParms', 'Decode', 'Interpolate']) object.delete(key)
+          report.images += 1
+        }
+        if (isMask) {
+          // JPEG would leave specks around soft edges.
+          object.writeStream(small.getPixels())
+          update(null)
+          continue
+        }
+        const jpeg = small.asJPEG(quality, false)
         if (jpeg.byteLength < originalLength * 0.9) {
           object.writeRawStream(jpeg)
-          resolved.put('Filter', document.newName('DCTDecode'))
-          resolved.put('ColorSpace', document.newName(components === 1 ? 'DeviceGray' : 'DeviceRGB'))
-          resolved.put('BitsPerComponent', 8)
-          resolved.put('Width', size[0])
-          resolved.put('Height', size[1])
-          for (const key of ['DecodeParms', 'Decode', 'Interpolate']) resolved.delete(key)
-          report.images += 1
+          update('DCTDecode')
         }
       } catch {
         // A picture that cannot be read stays as it is.
