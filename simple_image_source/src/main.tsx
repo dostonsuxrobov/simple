@@ -528,10 +528,23 @@ function App() {
     settleSimple,
     adoptFlattened,
   })
-  /** A PSD opens straight into Advanced. It is parsed before any session state changes, so a failure keeps the current image. */
-  const openLayeredPayload = useCallback(async (payload: ImagePayload, request: number) => {
+  /** True when the open document was edited after `revision` (while a file that is to replace it was being read). */
+  const editedSince = useCallback(async (revision: number) => {
+    if (!imageRef.current) return false
+    await commitPendingRef.current().catch(() => false)
+    if (advanced.mode === 'advanced') await advanced.settle().catch(() => undefined)
+    return dirtyRef.current && contentRevisionRef.current !== revision
+  }, [advanced.mode, advanced.settle])
+  /**
+   * A PSD opens straight into Advanced. It is parsed before any session state changes, so a failure keeps the
+   * current image. False: that image was edited meanwhile, so the user must be asked again.
+   */
+  const openLayeredPayload = useCallback(async (payload: ImagePayload, request: number): Promise<boolean> => {
+    const asked = contentRevisionRef.current
     const opened = await advanced.importPsdPayload(payload)
-    if (!opened || request !== loadRequestRef.current) return
+    if (!opened || request !== loadRequestRef.current) return true
+    if (await editedSince(asked)) return false
+    if (request !== loadRequestRef.current) return true
     const { document, issues } = opened
     cancelWork()
     originalImageRef.current = { blob: new Blob([payload.data as BlobPart], { type: payload.mime }), format: 'psd', printable: false }
@@ -573,7 +586,8 @@ function App() {
     window.simpleImage.setTitle(payload.name)
     advanced.enterWithDocument(document, payload.name)
     notify(`${payload.name} opened with its layers.`)
-  }, [advanced.enterWithDocument, advanced.importPsdPayload, cancelWork, documentMeta, notify])
+    return true
+  }, [advanced.enterWithDocument, advanced.importPsdPayload, cancelWork, documentMeta, editedSince, notify])
   // #endregion advanced-integration
 
   // ---------------------------------------------------------------------------------------------
@@ -1048,8 +1062,10 @@ function App() {
     setResizeOpen(false)
   }, [markup, releasePastedImages, resetCropSession])
 
-  const loadPayloadNow = useCallback(async (payload: ImagePayload, request: number, ready?: ImageBitmap) => {
-    if (request !== loadRequestRef.current) { ready?.close(); return }
+  /** False: the open document was edited while this one was being read, and nothing was replaced. */
+  const loadPayloadNow = useCallback(async (payload: ImagePayload, request: number, ready?: ImageBitmap): Promise<boolean> => {
+    if (request !== loadRequestRef.current) { ready?.close(); return true }
+    const asked = contentRevisionRef.current
     // advanced-integration (WP1): layered Photoshop documents open in Advanced mode.
     if (payload.format === 'psd') { setPdfSource(null); return openLayeredPayload(payload, request) }
     const extras = payload as ImagePayload & OpenPayloadExtras
@@ -1071,7 +1087,8 @@ function App() {
       }
       const orientation = payload.format === 'webp' ? webpOrientation(payload.data) : 1
       const size = uprightSize(orientation, stored.width, stored.height)
-      if (request !== loadRequestRef.current) return
+      if (await editedSince(asked)) return false
+      if (request !== loadRequestRef.current) return true
       if (!size.width || !size.height) throw new Error('The image has no drawable pixels.')
       if (size.width > MAX_CANVAS_DIMENSION || size.height > MAX_CANVAS_DIMENSION || size.width * size.height > MAX_CANVAS_PIXELS) {
         throw new Error('This image is too large to edit safely. The limit is 50 megapixels and 20,000 pixels per side.')
@@ -1157,11 +1174,12 @@ function App() {
       if (animated && !notices.some((notice) => /animated/i.test(notice))) notices.unshift('Animated image: only the first frame is editable. Save creates a still copy.')
       if (notices.length) notify(notices.join(' '))
       else if (payload.format === 'gif') notify('GIF opened as an editable first frame.')
+      return true
     } finally {
       ready?.close()
       if (url) URL.revokeObjectURL(url)
     }
-  }, [advanced.discard, cancelWork, context2d, fitImage, notify, openLayeredPayload, resetSimpleSessions])
+  }, [advanced.discard, cancelWork, context2d, editedSince, fitImage, notify, openLayeredPayload, resetSimpleSessions])
 
   const requestProceed = useCallback((title: string, detail: string, action: () => void | Promise<void>) => {
     if (printDialogOpenRef.current) return
@@ -1185,9 +1203,10 @@ function App() {
 
   const loadPayload = useCallback((payload: ImagePayload, request: number, ready?: ImageBitmap) => {
     if (request !== loadRequestRef.current) { ready?.close(); return }
-    requestProceed('Save changes before opening another image?', 'Your current edits have not been saved.', async () => {
-      try { await loadPayloadNow(payload, request, ready) } catch (error) { if (request === loadRequestRef.current) notify(error instanceof Error ? error.message : 'The image could not be opened.', 'error') }
+    const ask = (picture?: ImageBitmap) => requestProceed('Save changes before opening another image?', 'Your current edits have not been saved.', async () => {
+      try { if (!(await loadPayloadNow(payload, request, picture))) ask() } catch (error) { if (request === loadRequestRef.current) notify(error instanceof Error ? error.message : 'The image could not be opened.', 'error') }
     })
+    ask(ready)
   }, [loadPayloadNow, notify, requestProceed])
 
   // ---- PDFs in the image window ----
@@ -1268,7 +1287,7 @@ function App() {
     }
   }, [loadPayload, notify])
 
-  const openDroppedFile = useCallback(async (file: File) => {
+  const openDroppedFile = useCallback(async (file: File, directory = false) => {
     if (printDialogOpenRef.current) return
     const request = ++loadRequestRef.current
     try {
@@ -1280,7 +1299,7 @@ function App() {
         else loadPayload(await pdfPreviewPayload(new Uint8Array(await file.arrayBuffer()), file.name, null), request)
         return
       }
-      if (!SUPPORTED.includes(extension)) throw new Error(`.${extension || '?'} images are not supported.`)
+      if (!SUPPORTED.includes(extension)) throw new Error(file.name.includes('.') && !directory ? `.${extension || '?'} images are not supported.` : `${file.name} is not a picture. Drop a picture file.`)
       const payload = filePath
         ? await window.simpleImage.openPath(filePath)
         : await window.simpleImage.openBytes(file.name, await file.arrayBuffer())
@@ -1376,7 +1395,7 @@ function App() {
         if (flatCopy) {
           // advanced-integration (WP1): the file holds a flattened copy and the layers exist only in this
           // session, so the document keeps its path and stays Modified (closing still asks).
-          notify(`Saved a flattened copy as ${result.name}. The layers are not in that file; save as Photoshop to keep them.`)
+          notify(`Saved a flattened copy as ${result.name}. The layers are not in that file; save as Photoshop to keep them.${result.warnings?.length ? ` ${result.warnings.join(' ')}` : ''}`)
           return false
         }
         // A picture that had no file yet: from now on it stands for the one just written.
@@ -1903,9 +1922,15 @@ function App() {
       void advanced.dropAsLayers(event.dataTransfer)
       return
     }
-    const file = event.dataTransfer.files[0]
-    if (file) void openDroppedFile(file)
-  }, [advanced, image, openDroppedFile])
+    // Of several files the first picture opens; the others stay where they are.
+    const files = [...event.dataTransfer.files]
+    const extensionOf = (name: string) => name.split('.').pop()?.toLowerCase() || ''
+    const index = Math.max(0, files.findIndex((entry) => SUPPORTED.includes(extensionOf(entry.name))))
+    const file = files[index]
+    const directory = Boolean(event.dataTransfer.items[index]?.webkitGetAsEntry?.()?.isDirectory)
+    if (files.length > 1) notify(`Opening ${file.name} only. Drop several pictures on Add as layer to use them all.`)
+    if (file) void openDroppedFile(file, directory)
+  }, [advanced, image, notify, openDroppedFile])
 
   const confirmDiscard = useCallback(async () => {
     const state = confirmState
@@ -2168,7 +2193,7 @@ function App() {
       if (control && key === 'a' && !textInput) event.preventDefault()
       if (control && key === 'c' && image && !textInput && !nativeTextSelected) { event.preventDefault(); void copyImageToClipboard() }
       if (control && key === 'v' && !textInput && !event.shiftKey && advanced.mode !== 'advanced') { event.preventDefault(); void pasteFromClipboard() }
-      if (!control && !event.altKey && !event.shiftKey && tool === 'view' && !onFormControl && image && album.paths.length > 1
+      if (!control && !event.altKey && !event.shiftKey && tool === 'view' && !onFormControl && !saveMenu && !exportMenu && !moreMenu && image && album.paths.length > 1
         && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
         const viewport = viewportRef.current
         const scrollable = viewport ? viewport.scrollWidth > viewport.clientWidth + 1 : false

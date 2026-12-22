@@ -456,6 +456,33 @@ function sniffFormat(value) {
   return null
 }
 
+/** A download or a copy that stopped halfway: decoders show what is there, and the rest is empty. */
+function endsEarly(value, format = sniffFormat(value)) {
+  const bytes = toBytes(value)
+  if (format === 'png') {
+    let offset = 8
+    while (offset + 8 <= bytes.length) {
+      if (bytes.toString('latin1', offset + 4, offset + 8) === 'IEND') return false
+      offset += 12 + bytes.readUInt32BE(offset)
+    }
+    return true
+  }
+  if (format === 'webp') return bytes.length >= 8 && bytes.readUInt32LE(4) + 8 > bytes.length + 1
+  if (format === 'jpeg') {
+    let offset = 2
+    while (offset + 4 <= bytes.length) {
+      if (bytes[offset] !== 0xff) return false
+      const marker = bytes[offset + 1]
+      if (marker === 0xda) return bytes.indexOf(Buffer.from([0xff, 0xd9]), offset) < 0
+      if (marker === 0xff) offset += 1
+      else if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) offset += 2
+      else offset += 2 + bytes.readUInt16BE(offset + 2)
+    }
+    return true
+  }
+  return false
+}
+
 /**
  * Animation in the source. APNG: an `acTL` chunk before the first IDAT (frame count from acTL).
  * WebP: VP8X animation flag / `ANMF` frame chunks. GIF: more than one image descriptor.
@@ -725,6 +752,7 @@ function inspectImageBytes(value, name = '') {
   if (animation.animated) {
     notices.push(`Animated image${animation.frameCount ? ` (${animation.frameCount} frames)` : ''}: only the first frame is editable. Save creates a still copy.`)
   }
+  if (endsEarly(bytes, format)) notices.push('This file ends too early: part of the picture may be missing.')
   if (format === 'svg' && intrinsic && (intrinsic.width !== dimensions.width || intrinsic.height !== dimensions.height)) {
     notices.push(`SVG rasterized at ${dimensions.width} × ${dimensions.height}.`)
   }
@@ -820,6 +848,7 @@ module.exports = {
   atomicWrite,
   decodeSvgText,
   detectAnimation,
+  endsEarly,
   ensureOutputExtension,
   extensionOf,
   formatOfExtension,

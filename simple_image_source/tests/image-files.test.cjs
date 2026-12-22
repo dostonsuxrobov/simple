@@ -13,6 +13,7 @@ const {
   atomicWrite,
   decodeSvgText,
   detectAnimation,
+  endsEarly,
   ensureOutputExtension,
   imageDimensions,
   inspectImageBytes,
@@ -378,6 +379,20 @@ test('animation detection: APNG acTL, WebP ANIM/ANMF and multi-frame GIF', () =>
   assert.match(animatedPng.notices.join(' '), /Animated image \(4 frames\): only the first frame is editable/)
   const webp = inspectImageBytes(makeAnimatedWebp(3), 'anim.webp')
   assert.deepEqual([webp.animated, webp.frameCount, webp.width, webp.height, webp.canSaveInPlace], [true, 3, 10, 6, false])
+})
+
+test('a picture file that stops halfway opens with a notice, a whole one without', () => {
+  const cut = (bytes, keep) => bytes.subarray(0, Math.floor(bytes.length * keep))
+  const thumbnail = Buffer.concat([Buffer.from([0xff, 0xe1, 0, 8]), Buffer.from([0xff, 0xd8, 0xff, 0xd9, 0, 0])])
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8]), thumbnail, makeJpeg().subarray(2)])
+  for (const [name, bytes] of [['a.png', makePng()], ['a.webp', makeWebp()], ['a.jpg', jpeg]]) {
+    assert.equal(endsEarly(bytes), false, name)
+    assert.deepEqual(inspectImageBytes(bytes, name).notices, [], name)
+  }
+  assert.equal(endsEarly(Buffer.concat([makePng(), Buffer.from('trailing')])), false, 'extra bytes after the end are harmless')
+  assert.match(inspectImageBytes(cut(makePng(), 0.8), 'a.png').notices.join(' '), /ends too early/)
+  assert.equal(endsEarly(cut(makeWebp(), 0.8)), true)
+  assert.equal(endsEarly(jpeg.subarray(0, jpeg.length - 2)), true, 'the end marker of a thumbnail does not count')
 })
 
 test('dimensions are inspected before renderer decoding and oversized images are rejected', () => {
