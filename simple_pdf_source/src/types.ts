@@ -503,6 +503,10 @@ export interface PrinterSummary {
   displayName: string
   supportsDuplex: boolean
   supportsColor: boolean
+  /** False when the printer is stopped or takes no jobs. */
+  available?: boolean
+  /** Missing when the system does not say which printer is the default. */
+  isDefault?: boolean
 }
 
 export type PrintDuplexMode = 'simplex' | 'longEdge' | 'shortEdge'

@@ -136,7 +136,9 @@ export function PrintDialog({ documentName, pdf, pageCount, currentPage, selecte
     window.simple.listPrinters().then((list) => {
       if (cancelled) return
       setPrinters(list)
-      if (list.length) setDeviceName('')
+      // Without a default printer the job would go nowhere: choose one that is ready.
+      const noDefault = list.length > 0 && list.every((printer) => printer.isDefault === false)
+      setDeviceName(noDefault ? (list.find((printer) => printer.available !== false) || list[0]).name : '')
     }).catch(() => {
       if (!cancelled) setPrinters([])
     })
@@ -181,11 +183,12 @@ export function PrintDialog({ documentName, pdf, pageCount, currentPage, selecte
     return () => observer.disconnect()
   }, [])
 
+  const defaultPrinter = printers?.find((printer) => printer.isDefault)
   const activePrinter = !printers?.length
     ? null
     : deviceName
       ? printers.find((printer) => printer.name === deviceName) || null
-      : { name: '', displayName: 'Default Windows printer', supportsDuplex: true, supportsColor: true }
+      : { name: '', displayName: 'Default printer', supportsDuplex: true, supportsColor: true }
   const customIndices = parsePageRange(customRange, pageCount)
   const customInvalid = rangeMode === 'custom' && !customIndices
   const copiesValue = Math.min(999, Math.max(1, Math.trunc(Number(copies) || 0)))
@@ -364,13 +367,13 @@ export function PrintDialog({ documentName, pdf, pageCount, currentPage, selecte
             <label className="print-field">
               <span>Printer</span>
               <select ref={printerSelectRef} value={deviceName} disabled={!printers?.length} onChange={(event) => setDeviceName(event.target.value)}>
-                {Boolean(printers?.length) && <option value="">Default Windows printer</option>}
+                {Boolean(printers?.length) && !printers?.every((printer) => printer.isDefault === false) && <option value="">Default printer{defaultPrinter ? ` (${defaultPrinter.displayName})` : ''}</option>}
                 {printers?.map((printer) => (
                   <option key={printer.name} value={printer.name}>{printer.displayName}</option>
                 ))}
               </select>
               {printers === null && <small className="print-note">Looking for printers...</small>}
-              {printers?.length === 0 && <small className="print-note">No printer is available. Add or enable one in Windows, then try again.</small>}
+              {printers?.length === 0 && <small className="print-note">No printer is available. Add or enable one in the system settings, then try again.</small>}
               {Boolean(printers?.length) && <small className="print-note">Print sends directly to this printer without opening another dialog.</small>}
             </label>
 

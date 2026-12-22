@@ -20,6 +20,7 @@ const {
 } = require('pdf-lib')
 const {
   calculatePrintPlacement,
+  defaultPrinterFromLpstat,
   loadPdfViewerForPrint,
   nativePrintOptions,
   normalizePrintLayout,
@@ -101,10 +102,23 @@ test('native print options are always silent and omit deviceName for the Windows
 
 test('printer resolution keeps Windows default implicit and validates explicit devices', () => {
   const printers = [{ name: 'Office', displayName: 'Office' }, { name: 'Archive', displayName: 'Archive' }]
-  assert.deepEqual(resolvePrinter(printers), { name: '', displayName: 'Default Windows printer' })
+  assert.deepEqual(resolvePrinter(printers), { name: '', displayName: 'Default printer' })
   assert.equal(resolvePrinter(printers, 'Archive').name, 'Archive')
   assert.throws(() => resolvePrinter([], ''), /No printer is available/)
   assert.throws(() => resolvePrinter(printers, 'Missing'), /no longer available/)
+})
+
+test('a system without a default printer prints to one that is ready', () => {
+  assert.equal(defaultPrinterFromLpstat('system default destination: Office\n'), 'Office')
+  assert.equal(defaultPrinterFromLpstat('no system default destination\n'), '')
+  assert.equal(defaultPrinterFromLpstat(''), null)
+  const printers = [
+    { name: 'Stopped', displayName: 'Stopped', options: { 'printer-state': '5' } },
+    { name: 'Ready', displayName: 'Ready', options: { 'printer-state': '3', 'printer-is-accepting-jobs': 'true' } },
+  ]
+  assert.equal(resolvePrinter(printers, '', false).name, 'Ready')
+  assert.equal(resolvePrinter(printers, '', true).name, '')
+  assert.equal(resolvePrinter(printers, 'Stopped', false).name, 'Stopped')
 })
 
 test('final print handoff sends silent options and returns driver failure without a native dialog route', async () => {

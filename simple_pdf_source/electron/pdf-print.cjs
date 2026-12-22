@@ -468,11 +468,25 @@ function loadPdfViewerForPrint(browserWindow, url, options = {}) {
   })
 }
 
-function resolvePrinter(printers, requestedDeviceName = '') {
+/** Whether a printer takes jobs; CUPS reports 5 for one that is stopped. */
+function printerAvailable(printer) {
+  return String(printer?.options?.['printer-state'] ?? '') !== '5' && String(printer?.options?.['printer-is-accepting-jobs'] ?? 'true') !== 'false'
+}
+
+/** The default printer CUPS names, '' when it says there is none, null when it cannot tell. */
+function defaultPrinterFromLpstat(output) {
+  const text = String(output || '')
+  const named = /^system default destination:\s*(\S+)/m.exec(text)
+  if (named) return named[1]
+  return /no system default destination/.test(text) ? '' : null
+}
+
+/** @param {boolean|null} [hasDefault] false when the system is known to have no default printer */
+function resolvePrinter(printers, requestedDeviceName = '', hasDefault = null) {
   const available = Array.isArray(printers)
     ? printers.filter((printer) => printer && typeof printer.name === 'string' && printer.name.trim())
     : []
-  if (!available.length) throw new Error('No printer is available. Add or enable a printer in Windows, then try again.')
+  if (!available.length) throw new Error('No printer is available. Add or enable a printer in the system settings, then try again.')
   const requested = String(requestedDeviceName || '')
   if (requested) {
     const selected = available.find((printer) => printer.name === requested)
@@ -480,8 +494,10 @@ function resolvePrinter(printers, requestedDeviceName = '') {
     return selected
   }
   // Electron no longer marks PrinterInfo entries as the default. Omitting
-  // deviceName on a silent job delegates selection to the Windows default.
-  return { name: '', displayName: 'Default Windows printer' }
+  // deviceName on a silent job delegates selection to the system default. A
+  // system without one (common on Linux) would drop such a job silently.
+  if (hasDefault === false) return available.find((printer) => printerAvailable(printer)) || available[0]
+  return { name: '', displayName: 'Default printer' }
 }
 
 function nativePrintOptions(input = {}) {
@@ -514,8 +530,8 @@ function printWebContentsSilently(webContents, options = {}, lifecycle = {}) {
   return new Promise((resolve) => {
     let settled = false
     let timer = null
-    const onDestroyed = () => finish({ success: false, failureReason: 'The print renderer closed before Windows confirmed the job. Check the print queue before trying again.' })
-    const onCrashed = () => finish({ success: false, failureReason: 'The print renderer stopped before Windows confirmed the job. Check the print queue before trying again.' })
+    const onDestroyed = () => finish({ success: false, failureReason: 'The print renderer closed before the system confirmed the job. Check the print queue before trying again.' })
+    const onCrashed = () => finish({ success: false, failureReason: 'The print renderer stopped before the system confirmed the job. Check the print queue before trying again.' })
     const finish = (result) => {
       if (settled) return
       settled = true
@@ -528,7 +544,7 @@ function printWebContentsSilently(webContents, options = {}, lifecycle = {}) {
     webContents.once?.('render-process-gone', onCrashed)
     timer = setTimeout(() => finish({
       success: false,
-      failureReason: 'Windows did not confirm the print job within two minutes. Check the print queue before trying again to avoid a duplicate copy.',
+      failureReason: 'The system did not confirm the print job within two minutes. Check the print queue before trying again to avoid a duplicate copy.',
     }), Math.max(1, finiteNumber(lifecycle.timeoutMs, 120_000)))
     try {
       webContents.print(options, (success, failureReason) => {
@@ -584,6 +600,8 @@ module.exports = {
   paperDimensions,
   preparePrintPdf,
   printWebContentsSilently,
+  defaultPrinterFromLpstat,
+  printerAvailable,
   resolvePrinter,
   visiblePageBox,
 }

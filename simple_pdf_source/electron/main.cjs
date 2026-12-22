@@ -34,7 +34,7 @@ const {
   imageExportFileName,
   safeExportBaseName,
 } = require('./pdf-export.cjs')
-const { loadPdfViewerForPrint, nativePrintOptions, preparePrintPdf, printWebContentsSilently, resolvePrinter } = require('./pdf-print.cjs')
+const { loadPdfViewerForPrint, nativePrintOptions, preparePrintPdf, printWebContentsSilently, resolvePrinter, defaultPrinterFromLpstat, printerAvailable } = require('./pdf-print.cjs')
 const { jpegOrientation, orientationPlacement } = require('./image-to-pdf.cjs')
 const {
   convertToPdf,
@@ -1255,6 +1255,16 @@ async function atomicWrite(targetPath, data) {
   await safeWriteFile(targetPath, toBytes(data))
 }
 
+/** The default printer by name, '' for none, null when unknown. Electron no longer reports it; CUPS does. */
+function systemDefaultPrinter() {
+  if (process.platform === 'win32') return Promise.resolve(null)
+  return new Promise((resolve) => {
+    require('node:child_process').execFile('/usr/bin/lpstat', ['-d'], { timeout: 3000, env: { ...process.env, LC_ALL: 'C' } }, (error, stdout, stderr) => {
+      resolve(defaultPrinterFromLpstat(`${stdout || ''}\n${stderr || ''}`))
+    })
+  })
+}
+
 function printerCapabilityHints(options = {}) {
   const flattened = Object.entries(options)
     .map(([key, value]) => `${key}=${String(value)}`)
@@ -1831,17 +1841,20 @@ function registerIpc() {
   })
 
   ipcMain.handle('print:list-printers', async (event) => {
-    const printers = await event.sender.getPrintersAsync()
+    const [printers, defaultName] = await Promise.all([event.sender.getPrintersAsync(), systemDefaultPrinter()])
     return printers.map((printer) => ({
       name: printer.name,
       displayName: printer.displayName || printer.name,
       ...printerCapabilityHints(printer.options),
+      available: printerAvailable(printer),
+      ...(defaultName === null ? {} : { isDefault: printer.name === defaultName }),
     }))
   })
 
   ipcMain.handle('pdf:print-direct', async (event, data, documentName, options = {}) => {
     try {
-      const printer = resolvePrinter(await event.sender.getPrintersAsync(), options.deviceName)
+      const [printers, defaultName] = await Promise.all([event.sender.getPrintersAsync(), systemDefaultPrinter()])
+      const printer = resolvePrinter(printers, options.deviceName, defaultName === null ? null : defaultName !== '')
       return printPdfDirect(data, documentName, { ...options, deviceName: printer.name })
     } catch (error) {
       return { success: false, failureReason: error instanceof Error ? error.message : String(error) }

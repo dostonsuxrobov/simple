@@ -12,7 +12,11 @@ const MAX_DISK_CACHE_BYTES = 256 * 1024 * 1024
 let cachePrunePromise = null
 
 function conversionCacheDirectory() {
-  return path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'simple', 'conversion-cache', 'v1')
+  // Converted documents are private: outside Windows they go to the user's own
+  // cache folder, not to the shared temporary folder.
+  const root = process.env.LOCALAPPDATA
+    || (process.platform === 'win32' ? os.tmpdir() : process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'))
+  return path.join(root, 'simple', 'conversion-cache', 'v1')
 }
 
 function cachePaths(key, extension) {
@@ -85,6 +89,33 @@ async function storeDiskConversion(key, extension, bytes) {
   }
 }
 
+/** Where Linux and macOS keep LibreOffice: the programs on PATH first, then the usual folders. */
+function unixConverterCandidates(env = process.env) {
+  const names = ['soffice', 'libreoffice']
+  // Only absolute PATH entries: a relative one would run whatever the current folder holds.
+  const onPath = String(env.PATH || '').split(':').filter((folder) => path.isAbsolute(folder))
+  const folders = [
+    ...onPath,
+    '/usr/bin',
+    '/usr/local/bin',
+    '/usr/lib/libreoffice/program',
+    '/usr/lib64/libreoffice/program',
+    '/opt/libreoffice/program',
+    '/snap/bin',
+    '/var/lib/flatpak/exports/bin',
+    '/Applications/LibreOffice.app/Contents/MacOS',
+  ]
+  return [...new Set(folders.flatMap((folder) => names.map((name) => path.join(folder, name))))]
+}
+
+/** Versioned installations of the LibreOffice project itself: /opt/libreoffice24.8. */
+async function versionedConverterCandidates() {
+  const names = await fs.readdir('/opt').catch(() => [])
+  return names.filter((name) => /^libreoffice[\d.]+$/i.test(name))
+    .sort((left, right) => right.localeCompare(left, 'en', { numeric: true }))
+    .map((name) => path.join('/opt', name, 'program', 'soffice'))
+}
+
 async function findOfficeConverter() {
   const applicationRoots = [process.env.PORTABLE_EXECUTABLE_DIR, path.dirname(process.execPath), process.resourcesPath, path.resolve(__dirname, '..', '..')].filter(Boolean)
   const candidates = [
@@ -96,16 +127,28 @@ async function findOfficeConverter() {
     ] : []),
     ...applicationRoots.flatMap((root) => [path.join(root, 'tools', 'libreoffice', 'program', 'soffice.exe'), path.join(root, 'LibreOffice', 'program', 'soffice.exe')]),
     ...[process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(Boolean).map((root) => path.join(root, 'LibreOffice', 'program', 'soffice.exe')),
+    ...(process.platform === 'win32' ? [] : [...unixConverterCandidates(), ...await versionedConverterCandidates()]),
   ].filter(Boolean)
   for (const candidate of candidates) {
-    try { if ((await fs.stat(candidate)).isFile()) return candidate } catch {}
+    try {
+      if (!(await fs.stat(candidate)).isFile()) continue
+      if (process.platform !== 'win32') await fs.access(candidate, fs.constants.X_OK)
+      return candidate
+    } catch {}
   }
   return null
 }
 
 function runOfficeConverter(executable, args, timeoutMs = 60_000) {
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, args, { windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(executable, args, {
+      windowsHide: true,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      // soffice is a script that starts the real program: its own process
+      // group lets a timeout stop both, not only the script.
+      detached: process.platform !== 'win32',
+    })
     let detail = ''
     let timedOut = false
     child.stdout.on('data', (data) => { detail = (detail + data.toString()).slice(-4000) })
@@ -113,7 +156,9 @@ function runOfficeConverter(executable, args, timeoutMs = 60_000) {
     const timer = setTimeout(() => {
       timedOut = true
       if (process.platform === 'win32' && child.pid) execFile('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {})
-      else child.kill('SIGKILL')
+      else {
+        try { process.kill(-child.pid, 'SIGKILL') } catch { child.kill('SIGKILL') }
+      }
     }, timeoutMs)
     child.once('error', (error) => { clearTimeout(timer); reject(error) })
     child.once('close', (code) => {
