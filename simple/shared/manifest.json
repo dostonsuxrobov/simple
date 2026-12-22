@@ -40,7 +40,8 @@
         "renderer/document-session.ts",
         "renderer/io-client.ts",
         "renderer/export-model.ts",
-        "renderer/io-catalog.json"
+        "renderer/io-catalog.json",
+        "renderer/shadcn.css"
       ],
       "preload": true,
       "wiring": [
@@ -76,7 +77,8 @@
         "renderer/document-session.ts",
         "renderer/io-client.ts",
         "renderer/export-model.ts",
-        "renderer/io-catalog.json"
+        "renderer/io-catalog.json",
+        "renderer/shadcn.css"
       ],
       "preload": true,
       "wiring": [
@@ -111,7 +113,8 @@
         "renderer/document-session.ts",
         "renderer/io-client.ts",
         "renderer/export-model.ts",
-        "renderer/io-catalog.json"
+        "renderer/io-catalog.json",
+        "renderer/shadcn.css"
       ],
       "preload": true,
       "wiring": [
@@ -145,7 +148,8 @@
         "renderer/document-session.ts",
         "renderer/io-client.ts",
         "renderer/export-model.ts",
-        "renderer/io-catalog.json"
+        "renderer/io-catalog.json",
+        "renderer/shadcn.css"
       ],
       "preload": true,
       "wiring": [
