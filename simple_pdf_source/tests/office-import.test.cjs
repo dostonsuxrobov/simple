@@ -249,6 +249,23 @@ test('spreadsheets become one table per visible sheet', { skip: !hasSamples && '
   assert.match(csv.html, /<td>Tea<\/td><td[^>]*>1,234\.50<\/td>/)
 })
 
+test('a spreadsheet column is widened so that no digit of a number is cut off', () => {
+  const XLSX = require('xlsx')
+  const sheet = XLSX.utils.aoa_to_sheet([['Net', 1234567890.5, 7], ['Tax', 12, 98765432.1]])
+  for (const address of ['B1', 'B2', 'C1', 'C2']) sheet[address].z = '$#,##0.00'
+  sheet['!cols'] = [{ wpx: 64 }, { wpx: 40 }, { wpx: 90 }]
+  const book = XLSX.utils.book_new()
+  XLSX.utils.book_append_sheet(book, sheet, 'Sheet')
+  const { html } = importer.spreadsheetToHtml(XLSX.write(book, { type: 'buffer', bookType: 'xlsx', cellStyles: true }), { extension: 'xlsx' })
+  const widths = [...html.matchAll(/<col style="width: ([\d.]+)pt">/g)].map((match) => Number(match[1]))
+  assert.match(html, /\$1,234,567,890\.50/)
+  assert.equal(widths[0], 48, 'a column that fits keeps its width')
+  assert.ok(widths[1] > 80, `the narrow column grew: ${widths[1]}`)
+  // A CSV states no widths: its words stay whole.
+  const csv = importer.spreadsheetToHtml(Buffer.from('Reconciliation,Amount\nx,1\n'), { extension: 'csv' }).html
+  assert.ok(Number(/<col style="width: ([\d.]+)pt">/.exec(csv)[1]) > 60)
+})
+
 test('formats that need an office engine fail with a coded, plain message', async () => {
   for (const [name, bytes, wording] of [['legacy.doc', fixtures.legacyDoc(), /Simple Documents or Word, save it as a \.docx/], ['slides.pptx', await fixtures.pptx(), /save the presentation as a PDF/]]) {
     await assert.rejects(importer.convertToPdf(bytes, { name }), (error) => {
@@ -325,18 +342,27 @@ test('in Electron, every format opens and adds without an office suite', { skip:
   fs.writeFileSync(jobFile, JSON.stringify(job))
   const env = { ...process.env, SIMPLE_IMPORT_JOB: jobFile, SIMPLE_FORCE_NO_OFFICE: '1' }
   delete env.ELECTRON_RUN_AS_NODE
-  const child = spawn(ELECTRON, [`--user-data-dir=${path.join(directory, 'profile')}`, path.join(__dirname, 'helpers', 'office-import-runner.cjs')], { env, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] })
+  // On Linux an unpacked Electron has no set-uid sandbox helper, and printing to
+  // PDF crashes Electron's headless backend: use a virtual X display if there is one.
+  const linux = process.platform === 'linux'
+  const virtualDisplay = linux && fs.existsSync('/usr/bin/xvfb-run')
+  if (linux) delete env.WAYLAND_DISPLAY
+  const command = virtualDisplay ? '/usr/bin/xvfb-run' : ELECTRON
+  const platformArguments = [...(virtualDisplay ? ['-a', ELECTRON] : []), ...(linux ? ['--no-sandbox', '--ozone-platform=x11'] : [])]
+  const child = spawn(command, [...platformArguments, `--user-data-dir=${path.join(directory, 'profile')}`, path.join(__dirname, 'helpers', 'office-import-runner.cjs')], { env, windowsHide: true, detached: linux, stdio: ['ignore', 'ignore', 'pipe'] })
   let stderr = ''
   child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-4000) })
   const exited = await new Promise((resolve) => {
     const timer = setTimeout(() => {
       if (process.platform === 'win32') spawnSync('taskkill.exe', ['/pid', String(child.pid), '/t', '/f'], { stdio: 'ignore', windowsHide: true })
+      else if (linux) process.kill(-child.pid, 'SIGKILL')
       else child.kill('SIGKILL')
       resolve(false)
     }, 240_000)
     child.once('exit', () => { clearTimeout(timer); resolve(true) })
   })
   assert.ok(exited, `Electron did not finish in time. ${stderr}`)
+  assert.ok(fs.existsSync(path.join(output, 'results.json')), `Electron stopped without a result. ${stderr}`)
   const results = JSON.parse(fs.readFileSync(path.join(output, 'results.json'), 'utf8'))
   assert.equal(results.fatal, undefined, JSON.stringify(results.fatal))
   const converted = async (id) => {
@@ -352,7 +378,8 @@ test('in Electron, every format opens and adds without an office suite', { skip:
   assert.equal((await readPdf(await converted('cp1251.txt')))[0].text, 'Привет мир Вторая строка')
   const multi = await readPdf(await converted('multi.txt'))
   assert.equal(multi.length, 2, 'a form feed starts a new page')
-  assert.match(multi[0].text, /你好 ✅/)
+  // Linux CJK fonts can be embedded in several parts, which pdf.js reads with a space between them.
+  assert.match(multi[0].text, /你 ?好 ✅/)
   assert.doesNotMatch(multi[0].text, /\u0000/)
 
   // Every picture format arrives the right way round; SVG stays vector text.

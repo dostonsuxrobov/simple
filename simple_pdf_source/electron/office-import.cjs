@@ -1284,6 +1284,17 @@ function definedRange(workbook, sheetIndex, name, XLSX) {
   } catch { return null }
 }
 
+/** A generous estimate, in points, of a cell's text at the sheet's 10 pt size with its padding. */
+function sheetTextWidth(text) {
+  let width = 7
+  for (const character of text) {
+    if (/[.,:;' ]/.test(character)) width += 2.9
+    else if (/[a-z\d$€£()\-+/]/.test(character)) width += character === 'm' || character === 'w' ? 8.4 : 5.7
+    else width += character.codePointAt(0) < 0x2e80 ? 8 : 10.2
+  }
+  return width
+}
+
 function cellText(cell, XLSX) {
   if (!cell || cell.t === 'z') return ''
   let text = cell.w
@@ -1363,6 +1374,26 @@ function spreadsheetToHtml(bytes, { title = 'Workbook', extension = 'xlsx', pape
       if (info.hidden) continue
       const pixels = Number(info.wpx) || (Number(info.wch) ? Number(info.wch) * 7 + 5 : 0) || (Number(info.width) ? Number(info.width) * 7 + 5 : 0) || 64
       columns.push({ column, width: Math.max(12, Math.min(900, pixels)) * 0.75 })
+    }
+    // A number is never cut: "$16,490.0" for $16,490.00 would be a different
+    // amount. Formats that state no column widths also keep whole words together.
+    const statedWidths = !delimited && extension !== 'ods'
+    const position = new Map(columns.map((item, index) => [item.column, index]))
+    for (let row = range.s.r; row <= lastRow; row += 1) {
+      if (rowsInfo[row]?.hidden) continue
+      for (const item of columns) {
+        if (covered.has(`${row}:${item.column}`)) continue
+        const cell = sheetCell(sheet, row, item.column, XLSX)
+        const text = cellText(cell, XLSX)
+        if (!text) continue
+        const merge = merges.get(`${row}:${item.column}`)
+        let needed = 0
+        if (cell.t === 'n') needed = Math.min(400, sheetTextWidth(text))
+        else if (!statedWidths && !merge) needed = Math.min(120, Math.max(...text.split(/\s+/).map(sheetTextWidth)))
+        if (needed <= item.width) continue
+        const spanned = merge ? columns.slice(position.get(item.column)).filter((other) => other.column <= merge.e.c) : [item]
+        item.width += Math.max(0, needed - spanned.reduce((sum, other) => sum + other.width, 0))
+      }
     }
     const tableWidth = columns.reduce((sum, item) => sum + item.width, 0)
     const rowHtml = (row, cellTag) => {
