@@ -1,5 +1,7 @@
 'use strict'
 
+const { electronBinary } = require('./electron-binary.cjs')
+
 // Print and Export dialog QA in a hidden Electron window (run by npm run test:print through
 // qa-print-layout.cjs). The real dialogs render the real print engine's previews; the test
 // drives the page range, custom scale and margins, printer, copies and collation, Save as
@@ -39,7 +41,7 @@ function runElectron(timeoutMs) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'calc-print-dialog-'))
   const env = { ...process.env, SIMPLE_CALC_QA_PROFILE: profile }
   delete env.ELECTRON_RUN_AS_NODE
-  const child = require('node:child_process').spawn(require('./electron-binary.cjs').electronBinary(), [__filename, `--user-data-dir=${profile}`], { env, windowsHide: true, stdio: ['ignore', 'inherit', 'inherit'] })
+  const child = require('node:child_process').spawn(electronBinary(), [__filename, `--user-data-dir=${profile}`], { env, windowsHide: true, stdio: ['ignore', 'inherit', 'inherit'] })
   return new Promise((resolve) => {
     const timer = setTimeout(() => { killTree(child); resolve('timeout') }, timeoutMs)
     child.on('error', () => { clearTimeout(timer); resolve('error') })

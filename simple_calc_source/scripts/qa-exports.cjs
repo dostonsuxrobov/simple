@@ -1,5 +1,7 @@
 'use strict'
 
+const { electronBinary } = require('./electron-binary.cjs')
+
 const assert = require('node:assert/strict')
 const JSZip = require('jszip')
 const XLSX = require('xlsx')
@@ -155,7 +157,7 @@ async function renderInElectron(printDocument, probes, timeoutMs = 90_000) {
     fs.writeFileSync(config, JSON.stringify({ input, output, profile, landscape: printDocument.options.orientation === 'landscape', probes }))
     const env = { ...process.env }
     delete env.ELECTRON_RUN_AS_NODE
-    const child = spawn(require('./electron-binary.cjs').electronBinary(), [path.join(__dirname, 'qa-print-render.cjs'), config, `--user-data-dir=${profile}`], { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(electronBinary(), [path.join(__dirname, 'qa-print-render.cjs'), config, `--user-data-dir=${profile}`], { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     let log = ''
     child.stdout.on('data', (chunk) => { log += chunk })
     child.stderr.on('data', (chunk) => { log += chunk })

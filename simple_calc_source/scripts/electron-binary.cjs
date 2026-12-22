@@ -9,6 +9,10 @@ const path = require('node:path')
 const PROGRAM = { win32: 'electron.exe', darwin: 'Electron.app/Contents/MacOS/Electron' }[process.platform] || 'electron'
 const suite = path.resolve(__dirname, '..', '..')
 
+// A copy in node_modules has no root-owned sandbox helper, without which Electron does not
+// start on Linux. The programs these scripts start inherit this; the installed app is not affected.
+if (process.platform === 'linux') process.env.ELECTRON_DISABLE_SANDBOX ||= '1'
+
 function electronBinary() {
   const folders = [
     process.env.ELECTRON_OVERRIDE_DIST_PATH,
