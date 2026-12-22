@@ -122,6 +122,8 @@ export function createMoveTool(): AdvancedToolController {
   let transform: FreeTransformController | null = null
   /** The layer a click would pick (outlined), while it is not the active one. */
   let hover: { layer: Layer; bounds: IntRect } | null = null
+  /** A press waiting for the open transform to be applied. */
+  let held: ToolPointerEvent | null = null
   /** A press on a layer that stays put: only dragging it says why. */
   let refused: { message: string; screen: Point } | null = null
 
@@ -281,12 +283,20 @@ export function createMoveTool(): AdvancedToolController {
     context.store.transact('Move', 'move', (tx) => tx.updateLayer(layer.id, { offset: { x: origin.x + d.dx, y: origin.y + d.dy } }))
   }
 
+  /** Another layer a click here would pick. It goes before turning the active one. */
+  const otherLayerAt = (point: Point, ctrl: boolean): Layer | null => {
+    if (!ctx || optionsOf(ctx).move.autoSelect === ctrl) return null
+    const state = ctx.store.getState()
+    const hit = pickAt(state, point)
+    return hit && hit.id !== state.activeLayerId && !backdrop(state, hit) ? hit : null
+  }
+
   const startTransform = (event: ToolPointerEvent): boolean => {
     if (!ctx) return false
     const frame = controlsFrame()
     if (!frame) return false
     const hit = directHit(ctx, frame, event.doc)
-    if (hit.kind !== 'handle' && hit.kind !== 'rotate') return false
+    if (hit.kind !== 'handle' && (hit.kind !== 'rotate' || otherLayerAt(event.doc, event.ctrl))) return false
     hover = null
     const controller = createFreeTransform({
       direct: true,
@@ -309,7 +319,7 @@ export function createMoveTool(): AdvancedToolController {
     ctx?.view.requestOverlay()
   }
 
-  return {
+  const controller: AdvancedToolController = {
     id: 'move',
     activate(context: ToolContext): void {
       if (!isToolContext(context)) return
@@ -335,12 +345,21 @@ export function createMoveTool(): AdvancedToolController {
       refused = null
       if (transform) {
         const session = transform
-        // Pressing away from the frame applies the change; the click then picks what is there.
-        if (event.button === 0 && session.hitAt(event.doc) === 'outside') {
+        // Pressing away from the frame applies the change; the press then counts for what is there, and
+        // keeps dragging it when the button is still down.
+        const at = event.button === 0 ? session.hitAt(event.doc) : 'inside'
+        if (at === 'outside' || (at === 'rotate' && otherLayerAt(event.doc, event.ctrl))) {
           const context = ctx
+          held = event
           session.commitSession()
           void (session.whenIdle?.() ?? Promise.resolve()).then(() => {
-            if (ctx !== context || transform || optionsOf(context).move.autoSelect === event.ctrl) return
+            if (ctx !== context || transform) return
+            if (held === event) {
+              held = null
+              controller.pointerDown(event)
+              return
+            }
+            if (optionsOf(context).move.autoSelect === event.ctrl) return
             const state = context.store.getState()
             const hit = topmostLayerAt(state, event.doc)
             if (hit && hit.id !== state.activeLayerId) context.store.transact('Select Layer', 'layer', (tx) => tx.setActiveLayer(hit.id))
@@ -430,7 +449,8 @@ export function createMoveTool(): AdvancedToolController {
           refused = null
         }
         const frame = controlsFrame()
-        const hit = frame ? directHit(ctx, frame, event.doc) : null
+        const at = frame ? directHit(ctx, frame, event.doc) : null
+        const hit = at?.kind === 'rotate' && otherLayerAt(event.doc, event.ctrl) ? null : at
         if (frame && hit?.kind === 'handle') ctx.setCursor(handleCursor(transformHandlePoint(frame, hit.handle), { x: frame.source.x + frame.source.width / 2, y: frame.source.y + frame.source.height / 2 }))
         else {
           const guide = hit?.kind === 'rotate' ? null : guideAt(event.doc)
@@ -476,8 +496,12 @@ export function createMoveTool(): AdvancedToolController {
     },
     pointerUp(event: ToolPointerEvent): void {
       if (!ctx) return
+      held = null
       if (transform) {
-        transform.pointerUp(event)
+        const session = transform
+        session.pointerUp(event)
+        // A press that changed nothing leaves nothing open.
+        if (!session.changed()) session.cancelSession()
         return
       }
       refused = null
@@ -496,6 +520,7 @@ export function createMoveTool(): AdvancedToolController {
       context.view.requestOverlay()
     },
     pointerCancel(): void {
+      held = null
       if (transform) {
         transform.pointerCancel()
         return
@@ -575,4 +600,5 @@ export function createMoveTool(): AdvancedToolController {
     isBusy: () => Boolean(transform && transform.isBusy?.()),
     whenIdle: () => (transform && transform.whenIdle ? transform.whenIdle() : Promise.resolve()),
   }
+  return controller
 }

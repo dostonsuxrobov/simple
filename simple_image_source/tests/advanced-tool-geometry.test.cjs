@@ -708,6 +708,30 @@ test('perspective moves one corner, shear slants an edge; each is one step with 
   }
 })
 
+test('with the handles shown: a press that changes nothing leaves nothing open, and one press applies a change and drags another layer', async () => {
+  const other = documentModule.createRasterLayer({ name: 'Other', surface: tiles.surfaceFromBuffer(solid(12, 12, { r: 0, g: 0, b: 255 })), offsetX: 44, offsetY: 4 })
+  const h = makeHarness()
+  h.store.transact('Add', 'layer', (tx) => { tx.insertLayer(other, 2); tx.setActiveLayer(h.layer.id) })
+  h.editor.updateOptions('move', { autoSelect: true, showTransformControls: true, snap: false })
+  const move = activate(h, 'move')
+  // Just outside the bottom right corner (24, 24): a click there turns nothing.
+  drag(move, { x: 30, y: 30 }, { x: 30, y: 30 }, {}, 1)
+  assert.equal(move.hasSession(), false)
+  assert.equal(h.steps(), 1)
+  // Scale at the corner, then drag the other layer in one go.
+  drag(move, { x: 24, y: 24 }, { x: 32, y: 32 })
+  assert.equal(move.hasSession(), true)
+  move.pointerDown(pe(50, 10))
+  await idle(move)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  move.pointerMove(pe(45, 20))
+  move.pointerUp(pe(45, 20, { buttons: 0 }))
+  assert.deepEqual([h.find(other.id).offsetX, h.find(other.id).offsetY], [39, 14])
+  assert.ok(h.find(h.layer.id).surface.contentBounds().width >= 24, 'the change was applied first')
+  assert.deepEqual(h.labels(), ['Add', 'Free Transform', 'Move'])
+  move.deactivate()
+})
+
 test('guides: undoable, never an edit of the picture, snapped to, moved and removed with the Move tool', () => {
   const h = makeHarness()
   h.store.transact('New Guide', 'move', (tx) => tx.setGuides({ xs: [40, 40, 999, 8], ys: [20] }))

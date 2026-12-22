@@ -95,7 +95,7 @@ import {
 
 const HANDLE_TOLERANCE_PX = 7
 /** How far outside a corner a Move-tool drag still turns the layer. */
-export const TURN_REACH_PX = 24
+export const TURN_REACH_PX = 16
 /** Smart guides pull within this distance on screen. */
 export const SNAP_PX = 6
 const MESH = 8
@@ -290,6 +290,8 @@ export interface FreeTransformController extends AdvancedToolController {
   setInfo(info: Partial<FrameInfo>): void
   /** False for text and shape layers (they stay vector: no distort or perspective). */
   canDistort(): boolean
+  /** True once the frame differs from the layer as it is. */
+  changed(): boolean
   /** 'Free Transform', 'Perspective' or 'Shear'. */
   readonly label: string
   /** What a press at the point would do. */
@@ -805,10 +807,12 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
         drawLabel(context, 'Applying…', toScreen(view, { x: bounds.x, y: bounds.y + bounds.height }))
       } else if (current.drag && current.drag.mode !== 'pivot') {
         const info = frameInfo(current.frame)
+        const bounds = quadBounds(current.frame.quad)
         const label = current.drag.mode === 'rotate'
           ? `${Math.round(info.angle * 10) / 10}°`
-          : `W ${Math.round(info.width)} px  H ${Math.round(info.height)} px`
-        const bounds = quadBounds(current.frame.quad)
+          : current.drag.mode === 'move'
+            ? `X ${Math.round(bounds.x)} px  Y ${Math.round(bounds.y)} px`
+            : `W ${Math.round(info.width)} px  H ${Math.round(info.height)} px`
         drawLabel(context, label, toScreen(view, { x: bounds.x + bounds.width, y: bounds.y + bounds.height }))
       }
     },
@@ -830,6 +834,7 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
       ctx?.view.requestOverlay()
     },
     label,
+    changed: () => modified(),
     canDistort: () => Boolean(session && session.kind !== 'vector'),
     hitAt: (point) => (session ? hitAt(session, point).kind : 'outside'),
   }
