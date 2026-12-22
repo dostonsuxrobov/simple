@@ -232,6 +232,15 @@ async function fidelity() {
   cells.A2 = { ...cells.A2, numFmt: '0.00', value: 7 }
   assert.match(await text(typed), /\n7\.00,/, 'a value that fits keeps the look of the column')
 
+  // Cells nobody edited are written back as the file has them.
+  const asWritten = 'phone,pct,n,date,id,first\n+15551234,100 %,1.,12/31/20, 007,1900-01-01\n+5,5%,.5,1/2/20,01,1900-02-28\n1 234,12.50%,1e5,1/3/20,02,1900-03-01\nx,x,0.1000000000000000055,x,x,x\n'
+  const kept = await open('kept.csv', asWritten)
+  assert.deepEqual([cellsOf(kept).F2.value, cellsOf(kept).F3.value, cellsOf(kept).F4.value], [1, 59, 61], 'serials around the 1900 leap day')
+  cellsOf(kept).A5 = { value: 'edited' }
+  assert.equal(await text(kept), asWritten.replace('\nx,x,', '\nedited,x,').replace(', 007', '," 007"'))
+  cellsOf(kept).A2 = { ...cellsOf(kept).A2, value: 6 }
+  assert.match(await text(kept), /\n6,100 %/, 'an edited one is not')
+
   // Empty rows and columns at the end belong to the file.
   for (const source of ['a,b,,\n1,2,,\n', 'a,b\n1,2\n,\n,\n', 'a,b\n1,2\n\n\n', 'a,b,c\nd,,\ne\n', ',,\n,,\n', 'a,,\r\n\r\nb,,']) {
     assert.equal(await text(await open('padded.csv', source)), source, JSON.stringify(source))

@@ -516,7 +516,9 @@ function dateSerial(year, month, day, hours = 0, minutes = 0, seconds = 0) {
   const utc = Date.UTC(year, month - 1, day, hours, minutes, seconds)
   const check = new Date(utc)
   if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) return null
-  return (utc - Date.UTC(1899, 11, 30)) / 86_400_000
+  const serial = (utc - Date.UTC(1899, 11, 30)) / 86_400_000
+  // Excel counts a 29 February 1900, so serials before 1 March 1900 are one lower.
+  return serial < 61 ? serial - 1 : serial
 }
 
 /** Excel's two-digit year window: 00-29 -> 2000-2029, 30-99 -> 1930-1999. */
@@ -849,6 +851,11 @@ function readDelimited(buffer, options = {}) {
       if (!cell) return
       // A format taken from the file's text describes that text, not what is typed later.
       if (cell.numFmt && cell.numFmt !== '@') cell.inferredNumFmt = cell.numFmt
+      // What a value would not be written back as ("+15551234", "1.", "12/31/20", "100 %").
+      if (!cell.formula && (typeof cell.value === 'number' ? cell.numFmt || String(cell.value) !== field : cell.value !== field)) {
+        cell.sourceText = field
+        cell.sourceValue = cell.value
+      }
       if (decision && decision.ambiguousAsText && typeof cell.value === 'string' && numberEvidence(field.trim(), delimiter) === 'ambiguous') textColumns.add(colIndex)
       if (typeof cell.value === 'number' && cell.numFmt && /#,##0/.test(cell.numFmt)) {
         const preferred = decision ? decision.numbers : 'dot'
@@ -1057,6 +1064,11 @@ function formatNumber(value, numFmt, dialect) {
 function scalarText(cell, dialect) {
   if (!cell || typeof cell !== 'object') return ''
   const formula = typeof cell.formula === 'string' && cell.formula.trim()
+  // A value nobody changed keeps the text the file has for it.
+  if (dialect.keepSourceText && !formula && typeof cell.sourceText === 'string' && cell.value === cell.sourceValue) {
+    const numFmt = cell.numFmt || (cell.style && cell.style.numFmt)
+    if (cell.inferredNumFmt ? numFmt === cell.inferredNumFmt : !numFmt || numFmt === '@') return cell.sourceText
+  }
   let value = formula ? cell.result : cell.value
   const type = formula ? cell.resultType : cell.type
   if (value == null) return formula && typeof cell.display === 'string' ? cell.display : ''
@@ -1124,6 +1136,7 @@ function writeDelimited(sheet, options = {}) {
     lineEnding: source && ['\r\n', '\n', '\r'].includes(source.lineEnding) ? source.lineEnding : '\r\n',
     trailingNewline: source ? source.trailingNewline !== false : true,
     ragged: Boolean(source && source.ragged),
+    keepSourceText: Boolean(source),
   }
   if (dialect.decimalComma && dialect.groupSeparator === ',') dialect.groupSeparator = '.'
   const rows = new Map()

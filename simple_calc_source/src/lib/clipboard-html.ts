@@ -948,7 +948,9 @@ function serialFromDate(year: number, month: number, day: number): number | null
   const timestamp = Date.UTC(year, month - 1, day)
   const date = new Date(timestamp)
   if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return null
-  return (timestamp - Date.UTC(1899, 11, 30)) / 86_400_000
+  const serial = (timestamp - Date.UTC(1899, 11, 30)) / 86_400_000
+  // Excel counts a 29 February 1900, so serials before 1 March 1900 are one lower.
+  return serial < 61 ? serial - 1 : serial
 }
 
 function expandYear(raw: string) {
