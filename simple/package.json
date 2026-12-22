@@ -1,7 +1,7 @@
 {
   "name": "simple-unified",
   "version": "1.1.0",
-  "description": "One portable Windows app for documents, spreadsheets, PDFs, images, videos, and text files.",
+  "description": "One local desktop app for documents, spreadsheets, PDFs, images, videos, and text files.",
   "author": "simple",
   "license": "MIT",
   "private": true,
