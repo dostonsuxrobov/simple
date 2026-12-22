@@ -106,6 +106,12 @@ declare global {
   interface PrinterSummary {
     name: string;
     displayName: string;
+    /** The system's default printer. */
+    isDefault?: boolean;
+    /** The printer to select first; none is marked when only the system knows its default. */
+    preferred?: boolean;
+    /** False when the printer is paused or refuses jobs. */
+    ready?: boolean;
     supportsDuplex: boolean;
     supportsColor: boolean;
   }

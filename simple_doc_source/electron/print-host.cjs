@@ -89,13 +89,13 @@ function printWebContentsSilently(webContents, options = {}, timing = {}) {
       webContents.removeListener?.('destroyed', onDestroyed)
       resolve(result)
     }
-    const onRendererGone = () => finish({ success: false, failureReason: 'The print renderer stopped. Check the Windows print queue before trying again.' })
-    const onDestroyed = () => finish({ success: false, failureReason: 'The print window closed before Windows confirmed the job. Check the print queue before trying again.' })
+    const onRendererGone = () => finish({ success: false, failureReason: 'The print renderer stopped. Check the print queue before trying again.' })
+    const onDestroyed = () => finish({ success: false, failureReason: 'The print window closed before the system confirmed the job. Check the print queue before trying again.' })
     webContents.on?.('render-process-gone', onRendererGone)
     webContents.on?.('destroyed', onDestroyed)
     timeout = setTimeout(() => finish({
       success: false,
-      failureReason: 'Windows did not confirm the print job in time. Check the print queue before trying again to avoid duplicate copies.',
+      failureReason: 'The system did not confirm the print job in time. Check the print queue before trying again to avoid duplicate copies.',
     }), Number.isFinite(timing.timeoutMs) && timing.timeoutMs > 0 ? timing.timeoutMs : PRINT_JOB_TIMEOUT_MS)
     try {
       webContents.print(options, (success, failureReason) => {

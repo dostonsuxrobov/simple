@@ -1,7 +1,7 @@
 {
   "name": "simple-docs",
   "version": "1.0.0",
-  "description": "A fast, local-first Word editor for DOCX and legacy DOC files on Windows.",
+  "description": "A fast, local-first Word editor for DOCX and legacy DOC files on Windows and Linux.",
   "author": "Simple Docs",
   "license": "MIT",
   "main": "electron/main.cjs",

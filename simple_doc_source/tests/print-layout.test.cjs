@@ -210,14 +210,16 @@ test('native print settings carry fixed and composed document paper without inva
   assert.equal(Object.hasOwn(defaults, 'deviceName'), false)
 })
 
-test('printer resolution honors an explicit choice, then the Windows default, and fails clearly', () => {
+test('printer resolution honors an explicit choice, then the system default, and fails clearly', () => {
   const printers = [
     { name: 'Backup', displayName: 'Backup' },
     { name: 'Office', displayName: 'Office printer' },
   ]
   assert.equal(resolvePrinter(printers, 'Backup').name, 'Backup')
   assert.equal(resolvePrinter(printers).name, '')
-  assert.equal(resolvePrinter(printers).displayName, 'Default Windows printer')
+  assert.equal(resolvePrinter(printers).displayName, 'System default printer')
+  assert.equal(resolvePrinter(printers, '', 'Office').name, 'Office')
+  assert.equal(resolvePrinter(printers, '', '').name, 'Backup', 'no system default: an available printer')
   assert.throws(() => resolvePrinter([], ''), /No printer is available/)
   assert.throws(() => resolvePrinter(printers, 'Missing'), /no longer available/)
 })

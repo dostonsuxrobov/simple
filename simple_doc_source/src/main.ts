@@ -266,7 +266,7 @@ document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
             <fieldset class="print-option-group print-grid-group">
               <legend>Printer</legend>
               <label>Printer<select id="print-printer" data-print-job disabled><option value="">Looking for printers…</option></select></label>
-              <p class="print-option-note" id="print-printer-note" aria-live="polite">Reading the printers available in Windows…</p>
+              <p class="print-option-note" id="print-printer-note" aria-live="polite">Reading the available printers…</p>
               <label>Copies<input id="print-copies" data-print-job type="number" min="1" max="999" step="1" value="1"></label>
               <label>Color<select id="print-color" data-print-job><option value="color">Color</option><option value="monochrome">Black and white</option></select></label>
               <label>Two-sided<select id="print-duplex" data-print-job><option value="simplex">One-sided</option><option value="longEdge">Flip on long edge</option><option value="shortEdge">Flip on short edge</option></select></label>
@@ -455,7 +455,7 @@ type SaveBesideSourceBridge = {
   planSaveBesideSource?: () => Promise<SiblingPlan | null>;
   saveBesideSource?: (input: { data: Uint8Array; sourcePath?: string | null }) => Promise<SaveResult>;
 };
-// The Windows user name for comment authors, once main exposes it (feature-detected).
+// The system user name for comment authors, once main exposes it (feature-detected).
 type UserNameBridge = { getUserName?: () => Promise<string | null | undefined> | string | null | undefined };
 const docsBridge = window.simpleDocs as SimpleDocsBridge & SaveBesideSourceBridge & UserNameBridge;
 const RECOVERY_REVIEW_PREFIX = "simple-docs:recovery-review:";
@@ -695,7 +695,7 @@ async function editAuthorName() {
 }
 
 /**
- * Uses the Windows user name until the person chooses a name: from main when
+ * Uses the system user name until the person chooses a name: from main when
  * it reports one (getUserName, feature-detected), else from the user profile
  * the app runs in.
  */
@@ -706,7 +706,7 @@ async function adoptWindowsUserName() {
     try {
       windowsUser = await docsBridge.getUserName();
     } catch (error) {
-      console.warn("The Windows user name could not be read", error);
+      console.warn("The user name could not be read", error);
     }
   }
   windowsUser ||= windowsUserFromAppUrl(window.location.href);
@@ -1708,7 +1708,7 @@ function printNumberValue(id: string, fallback: number) {
 function selectedPrintPrinter() {
   const name = $<HTMLSelectElement>("print-printer").value;
   if (!printPrinters?.length) return null;
-  if (!name) return { name: "", displayName: "Default Windows printer", supportsDuplex: true, supportsColor: true };
+  if (!name) return { name: "", displayName: "System default printer", supportsDuplex: true, supportsColor: true };
   return printPrinters.find((printer) => printer.name === name) ?? null;
 }
 
@@ -1722,8 +1722,10 @@ function setPrintJobControls() {
   const duplex = $<HTMLSelectElement>("print-duplex");
   const copies = Math.min(999, Math.max(1, Math.trunc(printNumberValue("print-copies", 1))));
   $<HTMLInputElement>("print-copies").value = String(copies);
+  const wasMonochromeOnly = color.disabled;
   color.disabled = Boolean(printer && !printer.supportsColor);
   if (color.disabled) color.value = "monochrome";
+  else if (wasMonochromeOnly) color.value = "color";
   duplex.disabled = Boolean(printer && !printer.supportsDuplex);
   if (duplex.disabled) duplex.value = "simplex";
   $<HTMLInputElement>("print-collate").disabled = copies < 2;
@@ -1736,7 +1738,7 @@ async function refreshPrintPrinters() {
   const note = $("print-printer-note");
   select.disabled = true;
   select.replaceChildren(new Option("Looking for printers…", ""));
-  note.textContent = "Reading the printers available in Windows…";
+  note.textContent = "Reading the available printers…";
   printPrinters = null;
   updatePrintSubmitState();
   try {
@@ -1747,21 +1749,25 @@ async function refreshPrintPrinters() {
     const hasPrinters = printers.length > 0;
     select.disabled = !hasPrinters;
     if (hasPrinters) {
-      select.add(new Option("Default Windows printer", ""));
-      for (const printer of printers) select.add(new Option(printer.displayName, printer.name));
-      select.value = "";
+      const preferred = printers.find((printer) => printer.preferred);
+      if (!preferred) select.add(new Option("System default printer", ""));
+      for (const printer of printers) {
+        const state = printer.ready === false ? " (paused)" : printer.isDefault ? " (default)" : "";
+        select.add(new Option(printer.displayName + state, printer.name));
+      }
+      select.value = preferred?.name ?? "";
       note.textContent = "Print sends directly to this printer without opening another dialog.";
     } else {
       select.add(new Option("No printer available", ""));
-      note.textContent = "No printer is available. Add or enable a printer in Windows, then try again.";
+      note.textContent = "No printer is available. Add or enable a printer in the system settings, then try again.";
     }
   } catch (error) {
     if (generation !== printPrinterGeneration || printModal.hidden) return;
     printPrinters = [];
     select.replaceChildren(new Option("Printers unavailable", ""));
     note.textContent = error instanceof Error
-      ? `Simple could not read the Windows printers: ${error.message}`
-      : "Simple could not read the Windows printers.";
+      ? `Simple could not read the printers: ${error.message}`
+      : "Simple could not read the printers.";
   }
   setPrintJobControls();
 }
@@ -1882,7 +1888,7 @@ async function updatePrintPreview(generation: number) {
     const previewError = $("print-preview-error");
     const warnings = [];
     if (clipped) warnings.push("Some content extends outside the printable area. Choose Fit to printable area or reduce the custom scale.");
-    if (composition.mixedPaperSizes) warnings.push("This document mixes page sizes or orientations. The preview preserves every page, but Windows accepts one paper setting per print job, so the printer may fit pages to its default paper.");
+    if (composition.mixedPaperSizes) warnings.push("This document mixes page sizes or orientations. The preview preserves every page, but a print job has one paper setting, so the printer may fit pages to its default paper.");
     if (printReviewNote) warnings.push(printReviewNote);
     previewError.dataset.tone = "note";
     previewError.hidden = warnings.length === 0;
@@ -3189,7 +3195,7 @@ if (simpleIO) {
     await forgetAllRecoveries();
     return true;
   });
-  // Windows is ending the session: keep a fresh recovery copy of unsaved work.
+  // The system is ending the session: keep a fresh recovery copy of unsaved work.
   simpleIO.onRequest("recovery-flush", async () => {
     await checkpointRecovery();
     return true;
@@ -3292,7 +3298,7 @@ function ribbonButton(id: string) {
 
 function spellingTitle() {
   if (!spelling) return "Check spelling as you type";
-  if (!spelling.available) return "Spelling isn't available: Windows has no spell checker for this language on this computer";
+  if (!spelling.available) return "Spelling isn't available: this computer has no spell checker for this language";
   return spelling.enabled ? `Spelling is checked as you type (${spelling.language}). Click to turn it off` : "Check spelling as you type";
 }
 
@@ -3313,7 +3319,7 @@ function toggleSpelling() {
   if (!spelling) return;
   spelling.setEnabled(!spelling.enabled);
   refreshProofingButtons();
-  notify(!spelling.enabled ? "Spelling marks are off." : spelling.available ? "Spelling is checked as you type." : "Windows has no spell checker for this language on this computer.");
+  notify(!spelling.enabled ? "Spelling marks are off." : spelling.available ? "Spelling is checked as you type." : "This computer has no spell checker for this language.");
   focusEditor();
 }
 
@@ -3658,7 +3664,7 @@ function initializeWordFeatures() {
     if (id.startsWith("simple.header-footer.header") || id.startsWith("simple.header-footer.footer")) button?.setAttribute("aria-haspopup", "menu");
   }
   refreshProofingButtons();
-  // The Windows spell checker starts in the background, so the first underlines come quickly.
+  // The spell checker starts in the background, so the first underlines come quickly.
   if (spelling.enabled) window.setTimeout(() => void (window.simpleDocs as unknown as { spell?: { checkWords?: (words: string[], language?: string) => Promise<unknown> } }).spell?.checkWords?.(["Simple"], spelling?.language).catch(() => {}), 1500);
 }
 

@@ -153,7 +153,7 @@ try {
     previewBlob: audit.previewBlob,
     pageStatus: audit.status.startsWith("1 page"),
     submitEnabled: audit.submitEnabled,
-    windowsDefault: audit.printerValue === "" && audit.printerLabel === "Default Windows printer",
+    printerPreselected: Boolean(audit.printerLabel) && (audit.printerValue !== "" || audit.printerLabel === "System default printer"),
     directOnly: /no second system dialog/i.test(audit.directCopy),
     explanation: /left|right/i.test(audit.description),
   })) {

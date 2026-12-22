@@ -12,6 +12,7 @@ const {
 const { needsOfficeLayout } = require('./document-layout.cjs')
 const { availableExportFormats, exportFormat, validateExportContent } = require('./export-files.cjs')
 const { isStalePrintDirectory, loadPdfForPrinting, printWebContentsSilently, PRINT_DIRECTORY_PREFIX } = require('./print-host.cjs')
+const { defaultPrinterName, printerSummaries } = require('./printers.cjs')
 const { createFontCatalog } = require('./document-fonts.cjs')
 const { findOfficeConverter, convertOfficeBytes } = require('./office-converter.cjs')
 const { dialogDefaultPath, isAbsoluteDocumentPath, safeStem, sameFilePath } = require('./document-paths.cjs')
@@ -316,35 +317,16 @@ function askSaveTarget(event, options, extension) {
   })
 }
 
-function printerCapabilityHints(options = {}) {
-  const flattened = Object.entries(options)
-    .map(([key, value]) => `${key}=${String(value)}`)
-    .join(' ')
-    .toLowerCase()
-  return {
-    supportsDuplex: /duplex|two[-_ ]?sided|sides[-_]supported/.test(flattened),
-    supportsColor: /(^|\W)colou?r/.test(flattened) || !/monochrome|black[-_ ]?and[-_ ]?white/.test(flattened),
-  }
-}
-
-function printerSummary(printer) {
-  return {
-    name: printer.name,
-    displayName: printer.displayName || printer.name,
-    ...printerCapabilityHints(printer.options),
-  }
-}
-
 async function printPdf(input, owner, contents) {
   let printers
   try {
     printers = await contents.getPrintersAsync()
   } catch (error) {
-    return { success: false, failureReason: `Simple could not read the Windows printers: ${error instanceof Error ? error.message : String(error)}` }
+    return { success: false, failureReason: `Simple could not read the printers: ${error instanceof Error ? error.message : String(error)}` }
   }
   let printer
   try {
-    printer = printLayout().resolvePrinter(printers, input?.deviceName)
+    printer = printLayout().resolvePrinter(printers, input?.deviceName, input?.deviceName ? null : await defaultPrinterName())
   } catch (error) {
     return { success: false, failureReason: error instanceof Error ? error.message : String(error) }
   }
@@ -633,7 +615,10 @@ function registerIpc() {
     return { path: target, name: path.basename(target), ...(warnings.length ? { warnings } : {}) }
   })
   ipcMain.handle('file:compose-print-pdf', (_event, input) => printLayout().composePrintPdf(input))
-  ipcMain.handle('print:list-printers', async (event) => (await event.sender.getPrintersAsync()).map(printerSummary))
+  ipcMain.handle('print:list-printers', async (event) => {
+    const [printers, defaultName] = await Promise.all([event.sender.getPrintersAsync(), defaultPrinterName()])
+    return printerSummaries(printers, defaultName)
+  })
   ipcMain.handle('file:print-pdf', (event, input) => printPdf(input, callingWindow(event), event.sender))
   ipcMain.handle('recent:list', () => recentFiles.list())
   ipcMain.handle('recent:remove', (_event, filePath) => recentFiles.remove(filePath))

@@ -1,4 +1,5 @@
 const { PDFDocument, StandardFonts, rgb } = require('pdf-lib')
+const { preferredPrinter } = require('./printers.cjs')
 
 const MAX_PDF_BYTES = 512 * 1024 * 1024
 const POINTS_PER_INCH = 72
@@ -236,20 +237,21 @@ function nativePrintOptions(input = {}) {
   return options
 }
 
-function resolvePrinter(printers, requestedDeviceName = '') {
+function resolvePrinter(printers, requestedDeviceName = '', defaultName = null) {
   const available = Array.isArray(printers)
     ? printers.filter((printer) => printer && typeof printer.name === 'string' && printer.name.trim())
     : []
-  if (!available.length) throw new Error('No printer is available. Add or enable a printer in Windows, then try again.')
+  if (!available.length) throw new Error('No printer is available. Add or enable a printer in the system settings, then try again.')
   const requested = String(requestedDeviceName || '')
   if (requested) {
     const selected = available.find((printer) => printer.name === requested)
     if (!selected) throw new Error('The selected printer is no longer available. Choose another printer and try again.')
     return selected
   }
-  // Electron 36+ no longer exposes PrinterInfo.isDefault. Omitting deviceName
-  // from a silent job delegates the choice to the Windows default printer.
-  return { name: '', displayName: 'Default Windows printer', supportsDuplex: true, supportsColor: true }
+  const preferred = preferredPrinter(available, defaultName)
+  if (preferred) return preferred
+  // The default is not known by name: a silent job without deviceName goes to it.
+  return { name: '', displayName: 'System default printer', supportsDuplex: true, supportsColor: true }
 }
 
 async function composePrintPdf(input) {
