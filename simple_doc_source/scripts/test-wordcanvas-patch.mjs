@@ -113,7 +113,7 @@ console.log('Created square wrapping and Shift+Enter survive valid DOCX export/r
 // (events, prompts, word deletion, pictures) is covered by an Electron smoke run;
 // here the installed source is reviewed and the injected helpers run against the
 // engine's real model functions.
-const { simpleHooks } = createRequire(import.meta.url)('./patch-wordcanvas.cjs');
+const { simpleHooks, editorAdapters } = createRequire(import.meta.url)('./patch-wordcanvas.cjs');
 const packageDir = fileURLToPath(new URL('../node_modules/@forevka/wordcanvas/', import.meta.url));
 const editorSource = (await readFile(path.join(packageDir, simpleHooks.file), 'utf8')).replace(/\r\n/g, '\n');
 assert.equal(editorSource.split('\n').filter((line) => line.startsWith(simpleHooks.marker)).length, 1, 'SIMPLE_HOOKS applied exactly once');
@@ -265,6 +265,16 @@ assert.equal(await hooks.simpleHookPrepareImage(new Uint8Array([0, 1]), 'image/p
 assert.equal(await hooks.simpleHookPrepareImage(new Uint8Array(), 'image/png'), null);
 assert.equal(await hooks.simpleHookPrepareImage('not bytes', 'image/png'), null);
 console.log('SIMPLE_HOOKS source, docchange events, dialog bridge, correction transactions, block replacement and image preparation verified.');
+
+// The small adapters after SIMPLE_HOOKS: each marker and edit is in the installed module exactly once.
+{
+  const installed = (await readFile(path.join(packageDir, simpleHooks.file), 'utf8')).replace(/\r\n/g, '\n');
+  assert.ok(installed.startsWith(simpleHooks.markerLine), 'the SIMPLE_HOOKS marker stays first');
+  for (const { marker, edits } of editorAdapters) {
+    assert.equal(installed.split(marker).length, 2, marker);
+    for (const [, after] of edits) assert.equal(installed.split(after).length, 2, `${marker}: ${after.slice(0, 80)}`);
+  }
+}
 
 // Idempotency, version guard and stale-revision guard of the patcher itself.
 const patcher = fileURLToPath(new URL('./patch-wordcanvas.cjs', import.meta.url));

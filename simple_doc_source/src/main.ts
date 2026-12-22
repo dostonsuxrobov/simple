@@ -24,6 +24,7 @@ import {
   type FidelityItem,
   type ReviewSummary,
 } from "./ui-guards.js";
+import { normalizeDocumentImages } from "./exporters/images.js";
 import { importDocument, type ImportFormat } from "./importers/index.ts";
 import { imageNaturalSize, sniffImageType } from "./importers/images.ts";
 import {
@@ -409,7 +410,9 @@ let printReturnFocus: HTMLElement | null = null;
 type WordDocument = ReturnType<EditorHandle['getDocument']>;
 type DocumentSnapshot = { revision: number; model: WordDocument; review: string };
 let originalDocument: DocumentSnapshot & { data: Uint8Array; sourceData?: Uint8Array } | null = null;
-let cachedDocumentPdf: DocumentSnapshot & { data: Uint8Array } | null = null;
+/** A PDF of the document, with notes about pictures it could not include. */
+type PdfResult = { data: Uint8Array; warnings: string[] };
+let cachedDocumentPdf: DocumentSnapshot & PdfResult | null = null;
 let sourceLayout: DocumentSnapshot & { pdf: Promise<Uint8Array>; url?: string } | null = null;
 const sessionId = crypto.randomUUID();
 
@@ -1478,6 +1481,18 @@ async function saveDocument(forceDialog = false): Promise<boolean> {
   }
 }
 
+/**
+ * Save from a close question. A save question that is already open is cancelled, and a
+ * save, export or print preparation that is still running is waited for, not refused.
+ */
+async function saveBeforeClose(): Promise<boolean> {
+  choiceResolve?.(choiceCancelId);
+  while (saving || saveFlowActive) await new Promise((resolve) => window.setTimeout(resolve, 40));
+  syncDirty();
+  if (!dirty) return true;
+  return saveDocument(false);
+}
+
 type DocumentExportFormat = "docx" | "pdf" | StructuredDocumentExportFormat;
 
 function documentSnapshot(): DocumentSnapshot {
@@ -1496,15 +1511,43 @@ async function currentDocxBytes(): Promise<Uint8Array> {
   return new Uint8Array(await (await handle.exportDocx()).arrayBuffer());
 }
 
-async function currentPdfBytes(): Promise<Uint8Array> {
-  if (sourceLayout && matchesDocumentSnapshot(sourceLayout)) return sourceLayout.pdf;
-  if (cachedDocumentPdf && matchesDocumentSnapshot(cachedDocumentPdf)) return cachedDocumentPdf.data;
+/** The document as the PDF engine can draw it: it embeds PNG and JPEG only, so other pictures are converted in a copy. */
+async function documentForPdf(model: WordDocument): Promise<{ document?: WordDocument; warnings: string[]; release: () => void }> {
+  const urls: string[] = [];
+  const release = () => urls.forEach((url) => URL.revokeObjectURL(url));
+  try {
+    const result = await normalizeDocumentImages(model, {
+      resolve: async (source) => (await fetch(source)).blob(),
+      register: (bytes, type) => {
+        const url = URL.createObjectURL(new Blob([toArrayBuffer(bytes)], { type }));
+        urls.push(url);
+        return url;
+      },
+    });
+    return { document: result.converted ? result.document : undefined, warnings: result.warnings, release };
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
+async function currentPdf(): Promise<PdfResult> {
+  if (sourceLayout && matchesDocumentSnapshot(sourceLayout)) return { data: await sourceLayout.pdf, warnings: [] };
+  if (cachedDocumentPdf && matchesDocumentSnapshot(cachedDocumentPdf)) return cachedDocumentPdf;
   if (!handle) throw new Error("Open a document first.");
   const exportRevision = revision;
   const exportModel = handle.getDocument();
-  const data = new Uint8Array(await (await handle.exportPdf()).arrayBuffer());
-  if (revision === exportRevision && handle.getDocument() === exportModel) cachedDocumentPdf = { ...documentSnapshot(), data };
-  return data;
+  const prepared = await documentForPdf(exportModel);
+  try {
+    // The patched engine takes the document to export (scripts/wordcanvas-patch.md).
+    const engine = handle as unknown as { exportPdf(document?: WordDocument): Promise<Blob> };
+    const data = new Uint8Array(await (await engine.exportPdf(prepared.document)).arrayBuffer());
+    const result = { data, warnings: prepared.warnings };
+    if (revision === exportRevision && handle.getDocument() === exportModel) cachedDocumentPdf = { ...documentSnapshot(), ...result };
+    return result;
+  } finally {
+    prepared.release();
+  }
 }
 
 function resetOriginalLayout() {
@@ -1599,7 +1642,9 @@ async function exportDocument(format: DocumentExportFormat) {
     if (format === "docx") {
       data = await currentDocxBytes();
     } else if (format === "pdf") {
-      data = await currentPdfBytes();
+      const pdf = await currentPdf();
+      data = pdf.data;
+      warnings.push(...pdf.warnings);
     } else {
       const document = format === "txt" ? handle.getDocument() : await prepareDocumentForExport(handle.getDocument());
       const serialized = serializeDocumentWithWarnings(document, format, documentName);
@@ -1905,9 +1950,10 @@ async function printDocument() {
   saving = true;
   setTitle();
   try {
-    const data = await currentPdfBytes();
+    const pdf = await currentPdf();
     if (printModal.hidden) return;
-    printBasePdf = data;
+    printReviewNote = [printReviewNote, ...pdf.warnings].filter(Boolean).join(" ");
+    printBasePdf = pdf.data;
     schedulePrintPreview(true);
   } catch (error) {
     console.error(error);
@@ -2184,7 +2230,7 @@ $("discard-close").addEventListener("click", async () => {
 });
 $("save-close").addEventListener("click", async () => {
   closeModal.hidden = true;
-  if (await saveDocument(false)) window.simpleDocs.confirmClose();
+  if (await saveBeforeClose()) window.simpleDocs.confirmClose();
   else focusEditor();
 });
 $("document-notice-close").addEventListener("click", () => { $("document-compatibility").hidden = true; });
@@ -2764,8 +2810,9 @@ async function pictureForInsert(file: Blob): Promise<{ bytes: Uint8Array; type: 
 /** Inserts pictures at the caret (or the first at a drop point), each as one undo step. */
 async function insertPictures(files: File[], options: { at?: { clientX: number; clientY: number }; replaceSelection?: boolean } = {}) {
   if (!bridge) return;
-  // A paste replaces the selection, as typing does.
-  if (options.replaceSelection && !isCollapsed(bridge.getSelection())) dispatchPaste({ kind: "text", text: "" });
+  // A paste replaces the selection, as typing does, but only once a picture can be read.
+  let replacing = Boolean(options.replaceSelection) && !isCollapsed(bridge.getSelection());
+  let replaced = false;
   let inserted = 0;
   let unreadable = 0;
   let refused = 0;
@@ -2775,9 +2822,15 @@ async function insertPictures(files: File[], options: { at?: { clientX: number; 
       unreadable += 1;
       continue;
     }
+    if (replacing) {
+      replacing = false;
+      replaced = dispatchPaste({ kind: "text", text: "" }).applied;
+    }
     if (await bridge.insertImageBytes(picture.bytes, picture.type, index === 0 && options.at ? { at: options.at } : {})) inserted += 1;
     else refused += 1;
   }
+  // Nothing went in: give the replaced text back.
+  if (replaced && !inserted) bridge.undo();
   const notes: string[] = [];
   if (unreadable) notes.push(unreadable === 1 && files.length === 1 ? "This picture can’t be inserted: its format isn’t supported. Use PNG, JPEG, GIF, WebP, BMP or SVG." : `${unreadable} pictures couldn’t be inserted: their format isn’t supported.`);
   if (refused) notes.push(refused === 1 && files.length === 1 ? "The picture can’t be inserted here. Put the cursor in the document text or a table cell." : `${refused} pictures couldn’t be inserted here.`);
@@ -3099,10 +3152,7 @@ if (simpleIO) {
     syncDirty("close-query");
     return { dirty: dirty && documentOpen, saving, title: documentName, kind: "document", untitled: !currentPath };
   });
-  simpleIO.onRequest("save-now", async () => {
-    choiceResolve?.(choiceCancelId);
-    return saveDocument(false);
-  });
+  simpleIO.onRequest("save-now", saveBeforeClose);
   simpleIO.onRequest("discard", async () => {
     closeModal.hidden = true;
     dirty = false;

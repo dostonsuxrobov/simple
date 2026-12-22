@@ -8,7 +8,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 // Tests require() this file to review the SIMPLE_HOOKS source. Only running it
 // (postinstall/pretest/prebuild:web) patches the dependency.
-module.exports = { simpleHooks: simpleHooksDefinition() };
+module.exports = { simpleHooks: simpleHooksDefinition(), editorAdapters: editorAdapterDefinitions() };
 if (require.main !== module) return;
 // SIMPLE_WORDCANVAS_PACKAGE_DIR points the patcher at a scratch copy of the
 // package (the regression test uses it to prove the version guard).
@@ -424,6 +424,21 @@ function simpleSystemFont(family, url) {
     }
     pending.set(file, `${markerLine}\n${helpers}\n${source}`);
   }
+}
+// Small editor-module adapters that run after SIMPLE_HOOKS, each with its own marker, so
+// an install that already holds the hooks takes them without a reinstall.
+for (const {marker, edits} of module.exports.editorAdapters) {
+  const file = path.join(base, 'dist-lib/editorApp-vN1g1Ew1.js');
+  let source = pending.get(file) ?? fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+  if (source.includes(marker)) continue;
+  for (const [before, after] of edits) {
+    const count = source.split(before).length - 1;
+    if (count !== 1) throw new Error(`${marker.slice(3)} expected one reviewed instance of ${JSON.stringify(before.slice(0, 120))}, found ${count}. No files written.`);
+    source = source.split(before).join(after);
+  }
+  // The SIMPLE_HOOKS marker line stays first.
+  const end = source.indexOf('\n') + 1;
+  pending.set(file, `${source.slice(0, end)}${marker}\n${source.slice(end)}`);
 }
 for (const [file, source] of pending) fs.writeFileSync(file, source);
 console.log(`WordCanvas 0.12.0 adapters: ${pending.size ? `patched ${pending.size} modules` : 'already applied'}.`);
@@ -849,4 +864,20 @@ function simpleHookEditTransaction(state, edits, blockId) {
   ];
   const fingerprint = require('node:crypto').createHash('sha256').update(JSON.stringify([helpers, edits])).digest('hex').slice(0, 16);
   return { marker, markerLine: `${marker} ${fingerprint}`, fingerprint, file: 'dist-lib/editorApp-vN1g1Ew1.js', helpers, edits };
+}
+
+/** Independent edits of the browser editor module, applied after SIMPLE_HOOKS. */
+function editorAdapterDefinitions() {
+  return [
+    {
+      // exportPdf(document?) can print a prepared copy of the document (pictures
+      // converted to PNG or JPEG) while the editor keeps the live one untouched.
+      marker: '// SIMPLE_WORDCANVAS_PDF_DOCUMENT_V1',
+      edits: [
+        ['EB = (m) => {\n    const zA = zD(s.getDocument(), s.getReview(), "reject");', 'EB = (m, simpleDocument) => {\n    const zA = zD(simpleDocument ?? s.getDocument(), s.getReview(), "reject");'],
+        ['bB = async (m) => {\n    const { bytes: zA } = await EB(m);', 'bB = async (m, simpleDocument) => {\n    const { bytes: zA } = await EB(m, simpleDocument);'],
+        ['exportPdf: () => bB("pdf"),', 'exportPdf: (m) => bB("pdf", m),'],
+      ],
+    },
+  ];
 }

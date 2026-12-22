@@ -106,6 +106,12 @@ Offsets are clamped, edits must not overlap, and they apply right to left. In Su
 
 Ctrl+Backspace and Ctrl+Delete delete to the previous or next word boundary as one undo step, using the same boundaries as Ctrl+Left/Right in logical order. They are ignored with Alt (so AltGr layouts are unaffected) and during IME composition. With a selection they delete the selection. At a paragraph boundary they behave like Backspace/Delete: they merge with the neighbouring paragraph and respect table cells. Locked content controls are respected. The hidden input also handles `deleteWordBackward`/`deleteWordForward` input events for touch and IME keyboards.
 
+## Editor adapters after SIMPLE_HOOKS
+
+`editorAdapterDefinitions()` holds small, independent edits of the same editor module. Each has its own marker and runs after SIMPLE_HOOKS, so an install that already carries the hooks takes a new adapter without a reinstall. Never change the edits behind a released marker; add a new marker instead.
+
+- `SIMPLE_WORDCANVAS_PDF_DOCUMENT_V1`: `handle.exportPdf(document?)` exports the given document instead of the live one. The PDF writer embeds PNG and JPEG only, so Simple passes a copy with GIF, BMP and other pictures converted (`src/exporters/images.js`).
+
 ### Verification
 
 `node scripts/test-wordcanvas-patch.mjs` (part of `npm test`) checks that the installed module carries the current fingerprint and every hook edit exactly once, and that no engine `prompt()` call remains. It runs the injected helpers against the engine's real model functions, covering:
