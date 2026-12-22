@@ -629,6 +629,26 @@ test('more layers than the editor allows: the bottom ones merge into one, exactl
   assert.equal(hashBuffer(flattenDocument(doc)), hashBuffer(flattenDocument(reference)))
 })
 
+test('a document 1 or 2 px wide keeps its merged image', async () => {
+  for (const [width, height] of [[1, 1], [1, 9], [2, 3], [3, 3]]) {
+    const layer = documentModule.createRasterLayer({ name: 'Layer 0', surface: tiles.surfaceFromBuffer(solid(width, height, [229, 135, 177, 120])) })
+    const state = { width, height, ppi: 72, layers: [layer] }
+    const flat = flattenDocument(state)
+    const read = ag.readPsd(await psd.exportPsd(state, flat), { useImageData: true })
+    for (let i = 0; i < flat.data.length; i += 1) assert.ok(Math.abs(read.imageData.data[i] - flat.data[i]) <= (i % 4 === 3 ? 0 : 3), `${width} x ${height}, byte ${i}`)
+  }
+})
+
+test('a picture kept only in the merged image opens instead of an empty canvas', async () => {
+  const imageData = solid(8, 6, [9, 99, 199, 255])
+  for (const children of [undefined, [{ name: 'empty' }], [{ name: 'group', children: [{ name: 'empty' }] }]]) {
+    const document = await psd.importPsd(ag.writePsdUint8Array({ width: 8, height: 6, imageData, children }))
+    assert.deepEqual(Array.from(flattenDocument(document).data.slice(0, 4)), [9, 99, 199, 255])
+  }
+  const blank = await psd.importPsd(ag.writePsdUint8Array({ width: 8, height: 6, imageData: solid(8, 6, [0, 0, 0, 0]), children: [{ name: 'empty' }] }))
+  assert.equal(blank.layers[0].name, 'empty', 'a really empty document keeps its layers')
+})
+
 test('ag-psd stays a lazily loaded dependency and the module exposes the contract', () => {
   for (const name of ['importPsd', 'exportPsd', 'configurePsdCanvas', 'sniffPsd', 'blendFromPsd', 'blendToPsd', 'adjustmentFromPsd', 'adjustmentToPsd']) {
     assert.equal(typeof psd[name], 'function', name)

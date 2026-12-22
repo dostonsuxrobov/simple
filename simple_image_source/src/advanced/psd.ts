@@ -595,6 +595,11 @@ function hasAnyTransparency(buffer: PixelBuffer): boolean {
   return false
 }
 
+function hasVisiblePixel(pixels: PixelBuffer): boolean {
+  for (let i = 3; i < pixels.data.length; i += 4) if (pixels.data[i]) return true
+  return false
+}
+
 /** The merged image as the only layer: Background, or "Layer 0" when it has transparency. */
 function layerFromComposite(context: ImportContext, composite: PixelBuffer): RasterLayer {
   const transparent = hasAnyTransparency(composite)
@@ -699,7 +704,9 @@ export const importPsd: ImportPsd = async (bytes, options = {}) => {
     } else {
       if (!opts.resolveFont && containsText(psd.children ?? [])) await loadLocalFonts(1500)
       layers = psd.children?.length ? await convertChildren(context, psd.children, true) : []
-      if (!layers.length) {
+      // Some programs write empty layers and keep the picture in the merged image only.
+      const blank = layers.every((layer) => layer.kind === 'group' || (layer.kind === 'raster' && !layer.surface.contentBounds()))
+      if (!layers.length || (blank && composite && hasVisiblePixel(composite))) {
         layers = composite
           ? [layerFromComposite(context, composite)]
           : [rasterFromPixels(context, emptyPixels(0, 0), { name: 'Layer 0' })]
@@ -843,6 +850,28 @@ function tightCopy(bytes: Uint8Array): Uint8Array {
   return bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice()
 }
 
+/**
+ * ag-psd's buffer for the merged image is too small for a document 1 or 2 px wide, and the file ends too early.
+ * There the merged image is stored without compression instead, on the same white matte.
+ */
+function withRawMergedImage(bytes: Uint8Array, composite: PixelBuffer): Uint8Array {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const channels = view.getUint16(12)
+  let end = 26
+  for (let section = 0; section < 3; section += 1) end += 4 + view.getUint32(end)
+  const count = composite.width * composite.height
+  const out = new Uint8Array(end + 2 + channels * count)
+  out.set(bytes.subarray(0, end))
+  for (let i = 0; i < count; i += 1) {
+    const alpha = composite.data[i * 4 + 3]
+    for (let c = 0; c < channels; c += 1) {
+      const value = composite.data[i * 4 + c]
+      out[end + 2 + c * count + i] = c < 3 && alpha > 0 && alpha < 255 ? Math.round(value * alpha / 255 + 255 - alpha) : value
+    }
+  }
+  return out
+}
+
 /** Writes the document as a layered 8-bit RGB PSD with `composite` (document size) as the merged image. */
 export const exportPsd: ExportPsd = async (doc, composite, options = {}) => {
   const width = Math.round(doc.width)
@@ -885,7 +914,7 @@ export const exportPsd: ExportPsd = async (doc, composite, options = {}) => {
     if (error instanceof RangeError) throw new Error('There isn\'t enough memory to save this Photoshop document. Merge or delete some layers, then try again.')
     throw new Error(`The Photoshop document could not be written (${error instanceof Error ? error.message : String(error)}).`)
   }
-  return tightCopy(bytes)
+  return width <= 2 ? withRawMergedImage(bytes, composite) : tightCopy(bytes)
 }
 
 /** The merged image exportPsd needs, for callers without a display compositor (tests, QA, workers). */
