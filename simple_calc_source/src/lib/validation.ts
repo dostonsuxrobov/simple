@@ -19,6 +19,7 @@ import {
   utcDateFromSerial,
 } from './data-tools-core'
 import type { Bounds, DataHost, Scalar } from './data-tools-core'
+import { shiftFormulaReferences } from './formulas'
 
 export type ValidationType = 'any' | 'whole' | 'decimal' | 'list' | 'date' | 'time' | 'textLength' | 'custom'
 export type ValidationOperator = 'between' | 'notBetween' | 'equal' | 'notEqual' | 'greaterThan' | 'lessThan' | 'greaterThanOrEqual' | 'lessThanOrEqual'
@@ -773,8 +774,22 @@ export function dialogStateToValidation(state: ValidationDialogState, options: {
 // Rule ranges
 // ---------------------------------------------------------------------------------------------
 
-interface IndexedRule { key: string; bounds: Bounds; validation: DataValidationModel }
+interface IndexedRule { key: string; bounds: Bounds; anchor: { row: number; col: number }; validation: DataValidationModel }
 const ruleIndexCache = new WeakMap<object, IndexedRule[]>()
+
+/** The cell a rule's relative formulas are written for: the first one of its first range. */
+export function validationAnchor(key: string): { row: number; col: number } | null {
+  const first = parseRange(key.trim().split(/\s+/)[0])
+  return first && { row: first.top, col: first.left }
+}
+
+/** The rule as another cell states it: its relative formulas moved by this many rows and columns. */
+export function shiftValidation<T>(validation: T, rowDelta: number, colDelta: number): T {
+  const formulae = (validation as { formulae?: unknown[] } | null)?.formulae
+  if (!Array.isArray(formulae) || (!rowDelta && !colDelta)) return validation
+  const shifted = formulae.map((formula) => (typeof formula === 'string' ? shiftFormulaReferences(formula, rowDelta, colDelta) : formula))
+  return shifted.some((formula, index) => formula !== formulae[index]) ? { ...validation, formulae: shifted } : validation
+}
 
 function indexedRules(validations: Record<string, unknown>): IndexedRule[] {
   const cached = ruleIndexCache.get(validations)
@@ -783,9 +798,10 @@ function indexedRules(validations: Record<string, unknown>): IndexedRule[] {
   for (const [key, value] of Object.entries(validations)) {
     const validation = asValidation(value)
     if (!validation) continue
+    const anchor = validationAnchor(key)
     for (const part of key.trim().split(/\s+/)) {
       const bounds = parseRange(part)
-      if (bounds) rules.push({ key, bounds, validation })
+      if (bounds && anchor) rules.push({ key, bounds, anchor, validation })
     }
   }
   ruleIndexCache.set(validations, rules)
@@ -800,7 +816,7 @@ export function findValidation(validations: Record<string, unknown> | undefined,
   for (const rule of indexedRules(validations)) {
     const { bounds } = rule
     if (row >= bounds.top && row <= bounds.bottom && col >= bounds.left && col <= bounds.right) {
-      return { key: rule.key, validation: rule.validation, anchor: { row: bounds.top, col: bounds.left } }
+      return { key: rule.key, validation: rule.validation, anchor: rule.anchor }
     }
   }
   return null
@@ -852,7 +868,12 @@ export function withValidation(validations: Record<string, unknown> | undefined,
       if (bounds.right > target.right) pieces.push({ top, bottom, left: target.right + 1, right: bounds.right })
       for (const piece of pieces) kept.push(formatRange(piece))
     }
-    for (const part of kept) next[part] = existing
+    // Each piece starts at another cell, so the rule is restated for it.
+    const anchor = validationAnchor(key)
+    for (const part of kept) {
+      const start = validationAnchor(part)
+      next[part] = anchor && start ? shiftValidation(existing, start.row - anchor.row, start.col - anchor.col) : existing
+    }
   }
   if (validation) next[formatRange(target)] = validation
   return next
@@ -879,7 +900,7 @@ export function findInvalidCells(
       left: Math.max(rule.bounds.left, options.within?.left ?? 0),
       right: Math.min(rule.bounds.right, options.within?.right ?? Infinity, options.extent.cols - 1),
     }
-    const anchor = { row: rule.bounds.top, col: rule.bounds.left }
+    const { anchor } = rule
     for (let row = area.top; row <= area.bottom; row += 1) {
       for (let col = area.left; col <= area.right; col += 1) {
         const value = host.valueAt(row, col)

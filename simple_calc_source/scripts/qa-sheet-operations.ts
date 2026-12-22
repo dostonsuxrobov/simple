@@ -11,6 +11,7 @@ import {
   insertColumns,
   insertRows,
   insertSheetCopy,
+  moveSheetScopedNames,
   removeSheetScopedNames,
   rewriteFormulaForSheetStructure,
   rewriteWorkbookFormulaText,
@@ -18,6 +19,8 @@ import {
   shiftCells,
 } from '../src/lib/sheet-operations.ts'
 import { applyStructureStep, createStructureStep, estimateBytes } from '../src/lib/structure-history.ts'
+import { transformWorkbookChartsForStructure } from '../src/lib/charts.ts'
+import { shiftFormulaReferences } from '../src/lib/formulas.ts'
 import { hiddenRowsWithoutFilter } from '../src/lib/filter.ts'
 import { removeSheetFromFormula, renameSheetInFormula } from '../src/lib/formula-editing.ts'
 
@@ -561,6 +564,65 @@ function filteredFixture(extra: Partial<SheetData> = {}): WorkbookModel {
     assert.deepEqual(applyStructureStep(undone, step, true), next, `redo ${label}`)
     if (operation.kind === 'insert') assert.ok(estimateBytes(step) < 20_000, `${label} holds ${estimateBytes(step)} bytes`)
   }
+}
+
+// Structural edits leave references to other sheets alone, whatever those sheets are called.
+{
+  const target = sheet()
+  const down = { axis: 'row', kind: 'insert', index: 0, count: 1 } as const
+  const right = { axis: 'column', kind: 'insert', index: 0, count: 1 } as const
+  for (const reference of ['Other!B2', "'Q1 Budget'!B2", 'Données!B2', "'Bob''s A1'!C3", 'Other!B:C', "'[Book A1.xlsx]Main'!A1", 'Jan:Mar!A1', 'SUM(Other!B2:C3)']) {
+    assert.equal(rewriteFormulaForSheetStructure(reference, 'main', target, down), reference)
+    assert.equal(rewriteFormulaForSheetStructure(reference, 'main', target, right), reference)
+  }
+  assert.equal(rewriteFormulaForSheetStructure('Other!A1+A1+Main!A1', 'main', target, down), 'Other!A1+A2+Main!A2')
+  assert.equal(rewriteFormulaForSheetStructure('Données!A1', 'other', sheet({ name: 'Données' }), down), 'Données!A2')
+  assert.equal(shiftFormulaReferences('Jan:Mar!A1+année2024+Données!A1', 1, 1), 'Jan:Mar!B2+année2024+Données!B2')
+  // A range down to the last row stays whole.
+  assert.equal(rewriteFormulaForSheetStructure('SUM(B1:B1048576)+SUM(A2:A1048576)', 'main', target, { axis: 'row', kind: 'insert', index: 4, count: 2 }), 'SUM(B1:B1048576)+SUM(A2:A1048576)')
+}
+
+// Deleting the first row of a rule's range keeps the rule, written for the row that is first now.
+{
+  const model = workbook(sheet({
+    dataValidations: { 'A2:A9': { type: 'custom', formulae: ['A2>$D$1'] }, 'B1:B1048576': { type: 'whole', operator: 'greaterThan', formulae: ['0'] } },
+    conditionalFormattings: [{ ref: 'C2:D9', rules: [{ type: 'expression', formulae: ['$C2>B2'] }] }],
+  }))
+  const after = deleteRows(model, 'main', 1, 2).sheets[0]
+  assert.deepEqual(Object.keys(after.dataValidations!), ['A2:A7', 'B1:B1048574'])
+  assert.deepEqual((after.dataValidations!['A2:A7'] as { formulae: string[] }).formulae, ['A2>$D$1'])
+  assert.deepEqual(after.conditionalFormattings, [{ ref: 'C2:D7', rules: [{ type: 'expression', formulae: ['$C2>B2'] }] }])
+  assert.ok(insertRows(model, 'main', 3, 1).sheets[0].dataValidations!['B1:B1048576'], 'a whole-column rule survives an insert')
+}
+
+// Saved array members name their array's new first cell; a pivot table's block shrinks with it.
+{
+  const model = workbook(sheet({
+    cells: { B2: { formula: 'MYADDIN(1)', formulaType: 'array', formulaRange: 'B2:B3', result: 5 }, B3: { value: 6, arrayMember: 'B2' } },
+    pivots: [{ id: 'p', name: 'Pivot', source: 'Other!A1:B3', anchor: { row: 4, col: 0 }, rows: [], columns: [], values: [], filters: [], extent: { rows: 4, cols: 2 } }],
+  }))
+  assert.equal(insertRows(model, 'main', 0, 2).sheets[0].cells.B5.arrayMember, 'B4')
+  assert.deepEqual(deleteRows(model, 'main', 6, 1).sheets[0].pivots![0].extent, { rows: 3, cols: 2 })
+  assert.throws(() => shiftCells(model, 'main', { top: 5, bottom: 5, left: 0, right: 1 }, 'down'), /pivot table/)
+  assert.deepEqual(shiftCells(model, 'main', { top: 3, bottom: 3, left: 0, right: 1 }, 'down').sheets[0].pivots![0].anchor, { row: 5, col: 0 })
+}
+
+// Shifted cells take the chart ranges they carry along.
+{
+  const model = workbook(sheet({ charts: [{ id: 'c', type: 'column', anchor: { from: { row: 1, col: 4 }, to: { row: 5, col: 7 } }, series: [{ id: 's', valuesRef: 'Main!$B$2:$B$5', categoriesRef: 'Main!$A$2:$A$5' }] }] }))
+  const operation = cellShiftOperation({ top: 0, bottom: 0, left: 1, right: 1 }, 'down')
+  const chart = transformWorkbookChartsForStructure(applySheetStructureOperation(model, 'main', operation), 'main', operation).sheets[0].charts![0]
+  assert.equal(chart.series[0].valuesRef, 'Main!$B$3:$B$6')
+  assert.equal(chart.series[0].categoriesRef, 'Main!$A$2:$A$5')
+  assert.deepEqual(chart.anchor, model.sheets[0].charts![0].anchor)
+}
+
+// A moved sheet keeps its own names.
+{
+  const model: WorkbookModel = { ...workbook(sheet(), sheet({ id: 'other', name: 'Other' })), definedNames: [{ name: 'Rate', ranges: ['Main!$A$1'], localSheetId: 0 }, { name: 'Rate', ranges: ['Other!$A$1'], localSheetId: 1 }] }
+  model.sheets.reverse()
+  moveSheetScopedNames(model, 0, 1)
+  assert.deepEqual(model.definedNames!.map((name) => [name.ranges[0], name.localSheetId]), [['Main!$A$1', 1], ['Other!$A$1', 0]])
 }
 
 process.stdout.write('Sheet operations QA passed: pure row/column edits and cell shifts preserve formulas, ranges, dimensions, panes, filters, and sheet metadata; sheet copies, renames and deletions keep references, tables and names consistent.\n')

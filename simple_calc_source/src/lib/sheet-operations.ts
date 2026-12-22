@@ -1,6 +1,7 @@
 import type {
   CellData,
   DefinedName,
+  PivotTableModel,
   SheetData,
   SheetFilterState,
   WorkbookModel,
@@ -16,8 +17,9 @@ import { renameChartSheetReferences } from './charts'
 import { adjustFilterForStructure, adjustRowNumbersForStructure, filterIsActive } from './filter'
 import { relocateMovedFormula } from './clipboard'
 import { moveReferencesInFormula, renameSheetInFormula, tokenizeFormulaText } from './formula-editing'
+import type { ReferenceMove } from './formula-editing'
 import { renameTablesInCopiedSheet, tableRegions, transformTablesForStructure } from './tables'
-import { withValidation } from './validation'
+import { shiftValidation, validationAnchor, withValidation } from './validation'
 import type { DataValidationModel } from './validation'
 
 export const MAX_SHEET_ROWS = 1_048_576
@@ -251,6 +253,9 @@ function transformInterval(interval: Interval, operation: SheetStructureOperatio
     high = hasAfter ? afterHigh - operation.count : beforeHigh
   }
 
+  // A range that reached the end of the sheet (B1:B1048576) still does.
+  const maximum = maxForAxis(operation.axis)
+  if (low <= maximum) high = Math.min(high, maximum)
   return ascending ? { start: low, end: high } : { start: high, end: low }
 }
 
@@ -412,7 +417,8 @@ function sheetPrefixLength(source: string): number {
     }
     return 0
   }
-  const match = /^[A-Za-z_\\][A-Za-z0-9_.]*!/.exec(source)
+  // A 3-D prefix (Jan:Mar!) counts as one: such a reference does not follow edits of one sheet.
+  const match = /^[A-Za-z_\\À-￿][A-Za-z0-9_.À-￿]*(?::[A-Za-z_\\À-￿][A-Za-z0-9_.À-￿]*)?!/.exec(source)
   return match?.[0].length || 0
 }
 
@@ -454,11 +460,11 @@ function referenceMatch(source: string): FormulaReferenceMatch | null {
 }
 
 function hasReferenceBoundaryBefore(source: string, position: number): boolean {
-  return position === 0 || !/[A-Za-z0-9_.$]/.test(source[position - 1])
+  return position === 0 || !/[A-Za-z0-9_.$À-￿]/.test(source[position - 1])
 }
 
 function hasReferenceBoundaryAfter(source: string, position: number): boolean {
-  return !/[A-Za-z0-9_.]/.test(source[position] || '')
+  return !/[A-Za-z0-9_.À-￿]/.test(source[position] || '')
 }
 
 function nextNonWhitespace(source: string, start: number): string {
@@ -534,6 +540,12 @@ export function rewriteFormulaForSheetStructure(
           position += match.length
           continue
         }
+        if (match.prefix) {
+          // Another sheet's cell: neither its address nor an "A1" inside its name is this sheet's.
+          output += formula.slice(position, position + match.length)
+          position += match.length
+          continue
+        }
       }
     }
     output += formula[position]
@@ -583,6 +595,15 @@ function preflightShift(sheet: SheetData, operation: SheetStructureOperation): v
   for (const table of sheet.tables || []) {
     const bounds = parseRange(table.ref)
     if (bounds && straddles(bounds)) throw new SheetStructureError(`Shifting these cells would move part of the table ${table.name}. Select whole table columns or rows.`, 'SHIFT_CONFLICT')
+  }
+  for (const pivot of sheet.pivots || []) {
+    const extent = pivot.extent || { rows: 1, cols: 1 }
+    const bounds = { top: pivot.anchor.row + 1, bottom: pivot.anchor.row + Math.max(1, extent.rows), left: pivot.anchor.col + 1, right: pivot.anchor.col + Math.max(1, extent.cols) }
+    const low = operation.axis === 'row' ? bounds.top : bounds.left
+    const inside = operation.axis === 'row' ? bounds.left <= operation.span.end + 1 && bounds.right > operation.span.start : bounds.top <= operation.span.end + 1 && bounds.bottom > operation.span.start
+    if (straddles(bounds) || (inside && start > low && start <= (operation.axis === 'row' ? bounds.bottom : bounds.right))) {
+      throw new SheetStructureError(`Shifting these cells would move part of the pivot table ${pivot.name}.`, 'SHIFT_CONFLICT')
+    }
   }
   for (const cell of Object.values(sheet.cells)) {
     const bounds = cell.formulaRange ? parseRange(cell.formulaRange) : null
@@ -682,6 +703,15 @@ function transformCells(sheet: SheetData, operation: SheetStructureOperation): v
         cell = extended
       }
     }
+    if (cell.arrayMember && (moves || !operation.span)) {
+      // Members of a saved array range name the cell their array starts in.
+      const anchor = relocatedCellAddress(cell.arrayMember, operation)
+      if (anchor !== cell.arrayMember) {
+        cell = { ...cell }
+        if (anchor) cell.arrayMember = anchor
+        else delete cell.arrayMember
+      }
+    }
     cells[destination] = cell
   }
   sheet.cells = cells
@@ -764,23 +794,40 @@ function transformBreaks(value: unknown[] | undefined, operation: SheetStructure
   })
 }
 
+/**
+ * A rule's relative formulas are written for the first cell of its ranges. When that cell is
+ * deleted the first one that stays takes over; this is how far its formulas have to move first.
+ */
+function anchorShift(range: string, transformed: string, operation: SheetStructureOperation): GridCoordinate {
+  const from = parseRange(range.trim().split(/\s+/)[0].replace(/\$/g, ''))
+  const to = parseRange(transformed.split(/\s+/)[0].replace(/\$/g, ''))
+  if (!from || !to || operation.kind !== 'delete') return { row: 0, col: 0 }
+  const origin = relocatedCellAddress(blockCellKey(to.top - 1, to.left - 1), { ...operation, kind: 'insert' })
+  const source = origin ? coordinateFromAddress(origin) : null
+  return source ? { row: source.row + 1 - from.top, col: source.col + 1 - from.left } : { row: 0, col: 0 }
+}
+
 function transformFormulaProperties(
   value: unknown,
   formulaSheetId: string,
   targetSheet: SheetData,
   operation: SheetStructureOperation,
   propertyName = '',
+  shift: GridCoordinate = { row: 0, col: 0 },
 ): unknown {
+  const rewrite = (formula: string) => (
+    rewriteFormulaForSheetStructure(shift.row || shift.col ? shiftFormulaReferences(formula, shift.row, shift.col) : formula, formulaSheetId, targetSheet, operation)
+  )
   if (Array.isArray(value)) {
     return value.map((item) => (
       typeof item === 'string' && /formulae?|formula[12]/i.test(propertyName)
-        ? rewriteFormulaForSheetStructure(item, formulaSheetId, targetSheet, operation)
-        : transformFormulaProperties(item, formulaSheetId, targetSheet, operation, propertyName)
+        ? rewrite(item)
+        : transformFormulaProperties(item, formulaSheetId, targetSheet, operation, propertyName, shift)
     ))
   }
   if (!value || typeof value !== 'object') {
     return typeof value === 'string' && /formulae?|formula[12]/i.test(propertyName)
-      ? rewriteFormulaForSheetStructure(value, formulaSheetId, targetSheet, operation)
+      ? rewrite(value)
       : value
   }
   const record = value as Record<string, unknown>
@@ -790,8 +837,8 @@ function transformFormulaProperties(
   const result: Record<string, unknown> = {}
   for (const [key, child] of Object.entries(record)) {
     result[key] = key === 'value' && threshold
-      ? rewriteFormulaForSheetStructure(child as string, formulaSheetId, targetSheet, operation)
-      : transformFormulaProperties(child, formulaSheetId, targetSheet, operation, key)
+      ? rewrite(child as string)
+      : transformFormulaProperties(child, formulaSheetId, targetSheet, operation, key, shift)
   }
   return result
 }
@@ -802,7 +849,7 @@ function transformDataValidations(sheet: SheetData, targetSheet: SheetData, oper
   for (const [range, validation] of Object.entries(sheet.dataValidations)) {
     const transformedRange = transformSqref(range, operation)
     if (!transformedRange) continue
-    result[transformedRange] = transformFormulaProperties(validation, sheet.id, targetSheet, operation)
+    result[transformedRange] = transformFormulaProperties(validation, sheet.id, targetSheet, operation, '', anchorShift(range, transformedRange, operation))
   }
   sheet.dataValidations = result
 }
@@ -811,12 +858,12 @@ function transformConditionalFormatting(sheet: SheetData, targetSheet: SheetData
   if (!sheet.conditionalFormattings) return
   sheet.conditionalFormattings = sheet.conditionalFormattings.flatMap((item) => {
     if (!item || typeof item !== 'object') return [item]
-    const record = transformFormulaProperties(item, sheet.id, targetSheet, operation) as Record<string, unknown>
-    if (typeof record.ref === 'string') {
-      const ref = transformSqref(record.ref, operation)
-      if (!ref) return []
-      record.ref = ref
-    }
+    const range = (item as Record<string, unknown>).ref
+    const ref = typeof range === 'string' ? transformSqref(range, operation) : undefined
+    if (ref === null) return []
+    const shift = ref ? anchorShift(range as string, ref, operation) : undefined
+    const record = transformFormulaProperties(item, sheet.id, targetSheet, operation, '', shift) as Record<string, unknown>
+    if (ref) record.ref = ref
     return [record]
   })
 }
@@ -1057,10 +1104,26 @@ function transformShiftedCells(sheet: SheetData, operation: SheetStructureOperat
   })
   transformTablesForStructure(sheet, operation)
   transformShiftedFilter(sheet, operation)
+  if (sheet.pivots?.length) {
+    sheet.pivots = sheet.pivots.flatMap((pivot) => {
+      const address = relocatedCellAddress(blockCellKey(pivot.anchor.row, pivot.anchor.col), operation)
+      const anchor = address ? coordinateFromAddress(address) : null
+      return anchor ? [{ ...pivot, anchor }] : []
+    })
+  }
   if (operation.kind === 'insert') {
     if (operation.axis === 'row') sheet.rowCount = Math.min(MAX_SHEET_ROWS, Math.max(1, Math.floor(Number(sheet.rowCount) || 1)) + operation.count)
     else sheet.colCount = Math.min(MAX_SHEET_COLUMNS, Math.max(1, Math.floor(Number(sheet.colCount) || 1)) + operation.count)
   }
+}
+
+/** The block a pivot table wrote last: refreshing clears it, so it must not reach other cells. */
+function transformPivotExtent(pivot: PivotTableModel, operation: SheetStructureOperation): Pick<PivotTableModel, 'extent'> {
+  if (!pivot.extent) return {}
+  const start = (operation.axis === 'row' ? pivot.anchor.row : pivot.anchor.col) + 1
+  const key = operation.axis === 'row' ? 'rows' : 'cols'
+  const interval = transformInterval({ start, end: start + pivot.extent[key] - 1 }, operation)
+  return { extent: { ...pivot.extent, [key]: interval ? interval.end - interval.start + 1 : 0 } }
 }
 
 function transformSheetStructure(sheet: SheetData, operation: SheetStructureOperation): void {
@@ -1107,7 +1170,7 @@ function transformSheetStructure(sheet: SheetData, operation: SheetStructureOper
       const position = (operation.axis === 'row' ? pivot.anchor.row : pivot.anchor.col) + 1
       const transformed = transformPosition(position, operation)
       if (transformed === null) return []
-      return [{ ...pivot, anchor: operation.axis === 'row' ? { ...pivot.anchor, row: transformed - 1 } : { ...pivot.anchor, col: transformed - 1 } }]
+      return [{ ...pivot, ...transformPivotExtent(pivot, operation), anchor: operation.axis === 'row' ? { ...pivot.anchor, row: transformed - 1 } : { ...pivot.anchor, col: transformed - 1 } }]
     })
   }
   transformPageSetup(sheet, operation)
@@ -1436,6 +1499,19 @@ export function removeSheetScopedNames(workbook: WorkbookModel, index: number): 
   }
   if (workbook.metadata?.definedNames) workbook.metadata.definedNames = workbook.metadata.definedNames.filter((name) => !belongs(name.localSheetId))
   shiftSheetScopedNames(workbook, index + 1, -1)
+}
+
+/** Keep sheet-scoped names on their own sheets after the sheet at `from` moved to `to`. Mutates `workbook`. */
+export function moveSheetScopedNames(workbook: WorkbookModel, from: number, to: number): void {
+  const moved = (index: number) => (index === from ? to : from < index && index <= to ? index - 1 : to <= index && index < from ? index + 1 : index)
+  for (const definedName of workbook.definedNames || []) {
+    if ((definedName as DefinedName & { localSheetRefId?: string }).localSheetRefId) continue
+    if (Number.isInteger(definedName.localSheetIndex)) definedName.localSheetIndex = moved(definedName.localSheetIndex!)
+    if (Number.isInteger(definedName.localSheetId)) definedName.localSheetId = moved(definedName.localSheetId!)
+  }
+  for (const definedName of workbook.metadata?.definedNames || []) {
+    if (Number.isInteger(definedName.localSheetId)) definedName.localSheetId = moved(definedName.localSheetId!)
+  }
 }
 
 export interface SheetCopyOptions {
@@ -1786,12 +1862,16 @@ function validationPieces(validations: Record<string, unknown> | undefined, bloc
   const pieces: Array<{ bounds: Bounds; rule: DataValidationModel }> = []
   for (const [key, rule] of Object.entries(validations || {})) {
     if (!rule || typeof rule !== 'object') continue
+    const anchor = validationAnchor(key)
     for (const part of key.trim().split(/\s+/)) {
       const bounds = blockRange(part)
       if (!bounds || !blocksIntersect(bounds, block)) continue
+      const top = Math.max(bounds.top, block.top)
+      const left = Math.max(bounds.left, block.left)
       pieces.push({
-        bounds: { top: Math.max(bounds.top, block.top), bottom: Math.min(bounds.bottom, block.bottom), left: Math.max(bounds.left, block.left), right: Math.min(bounds.right, block.right) },
-        rule: rule as DataValidationModel,
+        bounds: { top, bottom: Math.min(bounds.bottom, block.bottom), left, right: Math.min(bounds.right, block.right) },
+        // As the piece's own first cell states it.
+        rule: shiftValidation(rule as DataValidationModel, top - (anchor?.row ?? top), left - (anchor?.col ?? left)),
       })
     }
   }
@@ -1813,6 +1893,71 @@ function relocatedBlockCell(cell: CellData, rowDelta: number, colDelta: number):
   if (next.formulaType === 'shared') delete next.formulaType
   delete (next as CellData & { sharedFormulaMaster?: string }).sharedFormulaMaster
   return next
+}
+
+function withRuleFormulas<T>(rule: T, rewrite: (formula: string) => string): T {
+  const formulae = (rule as { formulae?: unknown[] } | null)?.formulae
+  if (!Array.isArray(formulae)) return rule
+  const next = formulae.map((formula) => (typeof formula === 'string' ? rewrite(formula.replace(/^=/, '')) : formula))
+  return next.some((formula, index) => formula !== formulae[index]) ? { ...rule, formulae: next } : rule
+}
+
+/**
+ * Everything besides cell formulas that points into a moved block follows it, as in Excel: names,
+ * charts, sparklines, pivot sources, and the fixed ($A$1) references of validation and
+ * conditional-format rules. Mutates `workbook`.
+ */
+function followMovedBlock(workbook: WorkbookModel, move: Omit<ReferenceMove, 'formulaSheet'>): void {
+  const follow = (formula: string, formulaSheet: string, absoluteOnly = false) => (
+    formula.startsWith('=') ? `=${moveReferencesInFormula(formula.slice(1), { ...move, formulaSheet, absoluteOnly })}` : moveReferencesInFormula(formula, { ...move, formulaSheet, absoluteOnly })
+  )
+  for (const name of workbook.definedNames || []) {
+    if (Array.isArray(name.ranges)) name.ranges = name.ranges.map((range) => follow(range, ''))
+    if (typeof name.ref === 'string') name.ref = follow(name.ref, '')
+  }
+  for (const name of workbook.metadata?.definedNames || []) {
+    if (typeof name.ranges === 'string') name.ranges = follow(name.ranges, '')
+    if (typeof name.formula === 'string') name.formula = follow(name.formula, '')
+  }
+  for (const sheet of workbook.sheets) {
+    const rule = (formula: string) => follow(formula, sheet.name, true)
+    for (const [key, validation] of Object.entries(sheet.dataValidations || {})) {
+      const next = withRuleFormulas(validation, rule)
+      if (next !== validation) sheet.dataValidations![key] = next
+    }
+    for (const block of (sheet.conditionalFormattings || []) as Array<{ rules?: unknown[] }>) {
+      if (!Array.isArray(block?.rules)) continue
+      block.rules.forEach((item, index) => {
+        const next = withRuleFormulas(item, rule)
+        if (next !== item) block.rules![index] = next
+      })
+    }
+    for (const group of sheet.sparklineGroups || []) {
+      for (const sparkline of group.sparklines) {
+        const next = sparkline.source ? follow(sparkline.source, sheet.name) : sparkline.source
+        if (next !== sparkline.source) sparkline.source = next
+      }
+    }
+    for (const pivot of sheet.pivots || []) {
+      const next = /[!:]/.test(pivot.source) ? follow(pivot.source, sheet.name) : pivot.source
+      if (next !== pivot.source) pivot.source = next
+    }
+    for (const chart of sheet.charts || []) {
+      let changed = false
+      const refs = (target: Record<string, unknown>, keys: string[]) => {
+        for (const key of keys) {
+          const ref = target[key]
+          const next = typeof ref === 'string' && ref ? follow(ref, sheet.name) : ref
+          if (next === ref) continue
+          target[key] = next
+          changed = true
+        }
+      }
+      refs(chart as unknown as Record<string, unknown>, ['titleRef', 'dataRange'])
+      for (const series of chart.series) refs(series as unknown as Record<string, unknown>, ['nameRef', 'categoriesRef', 'valuesRef', 'xValuesRef'])
+      if (changed) chart.modified = true
+    }
+  }
 }
 
 /**
@@ -1912,12 +2057,19 @@ export function transferCellBlock(workbook: WorkbookModel, transfer: CellBlockTr
   // Validation travels (or is copied) the way the cells do.
   const hasRules = (rules: Record<string, unknown> | undefined) => Boolean(rules && Object.keys(rules).length)
   if (hasRules(sheet.dataValidations) || hasRules(landing.dataValidations)) {
-    const pieces = validationPieces(sheet.dataValidations, source)
+    const placement = { sourceSheet: sheet.name, destinationSheet: landing.name, rect: source, rowDelta, colDelta }
+    const pieces = validationPieces(sheet.dataValidations, source).map(({ bounds, rule }) => ({
+      bounds,
+      rule: mode === 'copy' ? shiftValidation(rule, rowDelta, colDelta) : withRuleFormulas(rule, (formula) => (
+        crossSheet ? relocateMovedFormula(formula, placement) : moveReferencesInFormula(formula, { ...placement, formulaSheet: sheet.name })
+      )),
+    }))
     if (mode === 'move' && hasRules(sheet.dataValidations)) sheet.dataValidations = withValidation(sheet.dataValidations, source, null)
     let validations = withValidation(landing.dataValidations, target, null)
     for (const piece of pieces) validations = withValidation(validations, shiftBlock(piece.bounds, rowDelta, colDelta), piece.rule)
     landing.dataValidations = validations
   }
+  if (mode === 'move') followMovedBlock(workbook, { sourceSheet: sheet.name, destinationSheet: landing.name, rect: source, rowDelta, colDelta })
 
   landing.rowCount = Math.max(landing.rowCount, target.bottom + 1)
   landing.colCount = Math.max(landing.colCount, target.right + 1)

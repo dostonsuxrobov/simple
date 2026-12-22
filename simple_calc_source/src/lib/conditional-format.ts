@@ -419,17 +419,17 @@ export interface CompiledFormula {
 const CELL_TOKEN = /^(\$?)([A-Za-z]{1,3})(\$?)([1-9]\d*)/
 const QUALIFIED_CELL_TOKEN = /^([A-Za-z_\\][A-Za-z0-9_.]*!)(\$?[A-Za-z]{1,3}\$?[1-9]\d*)/
 const QUALIFIED_PREFIX = /^[A-Za-z_\\][A-Za-z0-9_.]*!/
-const COLUMN_SPAN_TOKEN = /^(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})(?![A-Za-z0-9_.$])/
+const COLUMN_SPAN_TOKEN = /^(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})(?![A-Za-z0-9_.$!À-￿])/
 const ROW_SPAN_TOKEN = /^(\$?)([1-9]\d*):(\$?)([1-9]\d*)(?![A-Za-z0-9_.$])/
 const POSITIONAL_FUNCTIONS = /\b(?:ROW|COLUMN|CELL|INDIRECT|OFFSET|RAND|RANDBETWEEN|RANDARRAY|ISFORMULA|FORMULATEXT)\s*\(/i
 
 function boundaryBefore(source: string, position: number): boolean {
   if (position === 0) return true
-  return !/[A-Za-z0-9_.$]/.test(source[position - 1])
+  return !/[A-Za-z0-9_.$À-￿]/.test(source[position - 1])
 }
 
 function boundaryAfter(source: string, position: number): boolean {
-  return !/[A-Za-z0-9_.]/.test(source[position] ?? '')
+  return !/[A-Za-z0-9_.À-￿]/.test(source[position] ?? '')
 }
 
 function nextNonSpace(source: string, start: number): string {

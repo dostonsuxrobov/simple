@@ -12,11 +12,15 @@ import type { SheetData, WorkbookModel } from '../src/spreadsheet-types.ts'
 import { planCellBlockTransfer, transferCellBlock } from '../src/lib/sheet-operations.ts'
 import type { CellBlockTransfer } from '../src/lib/sheet-operations.ts'
 import { createSheetHost } from '../src/lib/data-tools-core.ts'
+import { shiftFormulaReferences } from '../src/lib/formulas.ts'
+import { applyPasteSpecial } from '../src/lib/paste-special.ts'
 import {
   chipTextColor,
   dropdownOptionColor,
   dropdownPresentation,
+  findValidation,
   joinMultipleSelection,
+  shiftValidation,
   splitMultipleSelection,
   toggleMultipleSelection,
   validateValue,
@@ -211,6 +215,47 @@ const A1B2 = { top: 0, bottom: 1, left: 0, right: 1 }
   assert.equal(cells.E1.formula, 'B1*2')
   assert.equal(cells.A2.sharedFormulaMaster, undefined, 'a clone whose master moved keeps its own formula')
   assert.equal(cells.A2.formula, 'B2*2')
+}
+
+// ---- Everything that points into a moved block follows it --------------------------------------
+{
+  const model = {
+    ...book(
+      sheet({
+        cells: { B1: { value: 0.2 }, D1: { value: 'a' }, D2: { value: 'b' }, F1: { formula: 'Rate*2' } },
+        dataValidations: { 'A2:A9': { type: 'list', formulae: ['$D$1:$D$2'] }, 'C2:C9': { type: 'custom', formulae: ['C2>B2'] } },
+        conditionalFormattings: [{ ref: 'A2:A9', rules: [{ type: 'expression', formulae: ['A2>$B$1'] }] }],
+        charts: [{ id: 'c', type: 'column', anchor: { from: { row: 1, col: 4 }, to: { row: 5, col: 7 } }, series: [{ id: 's', valuesRef: 'Main!$D$1:$D$2' }] }],
+      }),
+    ),
+    definedNames: [{ name: 'Rate', ranges: ['Main!$B$1'] }],
+  } as WorkbookModel
+  const rate = drop(model, { source: { top: 0, bottom: 0, left: 1, right: 1 }, destination: { row: 11, col: 7 }, mode: 'move' }).next
+  assert.equal(rate.definedNames![0].ranges[0], 'Main!$H$12')
+  assert.deepEqual(rate.sheets[0].conditionalFormattings, [{ ref: 'A2:A9', rules: [{ type: 'expression', formulae: ['A2>$H$12'] }] }])
+  const list = drop(model, { source: { top: 0, bottom: 1, left: 3, right: 3 }, destination: { row: 0, col: 0 }, destinationSheetId: 'other', mode: 'move' }).next
+  assert.deepEqual((list.sheets[0].dataValidations!['A2:A9'] as { formulae: string[] }).formulae, ['Other!$A$1:$A$2'])
+  assert.equal(list.sheets[0].charts![0].series[0].valuesRef, 'Other!$A$1:$A$2')
+  assert.equal(list.sheets[0].charts![0].modified, true)
+  // A rule cut into pieces is restated for the first cell of each piece.
+  const formulae = (rules: Record<string, unknown> | undefined) => Object.fromEntries(Object.entries(rules!).filter(([key]) => !key.startsWith('A')).map(([key, rule]) => [key, (rule as { formulae: string[] }).formulae[0]]))
+  const pieces = drop(model, { source: { top: 3, bottom: 3, left: 2, right: 2 }, destination: { row: 3, col: 5 }, mode: 'move' }).next
+  assert.deepEqual(formulae(pieces.sheets[0].dataValidations), { 'C2:C3': 'C2>B2', 'C5:C9': 'C5>B5', F4: 'F4>B4' })
+  const copied = drop(model, { source: { top: 3, bottom: 3, left: 2, right: 2 }, destination: { row: 3, col: 5 }, mode: 'copy' }).next
+  assert.equal(formulae(copied.sheets[0].dataValidations).F4, 'F4>E4')
+}
+{
+  // Copy and paste restates a relative rule too, and ranges of one rule share its first cell.
+  const rule = { type: 'custom', formulae: ['C2>$B$1'] }
+  const pasted = applyPasteSpecial({
+    source: { cells: [[{}], [{}]], origin: { row: 1, col: 2 }, validations: [[rule], [shiftValidation(rule, 1, 0)]] },
+    destination: { top: 4, left: 5 },
+    getDestinationCell: () => undefined,
+    options: { paste: 'all' },
+    shiftFormula: shiftFormulaReferences,
+  })
+  assert.deepEqual(pasted.validations, [{ range: 'F5:F6', validation: { type: 'custom', formulae: ['F5>$B$1'] } }])
+  assert.deepEqual(findValidation({ 'C2:C3 E2:E3': rule }, 2, 4)?.anchor, { row: 1, col: 2 })
 }
 
 // ---- Dropdown presentation and multiple selections (CALC-018) ---------------------------------

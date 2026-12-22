@@ -186,7 +186,7 @@ import type { OutlineAxis, OutlineGroup } from './lib/outline'
 import type { ShiftCellsChoice } from './components/ShiftCellsDialog'
 import type { TableOption } from './components/TableTools'
 import { detectHeaderRow, sortExpansionRegion, sortKeyColors, sortKeyLabels, sortRange, sortSpecForFilter } from './lib/sort'
-import { chipTextColor, dropdownOptionColor, dropdownPresentation, findInvalidCells, findValidation, joinMultipleSelection, listEntryForOption, listOptionsForValidation, rangesWithSameValidation, splitMultipleSelection, validateValue, withValidation } from './lib/validation'
+import { chipTextColor, dropdownOptionColor, dropdownPresentation, findInvalidCells, findValidation, joinMultipleSelection, listEntryForOption, listOptionsForValidation, rangesWithSameValidation, shiftValidation, splitMultipleSelection, validateValue, withValidation } from './lib/validation'
 import type { DropdownPresentation } from './lib/validation'
 import { changeCase, fillBlanksFromAbove, removeDuplicates, splitSourceLines, splitTextToColumns, trimWhitespace } from './lib/data-cleanup'
 import { isDateTimeFormat } from './lib/format-codes'
@@ -201,7 +201,7 @@ import type { WorkbookRecovery, WorkbookRecoveryHost } from './lib/workbook-reco
 import { RecoveryBar, RecoveryCard, RecoveryDialog } from './components/RecoveryPrompt'
 import { applyStructureStep, createStructureStep, estimateBytes } from './lib/structure-history'
 import type { StructureStep } from './lib/structure-history'
-import { applySelectionStructureCommand, cellShiftOperation, createSheetCopy, insertSheetCopy, planCellBlockTransfer, removeSheetScopedNames, rewriteWorkbookFormulaText, shiftCells, transferCellBlock } from './lib/sheet-operations'
+import { applySelectionStructureCommand, cellShiftOperation, createSheetCopy, insertSheetCopy, moveSheetScopedNames, planCellBlockTransfer, removeSheetScopedNames, rewriteWorkbookFormulaText, shiftCells, transferCellBlock } from './lib/sheet-operations'
 import type { SelectionStructureCommand } from './lib/sheet-operations'
 import type {
   CellBorder,
@@ -6155,8 +6155,9 @@ export default function App() {
     if (sheetProtection(current.sheets.find((sheet) => sheet.id === current.activeSheetId))) { setToast(PROTECTED_MESSAGE); return }
     const bounds = selectionBounds(selection)
     try {
-      const result = shiftCells(current, current.activeSheetId, bounds, direction)
-      const { workbook: next, step } = createStructureStep(current, result, current.activeSheetId, cellShiftOperation(bounds, direction))
+      const operation = cellShiftOperation(bounds, direction)
+      const result = transformWorkbookChartsForStructure(shiftCells(current, current.activeSheetId, bounds, direction), current.activeSheetId, operation)
+      const { workbook: next, step } = createStructureStep(current, result, current.activeSheetId, operation)
       pushHistory({ patches: [], inversePatches: [], structure: step, sheetId: current.activeSheetId, selectionBefore: selection })
       workbookRef.current = next
       setWorkbook(next)
@@ -6755,7 +6756,8 @@ export default function App() {
         const cell = activeSheet.cells[address]
         cells.push(structuredClone(cell || {}) as CellData)
         calculated.push(cell?.formula && calcEngine ? calcEngine.getValue(activeSheet.id, address) : undefined)
-        if (hasValidations) rules.push(findValidation(activeSheet.dataValidations, row, col)?.validation as Record<string, unknown> | undefined)
+        const rule = hasValidations ? findValidation(activeSheet.dataValidations, row, col) : null
+        if (hasValidations) rules.push(rule ? shiftValidation(rule.validation, row - rule.anchor.row, col - rule.anchor.col) as unknown as Record<string, unknown> : undefined)
       }
       matrix.push(cells)
       values.push(calculated)
@@ -6898,7 +6900,7 @@ export default function App() {
         sourceOrigin = { row: bounds.top, col: bounds.left }
         merges = clip.merges
         columnWidths = clip.columnWidths
-        validations = clip.validations
+        validations = clip.validations?.map((rules, index) => rules.map((rule) => rule && shiftValidation(rule, bounds.top + index - rows[index], bounds.left - clip!.origin.col)))
         sourceSheetName = clip.sheetName
       } else if (clip) {
         sourceCells = clip.cells
@@ -7933,6 +7935,7 @@ export default function App() {
     mutateWorkbook((next) => {
       const [moved] = next.sheets.splice(from, 1)
       next.sheets.splice(to, 0, moved)
+      moveSheetScopedNames(next, from, to)
     })
   }, [mutateWorkbook])
 

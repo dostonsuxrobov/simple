@@ -131,7 +131,7 @@ export interface PasteSpecialSource {
   merges?: readonly string[]
   /** Per source column, in whatever unit the caller uses for widths. */
   columnWidths?: ReadonlyArray<number | undefined>
-  /** Per source cell validation rule (undefined = none). Omit when unknown (external sources). */
+  /** Per source cell validation rule as that cell states it (undefined = none). Omit when unknown (external sources). */
   validations?: ReadonlyArray<ReadonlyArray<PasteSpecialValidation | undefined> | undefined>
 }
 
@@ -365,6 +365,13 @@ export function applyPasteSpecial(input: PasteSpecialInput): PasteSpecialResult 
   const linkPrefix = source.sheetName && source.sheetName !== input.destinationSheetName ? `${quoteSheetName(source.sheetName)}!` : ''
   const writesCells = paste !== 'validation' && paste !== 'columnWidths'
   const writesValidation = !options.pasteLink && (paste === 'all' || paste === 'allExceptBorders' || paste === 'validation') && Boolean(source.validations)
+  // Rules are compared as this cell would state them, then restated for the first cell they land on.
+  const RULE_CELL = { row: Math.floor(limits.rows / 2), col: Math.floor(limits.cols / 2) }
+  const restate = (validation: PasteSpecialValidation, rowDelta: number, colDelta: number): PasteSpecialValidation => (
+    Array.isArray(validation.formulae)
+      ? { ...validation, formulae: validation.formulae.map((formula) => (typeof formula === 'string' ? shift(formula, rowDelta, colDelta) : formula)) }
+      : validation
+  )
   const validationCells = new Map<string, { validation: PasteSpecialValidation | null; cells: Array<[number, number]> }>()
 
   const moveFormula = (formula: string, sourceRow: number, sourceCol: number, destRow: number, destCol: number) => {
@@ -402,7 +409,8 @@ export function applyPasteSpecial(input: PasteSpecialInput): PasteSpecialResult 
           if (skipBlanks && isBlank(sourceCell)) continue
 
           if (writesValidation) {
-            const validation = source.validations?.[sourceRow]?.[sourceCol] ?? null
+            const rule = source.validations?.[sourceRow]?.[sourceCol]
+            const validation = rule ? restate(rule, RULE_CELL.row - source.origin.row - sourceRow, RULE_CELL.col - source.origin.col - sourceCol) : null
             const key = validation ? JSON.stringify(validation) : 'null'
             const group = validationCells.get(key) ?? { validation, cells: [] }
             group.cells.push([destRow, destCol])
@@ -490,7 +498,7 @@ export function applyPasteSpecial(input: PasteSpecialInput): PasteSpecialResult 
   if (writesValidation && validationCells.size) {
     const validations: PasteSpecialValidationChange[] = []
     validationCells.forEach(({ validation, cells }) => {
-      for (const rect of rectanglesFromCells(cells)) validations.push({ range: boundsToRange(rect), validation: validation ? clone(validation) : null })
+      for (const rect of rectanglesFromCells(cells)) validations.push({ range: boundsToRange(rect), validation: validation ? clone(restate(validation, rect.top - RULE_CELL.row, rect.left - RULE_CELL.col)) : null })
     })
     validations.sort((a, b) => Number(a.validation !== null) - Number(b.validation !== null))
     result.validations = validations

@@ -6727,11 +6727,11 @@ export function hasFormulaFunction(name: string): boolean {
 
 function hasReferenceBoundaryBefore(source: string, position: number): boolean {
   if (position === 0) return true;
-  return !/[A-Za-z0-9_.$]/.test(source[position - 1]);
+  return !/[A-Za-z0-9_.$À-￿]/.test(source[position - 1]);
 }
 
 function hasReferenceBoundaryAfter(source: string, position: number): boolean {
-  return !/[A-Za-z0-9_.]/.test(source[position] ?? "");
+  return !/[A-Za-z0-9_.À-￿]/.test(source[position] ?? "");
 }
 
 function shiftedReference(
@@ -6786,7 +6786,7 @@ function wholeRangeShift(
   rowDelta: number,
   columnDelta: number,
 ): { length: number; text: string } | null {
-  const columnRange = /^(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})(?![A-Za-z0-9_.$])/.exec(source);
+  const columnRange = /^(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})(?![A-Za-z0-9_.$!À-￿])/.exec(source);
   if (columnRange) {
     const first = shiftedColumnPart(columnRange[1], columnRange[2], columnDelta);
     const second = shiftedColumnPart(columnRange[3], columnRange[4], columnDelta);

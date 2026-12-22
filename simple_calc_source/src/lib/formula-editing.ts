@@ -439,6 +439,8 @@ export interface ReferenceMove {
   colDelta: number
   /** Sheet the block moved to (defaults to the source sheet). */
   destinationSheet?: string
+  /** Leave relative references alone: in a rule for many cells they stand for each cell's own. */
+  absoluteOnly?: boolean
 }
 
 function movedCell(text: string, rowDelta: number, colDelta: number) {
@@ -472,6 +474,7 @@ export function moveReferencesInFormula(formula: string, move: ReferenceMove): s
     if (reference.bottom - reference.top >= 1_048_575 || reference.right - reference.left >= 16_383) continue
     const bang = reference.text.lastIndexOf('!')
     const body = reference.text.slice(bang + 1).replace(/#$/, '')
+    if (move.absoluteOnly && !body.split(':').every((part) => /^\$[A-Za-z]+\$\d+$/.test(part))) continue
     const spill = reference.text.endsWith('#') ? '#' : ''
     const moved = body.split(':').map((part) => movedCell(part, move.rowDelta, move.colDelta)).join(':')
     let prefix = bang >= 0 ? reference.text.slice(0, bang + 1) : ''

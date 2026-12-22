@@ -1007,7 +1007,11 @@ export function shiftChartRef(ref: string | undefined, targetSheet: string, oper
     if (!sameSheet(area.sheet, targetSheet)) { rebuilt.push(formatChartRef(area.sheet, area)); continue }
     const isRow = operation.axis === 'row'
     const whole = isRow ? area.top === 0 && area.bottom === MAX_ROWS - 1 : area.left === 0 && area.right === MAX_COLS - 1
-    if (whole) { rebuilt.push(formatChartRef(area.sheet, area)); continue }
+    // Shifted cells (Insert/Delete cells) take a range along only when they span all of it.
+    const beside = operation.span && (isRow
+      ? area.left < operation.span.start || area.right > operation.span.end
+      : area.top < operation.span.start || area.bottom > operation.span.end)
+    if (whole || beside) { rebuilt.push(formatChartRef(area.sheet, area)); continue }
     const shifted = isRow ? shiftInterval(area.top, area.bottom, operation) : shiftInterval(area.left, area.right, operation)
     if (!shifted) return `${quoteSheetName(area.sheet || targetSheet)}!#REF!`
     const next = isRow ? { ...area, top: shifted[0], bottom: Math.min(MAX_ROWS - 1, shifted[1]) } : { ...area, left: shifted[0], right: Math.min(MAX_COLS - 1, shifted[1]) }
@@ -1055,7 +1059,7 @@ export function transformChartsForStructureChange(charts: SheetChart[] | undefin
   if (!charts?.length) return charts
   return charts.map((chart) => {
     let next: SheetChart = chart
-    if (sameSheet(chartSheetName, targetSheetName) && chart.anchor && chart.anchor.editAs !== 'absolute') {
+    if (!operation.span && sameSheet(chartSheetName, targetSheetName) && chart.anchor && chart.anchor.editAs !== 'absolute') {
       next = { ...next, anchor: transformAnchorForStructure(chart.anchor, operation) }
     }
     const shift = (ref: string | undefined) => shiftChartRef(ref, targetSheetName, operation, chartSheetName)
