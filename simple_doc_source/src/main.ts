@@ -26,7 +26,7 @@ import {
   type ReviewSummary,
 } from "./ui-guards.js";
 import { carryPackageParts, prepareDocxForEditor } from "./docx-package.ts";
-import { normalizeDocumentImages, renderEditedPictures } from "./exporters/images.js";
+import { hasCroppedPictures, normalizeDocumentImages, renderEditedPictures } from "./exporters/images.js";
 import { importDocument, type ImportFormat } from "./importers/index.ts";
 import { imageNaturalSize, sniffImageType } from "./importers/images.ts";
 import {
@@ -1572,22 +1572,47 @@ async function documentForPdf(model: WordDocument): Promise<{ document?: WordDoc
 }
 
 async function currentPdf(): Promise<PdfResult> {
-  if (sourceLayout && matchesDocumentSnapshot(sourceLayout)) return { data: await sourceLayout.pdf, warnings: [] };
   if (cachedDocumentPdf && matchesDocumentSnapshot(cachedDocumentPdf)) return cachedDocumentPdf;
   if (!handle) throw new Error("Open a document first.");
   const exportRevision = revision;
   const exportModel = handle.getDocument();
-  const prepared = await documentForPdf(exportModel);
+  // The Office rendering can carry the parts of a cropped picture the page does not show.
+  const cropped = hasCroppedPictures(exportModel);
+  const officePages = Boolean(sourceLayout && matchesDocumentSnapshot(sourceLayout));
+  if (officePages && !cropped) return { data: await sourceLayout!.pdf, warnings: [] };
+  const cut = cropped ? await cropPictures(exportModel) : null;
+  const prepared = await documentForPdf(cut?.document ?? exportModel).catch((error) => {
+    cut?.release();
+    throw error;
+  });
   try {
     // The patched engine takes the document to export (scripts/wordcanvas-patch.md).
     const engine = handle as unknown as { exportPdf(document?: WordDocument): Promise<Blob> };
-    const data = new Uint8Array(await (await engine.exportPdf(prepared.document)).arrayBuffer());
-    const result = { data, warnings: prepared.warnings };
+    const data = new Uint8Array(await (await engine.exportPdf(prepared.document ?? cut?.document)).arrayBuffer());
+    const warnings = [...(cut?.warnings ?? []), ...prepared.warnings];
+    if (officePages) warnings.push("The pages come from the editor instead of Page view, so that the hidden parts of cropped pictures stay out of the file.");
+    const result = { data, warnings };
     if (revision === exportRevision && handle.getDocument() === exportModel) cachedDocumentPdf = { ...documentSnapshot(), ...result };
     return result;
   } finally {
     prepared.release();
+    cut?.release();
   }
+}
+
+/** A copy whose cropped pictures hold only the visible part. */
+async function cropPictures(model: WordDocument) {
+  const urls: string[] = [];
+  const result = await renderEditedPictures(model, {
+    rotate: false,
+    resolve: async (source) => (await fetch(source)).blob(),
+    register: (bytes, type) => {
+      const url = URL.createObjectURL(new Blob([toArrayBuffer(bytes)], { type }));
+      urls.push(url);
+      return url;
+    },
+  });
+  return { document: result.document, warnings: result.warnings, release: () => urls.forEach((url) => URL.revokeObjectURL(url)) };
 }
 
 function resetOriginalLayout() {
@@ -1711,11 +1736,18 @@ async function exportDocument(format: DocumentExportFormat) {
   }
   saving = true;
   setTitle();
+  const exportedRevision = revision;
+  const exportedModel = handle.getDocument();
+  const exportedReview = currentReviewKey();
+  let freshExport = false;
+  let failedToCarry = false;
   try {
     let data: Uint8Array;
     const warnings: string[] = [];
     if (format === "docx") {
       data = await currentDocxBytes();
+      freshExport = data !== originalDocument?.data;
+      failedToCarry = freshExport && carryFailed;
     } else if (format === "pdf") {
       const pdf = await currentPdf();
       data = pdf.data;
@@ -1735,6 +1767,25 @@ async function exportDocument(format: DocumentExportFormat) {
     const result = await window.simpleDocs.saveExport({ data, name: documentName, format }) as SaveResult | null;
     if (result) {
       warnings.push(...(result.warnings ?? []));
+      if (failedToCarry) warnings.push("The document properties and custom data of the opened file could not be copied into it");
+      // The export replaced the opened file, so from here it is the saved document.
+      if (result.sourceHash && result.path === currentPath) {
+        packageSource = data;
+        currentSourceHash = result.sourceHash;
+        // As with Save: the original bytes (nothing edited) still carry the content warning.
+        if (freshExport) {
+          resetFidelity();
+          documentNotice.fidelity = "";
+          refreshDocumentNotice();
+        }
+        savedState = { model: exportedModel, review: exportedReview };
+        contentCleanModel = null;
+        reviewNotSaved = left.total ? left : null;
+        originalDocument = { revision: exportedRevision, model: exportedModel, review: exportedReview, data, sourceData: result.sourceData };
+        dirty = hasUnsavedChanges();
+        if (!dirty) await forgetAllRecoveries();
+        warnings.push(`“${fileName(result.path)}” is the file you have open, so it is saved too${dirty ? "; newer changes remain unsaved" : ""}`);
+      }
       const notes = [left.total ? `It doesn't include ${describeReviewItems(left)}.` : "", ...warnings.map((warning) => sentence(String(warning)))].filter(Boolean);
       notify([`${EXPORT_LABELS[format]} exported.`, ...notes].join(" "));
     }

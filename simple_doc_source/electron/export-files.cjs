@@ -1,5 +1,9 @@
 'use strict'
 
+const crypto = require('node:crypto')
+const path = require('node:path')
+const { sameFilePath } = require('./document-paths.cjs')
+
 const ODT_MIME_TYPE = 'application/vnd.oasis.opendocument.text'
 
 const EXPORT_FORMATS = Object.freeze({
@@ -87,4 +91,15 @@ function validateExportContent(format, value) {
   return bytes
 }
 
-module.exports = { EXPORT_FORMATS, MAX_EXPORT_BYTES, ODT_MIME_TYPE, availableExportFormats, exportFormat, validateExportBytes, validateExportContent }
+/**
+ * What the window learns about a written export. When it replaced the opened file, the
+ * window goes on with it: without the new hash its next save would take the app's own
+ * file for one that another program changed.
+ */
+function exportedFile(target, openedPath, data, format) {
+  if (!sameFilePath(openedPath, target)) return { path: target, name: path.basename(target) }
+  const sourceHash = crypto.createHash('sha256').update(data).digest('hex')
+  return { path: openedPath, name: path.basename(target), sourceHash, ...(format === 'doc' ? { sourceData: new Uint8Array(data) } : {}) }
+}
+
+module.exports = { EXPORT_FORMATS, MAX_EXPORT_BYTES, ODT_MIME_TYPE, availableExportFormats, exportedFile, exportFormat, validateExportBytes, validateExportContent }

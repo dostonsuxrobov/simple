@@ -15,7 +15,10 @@ export function renderEditedPictures(document: Document, options: {
   resolve: (source: string) => Promise<Blob | ArrayBuffer | Uint8Array>;
   register: (bytes: Uint8Array, type: string) => Promise<string> | string;
   render?: PictureRenderer;
+  /** false leaves rotation to the writer. */
+  rotate?: boolean;
 }): Promise<{ document: Document; rendered: number; failed: number; warnings: string[] }>;
+export function hasCroppedPictures(document: Document): boolean;
 export function normalizeDocumentImages(document: Document, options: {
   resolve: (source: string) => Promise<Blob | ArrayBuffer | Uint8Array>;
   register: (bytes: Uint8Array, type: string) => Promise<string> | string;

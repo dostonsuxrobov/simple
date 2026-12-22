@@ -101,6 +101,28 @@ test('cropped and rotated pictures are drawn as the page shows them before an ex
   assert.match(result.warnings[0], /^2 cropped or rotated pictures could not be drawn/)
 })
 
+test('a PDF gets only the visible part of a cropped picture, and every other picture as it is', async () => {
+  const { hasCroppedPictures, renderEditedPictures } = await import('../src/exporters/images.js')
+  const image = (id, extra) => ({ kind: 'image', id, revision: 1, src: 'blob:png', widthPx: 200, heightPx: 100, align: 'left', ...extra })
+  const crop = { left: 0, top: 0.25, right: 0, bottom: 0 }
+  const blocks = [image('plain', {}), image('turned', { rotation: 30 }), image('cut', { crop, rotation: 30, altText: 'A cat' }), image('again', { crop })]
+  const document = { section: {}, blocks: [{ kind: 'table', rows: [{ cells: [{ blocks }] }] }] }
+  assert.equal(hasCroppedPictures(document), true)
+  assert.equal(hasCroppedPictures({ blocks: blocks.slice(0, 2) }), false)
+  const calls = []
+  const result = await renderEditedPictures(document, {
+    rotate: false,
+    resolve: async () => PNG,
+    register: () => 'blob:drawn',
+    render: async (bytes, type, edits) => { calls.push(edits); return { bytes, type } },
+  })
+  assert.deepEqual(calls, [{ crop, rotation: 0, aspect: 2 }], 'the same cut is drawn once')
+  const [plain, turned, cut, again] = result.document.blocks[0].rows[0].cells[0].blocks
+  assert.deepEqual([plain.src, turned.src, turned.rotation], ['blob:png', 'blob:png', 30])
+  assert.deepEqual([cut.src, cut.crop, cut.rotation, cut.widthPx, cut.heightPx, cut.altText], ['blob:drawn', undefined, 30, 200, 100, 'A cat'])
+  assert.equal(again.src, 'blob:drawn')
+})
+
 test('a failed Office page view never blocks printing or PDF export (doc-io-fidelity-6)', async () => {
   const { createLayoutPdfSource } = await import('../src/exporters/layout-pdf.js')
   const layoutPdf = new Uint8Array([1, 2, 3])

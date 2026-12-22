@@ -6,6 +6,9 @@
 
 export const PORTABLE_IMAGE_TYPES = Object.freeze(["image/png", "image/jpeg"]);
 const MAX_DIMENSION = 4096;
+// The largest canvas Chromium draws reliably, for pictures that are cut or turned.
+const MAX_CANVAS_SIDE = 16_384;
+const MAX_CANVAS_PIXELS = 100_000_000;
 const SVG_SCALE = 2;
 
 function ascii(bytes, start, end) {
@@ -101,29 +104,35 @@ export async function normalizeImageBytes(input, options = {}) {
  * Browser renderer for a cropped or turned picture: the pixels as the page shows
  * them. JPEG stays JPEG when no corner becomes transparent.
  */
-export async function browserPictureRenderer(bytes, type, { crop, rotation, aspect }) {
+export async function browserPictureRenderer(bytes, type, { crop: wanted, rotation, aspect }) {
+  const part = (side) => Math.min(0.999, Math.max(0, Number(wanted?.[side]) || 0));
+  const crop = { left: part("left"), top: part("top"), right: part("right"), bottom: part("bottom") };
   const blob = new Blob([bytes], { type });
   const bitmap = type === "image/svg+xml" ? await loadSvg(blob) : await createImageBitmap(blob);
   try {
-    const left = bitmap.width * (crop?.left || 0);
-    const top = bitmap.height * (crop?.top || 0);
-    const sourceWidth = Math.max(1, bitmap.width * (1 - (crop?.left || 0) - (crop?.right || 0)));
-    const sourceHeight = Math.max(1, bitmap.height * (1 - (crop?.top || 0) - (crop?.bottom || 0)));
+    const left = bitmap.width * crop.left;
+    const top = bitmap.height * crop.top;
+    const sourceWidth = Math.max(1, bitmap.width * (1 - crop.left - crop.right));
+    const sourceHeight = Math.max(1, bitmap.height * (1 - crop.top - crop.bottom));
     // The page may stretch the picture; turn it in its shown proportions.
-    const width = Math.max(sourceWidth, sourceHeight * aspect);
-    const height = width / aspect;
+    // A picture that is only cut keeps its own pixels, so nothing is resampled.
+    const width = rotation ? Math.max(sourceWidth, sourceHeight * aspect) : Math.max(1, Math.round(sourceWidth));
+    const height = rotation ? width / aspect : Math.max(1, Math.round(sourceHeight));
     const angle = (rotation || 0) * Math.PI / 180;
     const outer = { width: Math.abs(width * Math.cos(angle)) + Math.abs(height * Math.sin(angle)), height: Math.abs(width * Math.sin(angle)) + Math.abs(height * Math.cos(angle)) };
-    const size = fittedSize(outer.width, outer.height);
+    const scale = Math.min(1, MAX_CANVAS_SIDE / outer.width, MAX_CANVAS_SIDE / outer.height, Math.sqrt(MAX_CANVAS_PIXELS / (outer.width * outer.height)));
+    const size = { width: Math.max(1, Math.round(outer.width * scale)), height: Math.max(1, Math.round(outer.height * scale)) };
     const canvas = new OffscreenCanvas(size.width, size.height);
     const context = canvas.getContext("2d");
     context.imageSmoothingQuality = "high";
     context.scale(size.width / outer.width, size.height / outer.height);
     context.translate(outer.width / 2, outer.height / 2);
     context.rotate(angle);
-    context.drawImage(bitmap, left, top, sourceWidth, sourceHeight, -width / 2, -height / 2, width, height);
+    const from = rotation ? { x: left, y: top, width: sourceWidth, height: sourceHeight }
+      : { x: Math.min(bitmap.width - width, Math.max(0, Math.round(left))), y: Math.min(bitmap.height - height, Math.max(0, Math.round(top))), width, height };
+    context.drawImage(bitmap, from.x, from.y, from.width, from.height, -width / 2, -height / 2, width, height);
     const opaque = type === "image/jpeg" && Math.abs(Math.sin(2 * angle)) < 1e-6;
-    const encoded = await canvas.convertToBlob(opaque ? { type: "image/jpeg", quality: 0.92 } : { type: "image/png" });
+    const encoded = await canvas.convertToBlob(opaque ? { type: "image/jpeg", quality: 0.95 } : { type: "image/png" });
     return { bytes: new Uint8Array(await encoded.arrayBuffer()), type: encoded.type };
   } finally {
     bitmap.close?.();
@@ -132,28 +141,37 @@ export async function browserPictureRenderer(bytes, type, { crop, rotation, aspe
 
 /**
  * Copy a document model with cropped and turned pictures drawn as they look on
- * the page, for formats that hold neither property. Without this the export would
- * show the whole picture again, with the parts the user cut off.
+ * the page. Without this an export would show the whole picture again, or (PDF) carry
+ * the parts the user cut off inside the file. `rotate: false` leaves turned pictures to
+ * a writer that turns them itself. Pictures without a crop or rotation are not touched.
  */
-export async function renderEditedPictures(document, { resolve, register, render = browserPictureRenderer }) {
+export async function renderEditedPictures(document, { resolve, register, render = browserPictureRenderer, rotate = true }) {
   const copy = structuredClone(document);
   const result = { document: copy, rendered: 0, failed: 0, warnings: [] };
+  const drawings = new Map();
   async function visit(value) {
     if (!value || typeof value !== "object") return;
     const crop = value.crop && ["left", "top", "right", "bottom"].some((side) => Number(value.crop[side]) > 0) ? value.crop : null;
-    const rotation = ((Number(value.rotation) || 0) % 360 + 360) % 360;
+    const rotation = rotate ? ((Number(value.rotation) || 0) % 360 + 360) % 360 : 0;
     if (value.kind === "image" && typeof value.src === "string" && value.src && (crop || rotation)) {
       const width = Math.max(1, Number(value.widthPx) || 320);
       const height = Math.max(1, Number(value.heightPx) || 240);
+      const edits = { crop, rotation, aspect: width / height };
+      const key = JSON.stringify([value.src, edits]);
+      if (!drawings.has(key)) {
+        drawings.set(key, (async () => {
+          const { bytes, type } = await bytesFrom(await resolve(value.src));
+          const drawn = await render(bytes, sniffImageType(bytes) || type, edits);
+          return register(drawn.bytes, drawn.type);
+        })());
+      }
       try {
-        const { bytes, type } = await bytesFrom(await resolve(value.src));
-        const drawn = await render(bytes, sniffImageType(bytes) || type, { crop, rotation, aspect: width / height });
         const angle = rotation * Math.PI / 180;
-        value.src = await register(drawn.bytes, drawn.type);
+        value.src = await drawings.get(key);
         value.widthPx = Math.abs(width * Math.cos(angle)) + Math.abs(height * Math.sin(angle));
         value.heightPx = Math.abs(width * Math.sin(angle)) + Math.abs(height * Math.cos(angle));
         delete value.crop;
-        delete value.rotation;
+        if (rotate) delete value.rotation;
         delete value.mediaId;
         result.rendered += 1;
       } catch {
@@ -167,6 +185,13 @@ export async function renderEditedPictures(document, { resolve, register, render
   await visit(copy);
   if (result.failed) result.warnings.push(`${result.failed} cropped or rotated ${result.failed === 1 ? "picture" : "pictures"} could not be drawn; a cropped picture is left out and a rotated one is shown upright.`);
   return result;
+}
+
+/** Whether a document shows only a part of any of its pictures. */
+export function hasCroppedPictures(value) {
+  if (!value || typeof value !== "object") return false;
+  if (value.kind === "image" && value.crop && ["left", "top", "right", "bottom"].some((side) => Number(value.crop[side]) > 0)) return true;
+  return Object.values(value).some((child) => child && typeof child === "object" && hasCroppedPictures(child));
 }
 
 async function bytesFrom(resolved) {

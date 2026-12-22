@@ -18,17 +18,17 @@ A local LibreOffice converts legacy `.doc` files with tables, pictures and forma
 
 An unchanged document is saved byte for byte. After an edit the DOCX is written again from the editor's model:
 
-- Kept by the editor: text and formatting, styles, lists, tables with merged cells, pictures with cropping and rotation, footnotes and endnotes, headers and footers, links, bookmarks, equations.
+- Kept by the editor: text and formatting (including run shading and any highlight colour), styles, lists, tables with merged cells, pictures with cropping and rotation, footnotes and endnotes, headers and footers, links, bookmarks, equations.
 - Carried around it from the original file (`src/docx-package.ts`, `electron/docx-repair.cjs`): document properties, custom XML, note relationships and other parts the editor does not model. Moved text and nested wrappers are read as ordinary text first, so they stay.
 - Not kept: macros, comments of the original file, tracked changes (shown as accepted), charts, SmartArt, embedded objects and similar; some fields and content controls stay as plain text. The notice names each kind found in the file, and Save asks before it replaces the original.
 
-Before Simple replaces such an original it copies it beside the file as `name.before-simple-edit.docx` (then `-2`, `-3`; identical copies are kept once). The same happens when Save as or an export is pointed at the opened file. If the backup cannot be written, nothing is saved. A file that another program changed in the meantime is never overwritten by Save, saves of two windows run one after the other, and every write goes to a temporary file first, so a full disk or a read-only folder leaves the original intact.
+Before Simple replaces such an original it copies it beside the file as `name.before-simple-edit.docx` (then `-2`, `-3`; identical copies are kept once). The same happens when Save as or an export is pointed at the opened file; a Word export onto it counts as a save, so the next Save goes on from there. If the backup cannot be written, nothing is saved. A file that another program changed in the meantime is never overwritten by Save, saves of two windows run one after the other, and every write goes to a temporary file first, so a full disk or a read-only folder leaves the original intact.
 
 Unsaved work is copied to a local recovery folder 12 seconds after the last change (at the latest every minute). After a crash the start page lists it under **Recovered work** and opens it as a new copy. Work that is open in another window is not listed. The newest 50 copies are kept.
 
 ## Exports
 
-ODT and RTF keep paragraphs, lists, right-to-left text, table spans, shading, borders and repeated header rows, links, bookmarks, notes and page headers, and Simple reads all of these back. Cropped and rotated pictures are drawn as the page shows them, so cut-off parts do not reappear; only DOCX and PDF keep the whole picture inside the file. The message after an export names what the format could not hold: shapes, equations, text around pictures, tables inside table cells (RTF), pictures that could not be embedded, and comments. When an ODT or RTF file changes its page headers between sections, Simple uses those of the first section and says so.
+ODT and RTF keep paragraphs, lists, right-to-left text, table spans, shading, borders and repeated header rows, links, bookmarks, notes and page headers, and Simple reads all of these back. Cropped and rotated pictures are drawn as the page shows them, so cut-off parts do not reappear. PDF export and printing also embed only the visible part of a cropped picture; only DOCX keeps the whole picture inside the file. Picture descriptions are kept in DOCX, ODT, RTF, web page and Markdown files, but not in PDF, because the PDF writer makes untagged files. The message after an export names what the format could not hold: shapes, equations, text around pictures, tables inside table cells (RTF), pictures that could not be embedded, and comments. When an ODT or RTF file changes its page headers between sections, Simple uses those of the first section and says so.
 
 ## Editing
 

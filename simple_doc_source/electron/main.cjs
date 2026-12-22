@@ -9,7 +9,7 @@ const {
   documentOpenKind, isOpenableDocumentPath, validateDocxBytes, wordPackageInfo,
 } = require('./docx-files.cjs')
 const { needsOfficeLayout } = require('./document-layout.cjs')
-const { availableExportFormats, exportFormat, validateExportContent } = require('./export-files.cjs')
+const { availableExportFormats, exportedFile, exportFormat, validateExportContent } = require('./export-files.cjs')
 const { isStalePrintDirectory, loadPdfForPrinting, printWebContentsSilently, PRINT_DIRECTORY_PREFIX } = require('./print-host.cjs')
 const { defaultPrinterName, printerSummaries } = require('./printers.cjs')
 const { createFontCatalog } = require('./document-fonts.cjs')
@@ -571,7 +571,7 @@ function registerIpc() {
       if (input.path && input.expectedHash && sameFilePath(input.path, target)) {
         const existing = await fs.readFile(target).catch(() => null)
         changedOutside = !existing || sha256(existing) !== input.expectedHash
-        if (changedOutside && !input.forceDialog) throw new Error('This file changed outside Simple. Use Save as to keep both versions.')
+        if (changedOutside && !input.forceDialog) throw new Error('This file was changed by another program or another window after you opened it. Use Save as to keep both versions.')
       }
       // A save dialog can point at the opened file too, so the target decides, not the command.
       if (changedOutside || (input.protectOriginal && [input.path, openPath, sourcePath].some((filePath) => sameFilePath(filePath, target)))) {
@@ -651,7 +651,7 @@ function registerIpc() {
       }
       await atomicWrite(target, data)
     })
-    return { path: target, name: path.basename(target), ...(warnings.length ? { warnings } : {}) }
+    return { ...exportedFile(target, context.path, data, definition.id), ...(warnings.length ? { warnings } : {}) }
   })
   ipcMain.handle('file:compose-print-pdf', (_event, input) => printLayout().composePrintPdf(input))
   ipcMain.handle('print:list-printers', async (event) => {

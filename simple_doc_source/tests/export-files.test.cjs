@@ -1,7 +1,9 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
+const crypto = require('node:crypto')
+const path = require('node:path')
 const JSZip = require('jszip')
-const { EXPORT_FORMATS, MAX_EXPORT_BYTES, ODT_MIME_TYPE, availableExportFormats, exportFormat, validateExportBytes, validateExportContent } = require('../electron/export-files.cjs')
+const { EXPORT_FORMATS, MAX_EXPORT_BYTES, ODT_MIME_TYPE, availableExportFormats, exportedFile, exportFormat, validateExportBytes, validateExportContent } = require('../electron/export-files.cjs')
 
 test('export format allowlist covers the document conversion menu', () => {
   assert.deepEqual(Object.keys(EXPORT_FORMATS), ['docx', 'pdf', 'html', 'md', 'txt', 'odt', 'rtf', 'doc'])
@@ -13,6 +15,16 @@ test('export format allowlist covers the document conversion menu', () => {
   assert.throws(() => exportFormat('exe'), /not supported/)
   assert.throws(() => exportFormat('../pdf'), /not supported/)
   assert.throws(() => exportFormat('constructor'), /not supported/)
+})
+
+test('an export onto the opened file tells the window what it now contains', () => {
+  const opened = path.join(__dirname, 'Letter.docx')
+  const data = Buffer.from('new content')
+  const own = exportedFile(path.join(__dirname, '.', 'Letter.docx'), opened, data, 'docx')
+  assert.deepEqual(own, { path: opened, name: 'Letter.docx', sourceHash: crypto.createHash('sha256').update(data).digest('hex') })
+  const other = path.join(__dirname, 'Letter.pdf')
+  assert.deepEqual(exportedFile(other, opened, data, 'pdf'), { path: other, name: 'Letter.pdf' })
+  assert.deepEqual(exportedFile(other, null, data, 'pdf'), { path: other, name: 'Letter.pdf' })
 })
 
 test('.doc export is offered only when a local Office engine exists (DOC-SIE-24)', () => {
