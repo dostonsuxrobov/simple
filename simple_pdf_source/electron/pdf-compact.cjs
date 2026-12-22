@@ -635,8 +635,17 @@ function copyPagesRemapped(destDoc, srcDoc, indices) {
   return { pages, excludedRefs }
 }
 
+/** Drop annotations (already taken off their pages) with their form fields and every reference to them. */
+function removeAnnotationsAndFields(pdfDoc, removedAnnotations) {
+  if (!removedAnnotations.size) return compactUnreachable(pdfDoc)
+  pruneFormFields(pdfDoc, removedAnnotations)
+  pruneStructureTree(pdfDoc, new Set(), removedAnnotations)
+  return scrubAndCompact(pdfDoc, removedAnnotations, { compact: true })
+}
+
 module.exports = {
   compactUnreachable,
+  removeAnnotationsAndFields,
   copyPagesRemapped,
   detachRemovedPages,
   pageLeaves,

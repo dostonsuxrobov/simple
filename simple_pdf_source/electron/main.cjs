@@ -55,6 +55,8 @@ const { applyFormValues, verifyFormValues } = require('./form-fill.cjs')
 const { createTextBackgroundCache, DOCUMENT_NEEDED } = require('./text-background-cache.cjs')
 const { changedOnDisk, createWindowDocuments } = require('./window-documents.cjs')
 const { createDragTemp, sweepStale } = require('./drag-temp.cjs')
+const { addOverlayAnnotation, applyCommentChange, parseRef } = require('./annotations.cjs')
+const { addHeaderFooter, addWatermark, changeLink, cropPages, removeMarks } = require('./page-marks.cjs')
 
 // Text that cannot fit its box is reduced down to this size before it is
 // allowed to run past the box (it is never dropped).
@@ -340,6 +342,17 @@ async function reorderDocument(pdfDoc, order) {
   return pdfDoc
 }
 
+/** Text drawing for page marks, with fallback fonts for any script. */
+function markHelpers(pdfDoc) {
+  const fonts = new FontLibrary(pdfDoc)
+  const cache = new Map()
+  return {
+    fontFor: async (text) => fonts.runsFor(await getPdfFont(pdfDoc, 'Arial', cache, {}), text, {}),
+    drawLine: drawStyledTextLine,
+    widthOf: (font, text, size) => textWidthAtSize(font, text, size, 0, 1),
+  }
+}
+
 async function applyMutation(data, operation) {
   let pdfDoc = await loadPdf(data)
   switch (operation.type) {
@@ -394,6 +407,36 @@ async function applyMutation(data, operation) {
       }
       page.setCropBox(x, y, width, height)
       break
+    }
+    case 'crop-pages': {
+      cropPages(pdfDoc, operation)
+      break
+    }
+    case 'comment': {
+      applyCommentChange(pdfDoc, operation)
+      break
+    }
+    case 'link': {
+      changeLink(pdfDoc, { ...operation, ref: parseRef(operation.ref) })
+      break
+    }
+    case 'header-footer': {
+      await addHeaderFooter(pdfDoc, operation, markHelpers(pdfDoc))
+      break
+    }
+    case 'watermark': {
+      await addWatermark(pdfDoc, operation, markHelpers(pdfDoc))
+      break
+    }
+    case 'remove-marks': {
+      if (!removeMarks(pdfDoc, operation.kind)) throw new Error(operation.kind === 'watermark' ? 'This PDF has no watermark added by Simple.' : 'This PDF has no header or footer added by Simple.')
+      break
+    }
+    case 'redact':
+      return require('./document-tools.cjs').redact(toBytes(data), operation.areas, { drawings: operation.drawings })
+    case 'remove-hidden': {
+      await require('./document-tools.cjs').removeHiddenInformation(pdfDoc)
+      return pdfDoc.save({ useObjectStreams: true, updateFieldAppearances: false })
     }
     case 'blank': {
       const width = Number(operation.width) || 595.28
@@ -675,6 +718,10 @@ function overlayDescription(overlay) {
   if (overlay.type === 'text') return overlay.originalText ? 'Edited text' : 'Added text'
   if (overlay.type === 'object') return overlay.kind === 'image' ? 'An image' : 'An object'
   if (overlay.type === 'ink') return 'A drawing'
+  if (overlay.type === 'note') return 'A note'
+  if (overlay.type === 'stamp') return 'A stamp'
+  if (overlay.type === 'measure') return 'A measurement'
+  if (overlay.type === 'redact') return 'A redaction mark'
   return 'A mark-up'
 }
 
@@ -789,7 +836,7 @@ function scanRemovalTargets(overlay, run) {
 async function flattenOverlaysDetailed(data, overlays = [], formValues = {}, documentEdits = {}) {
   const { layoutText, resolveTextFit } = await import('./text-layout.mjs')
   const {
-    BlendMode, LineCapStyle, concatTransformationMatrix, popGraphicsState, pushGraphicsState, rgb,
+    concatTransformationMatrix, popGraphicsState, pushGraphicsState, rgb,
   } = getPdfLib()
   const warnings = []
   const failures = []
@@ -943,86 +990,12 @@ async function flattenOverlaysDetailed(data, overlays = [], formValues = {}, doc
   }
 
   async function drawOverlay(page, overlay) {
-    if (overlay.type === 'ink') {
-      const points = Array.isArray(overlay.points)
-        ? overlay.points.filter((point) => point && Number.isFinite(point.x) && Number.isFinite(point.y))
-        : []
-      const [r, g, b] = parseColor(overlay.color, [0.86, 0.15, 0.15])
-      for (let index = 1; index < points.length; index += 1) {
-        page.drawLine({
-          start: points[index - 1],
-          end: points[index],
-          thickness: Math.max(0.5, Math.min(12, Number(overlay.thickness) || 1.8)),
-          color: rgb(r, g, b),
-          opacity: Number.isFinite(overlay.opacity) ? overlay.opacity : 0.95,
-          lineCap: LineCapStyle.Round,
-        })
-      }
-      return
-    }
+    // Markup is written as annotations, which other readers can list and change.
+    if (addOverlayAnnotation(page, overlay)) return
 
     const rect = overlay.rect || {}
     const values = [rect.x, rect.y, rect.width, rect.height]
     if (!values.every(Number.isFinite)) return
-
-    if (overlay.type === 'highlight') {
-      const [r, g, b] = parseColor(overlay.color)
-      page.drawRectangle({
-        x: rect.x,
-        y: rect.y,
-        width: rect.width,
-        height: rect.height,
-        color: rgb(r, g, b),
-        opacity: Number.isFinite(overlay.opacity) ? overlay.opacity : 0.34,
-        blendMode: BlendMode.Multiply,
-        borderWidth: 0,
-      })
-    }
-
-    if (overlay.type === 'markup') {
-      const [r, g, b] = parseColor(overlay.color, [0.86, 0.15, 0.15])
-      const thickness = Math.max(0.5, Math.min(12, Number(overlay.thickness) || 1.35))
-      const opacity = Number.isFinite(overlay.opacity) ? overlay.opacity : 0.95
-      if (overlay.style === 'rectangle') {
-        page.drawRectangle({
-          x: rect.x,
-          y: rect.y,
-          width: rect.width,
-          height: rect.height,
-          borderColor: rgb(r, g, b),
-          borderWidth: thickness,
-          borderOpacity: opacity,
-          opacity: 0,
-        })
-      } else {
-        // The rect is stored in unrotated PDF space; the line must still sit
-        // under (or through) the text as it read on the rotated screen.
-        const displayRotation = (((Number(overlay.displayRotation) || 0) % 360) + 360) % 360
-        if (displayRotation === 90 || displayRotation === 270) {
-          const inset = overlay.style === 'strikeout' ? rect.width * 0.48 : Math.max(0.8, rect.width * 0.04)
-          const x = displayRotation === 90 ? rect.x + rect.width - inset : rect.x + inset
-          page.drawLine({
-            start: { x, y: rect.y },
-            end: { x, y: rect.y + rect.height },
-            thickness,
-            color: rgb(r, g, b),
-            opacity,
-            lineCap: LineCapStyle.Round,
-          })
-        } else {
-          const inset = overlay.style === 'strikeout' ? rect.height * 0.48 : Math.max(0.8, rect.height * 0.04)
-          const y = displayRotation === 180 ? rect.y + rect.height - inset : rect.y + inset
-          page.drawLine({
-            start: { x: rect.x, y },
-            end: { x: rect.x + rect.width, y },
-            thickness,
-            color: rgb(r, g, b),
-            opacity,
-            lineCap: LineCapStyle.Round,
-          })
-        }
-      }
-    }
 
     if (overlay.type === 'text') {
       const family = String(overlay.fontFamily || 'Segoe UI').toLowerCase()
@@ -1771,6 +1744,57 @@ function registerIpc() {
     if (result.canceled || !result.filePath) return null
     await atomicWrite(result.filePath, await exportedPages(data, indices, suggestedName))
     return result.filePath
+  })
+
+  // Copies with a password, or made smaller, are written beside the original;
+  // the open document stays as it is.
+  ipcMain.handle('pdf:save-protected', async (event, data, suggestedName, options = {}) => {
+    const output = await require('./document-tools.cjs').protect(toBytes(data), options)
+    const result = await showSaveDialogFor(event, {
+      title: 'Save a protected copy',
+      defaultPath: `${safeBaseName(suggestedName || 'Document')}.pdf`,
+      filters: [{ name: 'PDF file', extensions: ['pdf'] }],
+    })
+    if (result.canceled || !result.filePath) return null
+    const target = withRequiredExtension(result.filePath, '.pdf')
+    await atomicWrite(target, output)
+    return target
+  })
+
+  ipcMain.handle('pdf:save-compressed', async (event, data, suggestedName, options = {}) => {
+    const bytes = toBytes(data)
+    const { data: output, report } = await require('./document-tools.cjs').compress(bytes, options)
+    if (report.after >= report.before) return { path: null, ...report }
+    const result = await showSaveDialogFor(event, {
+      title: 'Save a smaller copy',
+      defaultPath: `${safeBaseName(suggestedName || 'Document')}.pdf`,
+      filters: [{ name: 'PDF file', extensions: ['pdf'] }],
+    })
+    if (result.canceled || !result.filePath) return null
+    const target = withRequiredExtension(result.filePath, '.pdf')
+    await atomicWrite(target, output)
+    return { path: target, ...report }
+  })
+
+  ipcMain.handle('pdf:split', async (event, data, parts, suggestedName) => {
+    const list = (Array.isArray(parts) ? parts : []).filter((part) => Array.isArray(part?.indices) && part.indices.length)
+    if (list.length < 2) throw new Error('These settings leave the document in one piece.')
+    const result = await showOpenDialogFor(event, { title: 'Choose where to put the split files', properties: ['openDirectory', 'createDirectory'] })
+    if (result.canceled || !result.filePaths[0]) return null
+    const directory = await uniqueExportDirectory(result.filePaths[0], `${safeBaseName(suggestedName || 'Document')} split`)
+    const digits = String(list.length).length
+    for (const [index, part] of list.entries()) {
+      const name = `${String(index + 1).padStart(digits, '0')} ${safeBaseName(part.name || 'Part').slice(0, 80)}.pdf`
+      await atomicWrite(path.join(directory, name), await exportedPages(data, part.indices, name))
+    }
+    return { path: directory, count: list.length }
+  })
+
+  ipcMain.handle('pdf:pick-for-compare', async (event) => {
+    const result = await showOpenDialogFor(event, { title: 'Compare with', properties: ['openFile'], filters: [{ name: 'PDF file', extensions: ['pdf'] }] })
+    if (result.canceled || !result.filePaths[0]) return null
+    const bytes = await fs.readFile(result.filePaths[0])
+    return { name: path.basename(result.filePaths[0]), data: serializableBytes(readableCopy ? await readableCopy(bytes) : bytes) }
   })
 
   ipcMain.handle('pdf:start-page-drag', async (event, data, indices, suggestedName) => {
