@@ -632,7 +632,7 @@ test('ODT written by LibreOffice: styles, lists, tables with spans, notes, pictu
   assert.equal(text(find(doc.blocks, /^Line/)), 'Line\vbreak [Picture: Remote logo]')
   assert.match(result.warnings.join(' '), /could not be read/)
   assert.deepEqual(doc.section.header.map(text), ['ODT header'])
-  assert.deepEqual(doc.section.footer.map(text), ['Footer 1'])
+  assert.deepEqual(doc.section.footer.map(text), ['Footer {page}'])
   assert.deepEqual([doc.section.pageWidthPx, doc.section.pageHeightPx, doc.section.marginPx.left, doc.section.marginPx.top], [793.74, 1122.52, 94.49, 75.59])
   assertSelfContained(doc)
   const back = await engineRoundTrip(doc)

@@ -47,7 +47,7 @@ declare global {
     newWindow(): Promise<boolean>;
     saveDocx(input: { data: Uint8Array; path: string | null; name: string; forceDialog: boolean; format?: 'doc' | 'docx'; sourceData?: Uint8Array; expectedHash?: string; protectOriginal?: boolean }): Promise<SavedFile | null>;
     savePdf(input: { data: Uint8Array; name: string }): Promise<SavedFile | null>;
-    saveExport(input: { data: Uint8Array; name: string; format: "docx" | "pdf" | "html" | "md" | "txt" }): Promise<SavedFile | null>;
+    saveExport(input: { data: Uint8Array; name: string; format: "docx" | "pdf" | "odt" | "rtf" | "html" | "md" | "txt" }): Promise<SavedFile | null>;
     composePrintPdf(input: { data: Uint8Array; name: string; settings: PrintSettings }): Promise<PrintComposition>;
     listPrinters(): Promise<PrinterSummary[]>;
     printPdf(input: {

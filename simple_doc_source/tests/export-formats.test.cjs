@@ -214,6 +214,56 @@ async function complexDocumentCopy() {
   }
 }
 
+for (const format of ['odt', 'rtf']) {
+  test(`${format.toUpperCase()} written by Simple opens in Simple with its content and formatting`, async () => {
+    const { importOdt, importRtf } = await import('../src/importers/index.ts')
+    const source = fixture()
+    source.section = { ...source.section, pageWidthPx: 816, pageHeightPx: 1056, headerDistancePx: 48 }
+    // One section, one page setup: the importers read the first section's page.
+    source.blocks = source.blocks.filter((block) => !['gif', 'custom', 'end1'].includes(block.id))
+    const warnings = []
+    const write = format === 'odt' ? (await import('../src/exporters/odt.js')).documentToOdt : (await import('../src/exporters/rtf.js')).documentToRtfBytes
+    const result = await (format === 'odt' ? importOdt : importRtf)(await write(source, { title: 'Round trip', warnings }), {})
+    assert.deepEqual(result.warnings, [])
+    assert.match(warnings.join(' '), /1 shape or text box keeps only the text .* 1 equation is plain text/)
+    const doc = result.document
+    const text = (block) => block.runs.map((item) => item.text).join('')
+    const find = (value) => doc.blocks.find((block) => block.kind === 'paragraph' && text(block).includes(value))
+    const styled = (value) => find('Plain').runs.find((item) => item.text === value)?.style
+
+    assert.equal(find('Heading One').style.namedStyle, 'Heading1')
+    assert.equal(find('Heading One').runs[0].style.fontSizePx, 24)
+    assert.equal(styled('bold').bold, true)
+    assert.equal(styled('italic').italic, true)
+    assert.equal(styled('under').underline, true)
+    assert.equal(styled('strike').strikethrough, true)
+    assert.equal(styled('red').color, '#c00000')
+    assert.equal(styled('mark').highlightColor, '#ffff00')
+    assert.equal(styled('caps').caps, true)
+    assert.ok(text(find('Plain')).includes(' Привет 中文 😀 tab\there soft\vbreak {braces} back\\slash'))
+    assert.equal(find('Plain').style.align, 'justify')
+    assert.equal(find('مرحبا').style.direction, 'rtl')
+    assert.deepEqual(['BULLET_ONE', 'BULLET_NESTED', 'NUMBER_ONE', 'NUMBER_SUB', 'NUMBER_TWO'].map((value) => {
+      const { listId, level } = find(value).style.list
+      return [doc.lists[listId].levels[level].format, level]
+    }), [['bullet', 0], ['bullet', 1], ['decimal', 0], ['lowerLetter', 1], ['decimal', 0]])
+    assert.equal(find('Visit').runs.find((item) => item.text === 'the site').style.link, 'https://example.com/a%20b')
+    const table = doc.blocks.find((block) => block.kind === 'table')
+    assert.deepEqual(table.colFractions.map((value) => Math.round(value * 100)), [50, 25, 25])
+    assert.deepEqual(table.rows.map((row) => row.cells.map((cell) => [cell.colSpan ?? 1, cell.rowSpan ?? 1])), [[[2, 1], [1, 1]], [[1, 2], [1, 1], [1, 1]], [[1, 1], [1, 1]]])
+    assert.equal(table.rows[0].cells[0].shading, '#d9e2f3')
+    const picture = doc.blocks.find((block) => block.kind === 'image')
+    assert.deepEqual([picture.widthPx, picture.heightPx, picture.align], [120, 60, 'center'])
+    assert.ok(find('SHAPE_TEXT') && find('E=mc'), 'shape and equation text stay')
+    // Footnotes and endnotes both come back as footnotes.
+    assert.deepEqual(Object.values(doc.footnotes).map((note) => note.map(text).join('').trim()), ['FOOTNOTE_TEXT', 'ENDNOTE_TEXT'])
+    assert.deepEqual(doc.section.header.map(text), ['SECOND_HEADER'])
+    assert.deepEqual(doc.section.footer.map(text), ['Page {page} of {pages}'], 'page numbers stay live')
+    assert.deepEqual([doc.section.pageWidthPx, doc.section.pageHeightPx], [816, 1056])
+    for (const side of ['top', 'right', 'bottom', 'left']) assert.ok(Math.abs(doc.section.marginPx[side] - 96) < 0.1, `${side} margin ${doc.section.marginPx[side]}`)
+  })
+}
+
 test('RTF and ODT exports of a copy of Complex document.docx open as valid files', async (t) => {
   const sample = await complexDocumentCopy()
   if (!sample) { t.skip('Simple test examples/Complex document.docx is not available'); return }

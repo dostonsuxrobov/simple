@@ -65,6 +65,8 @@ class OdtReader {
   readonly notes: DomElement[] = [];
   private readonly pictures: Map<string, Uint8Array>;
   missingPictures = 0;
+  /** Reading the page header or footer. */
+  private inBand = false;
   firstMasterPage: string | null = null;
 
   constructor(pictures: Map<string, Uint8Array>) {
@@ -355,6 +357,10 @@ class OdtReader {
       case "text:s": return [{ type: "text", text: " ".repeat(Math.min(1000, Math.max(1, Number(node.attrs["text:c"] ?? 1)))), pre: true }];
       case "text:tab": return [{ type: "text", text: "\t", pre: true }];
       case "text:line-break": return [createElement("br")];
+      // Page fields stay live in the header and footer; the body keeps their last text.
+      case "text:page-number": case "text:page-count":
+        if (this.inBand) return [{ type: "text", text: node.name === "text:page-number" ? "{page}" : "{pages}" }];
+        return node.children.flatMap((child) => this.inline(child));
       case "text:soft-page-break": case "text:bookmark": case "text:bookmark-start": case "text:bookmark-end": case "text:reference-mark":
       case "text:reference-mark-start": case "text:reference-mark-end": case "office:annotation": case "office:annotation-end": case "text:change":
       case "text:change-start": case "text:change-end": case "text:alphabetical-index-mark": case "text:toc-mark": case "text:user-index-mark":
@@ -433,7 +439,9 @@ class OdtReader {
     const band = master ? childElements(master, `style:${kind}`)[0] : undefined;
     if (!band || band.attrs["style:display"] === "false") return null;
     const container = createElement("div", { "data-simple-band": kind });
+    this.inBand = true;
     this.convertChildren(band, container);
+    this.inBand = false;
     return textContent(band).trim() || findElements(band, (element) => element.name === "draw:frame", 1).length ? container : null;
   }
 
@@ -451,7 +459,19 @@ class OdtReader {
       const value = odfLengthPx(props.attrs[`fo:margin-${name}`] ?? props.attrs["fo:margin"]);
       return value !== null && value >= 0 && value < Math.min(width, height) / 2 ? Math.round(value * 100) / 100 : 96;
     };
-    return { pageWidthPx: Math.round(width * 100) / 100, pageHeightPx: Math.round(height * 100) / 100, marginPx: { top: margin("top"), right: margin("right"), bottom: margin("bottom"), left: margin("left") } };
+    const marginPx = { top: margin("top"), right: margin("right"), bottom: margin("bottom"), left: margin("left") };
+    const distances: { headerDistancePx?: number; footerDistancePx?: number } = {};
+    // ODF puts the header inside the page margin and the text below it; the editor
+    // measures the text margin and the header from the page edge.
+    for (const [kind, side, gap] of [["header", "top", "bottom"], ["footer", "bottom", "top"]] as const) {
+      const band = childElements(layout, `style:${kind}-style`)[0];
+      const style = band ? childElements(band, "style:header-footer-properties")[0] : undefined;
+      if (!style || !master || !childElements(master, `style:${kind}`).length) continue;
+      const bandHeight = Math.max(24, odfLengthPx(style.attrs["fo:min-height"] ?? style.attrs["svg:height"]) ?? 0) + (odfLengthPx(style.attrs[`fo:margin-${gap}`]) ?? 0);
+      distances[`${kind}DistancePx`] = marginPx[side];
+      marginPx[side] = Math.min(height / 2 - 24, Math.round((marginPx[side] + bandHeight) * 100) / 100);
+    }
+    return { pageWidthPx: Math.round(width * 100) / 100, pageHeightPx: Math.round(height * 100) / 100, marginPx, ...distances };
   }
 }
 

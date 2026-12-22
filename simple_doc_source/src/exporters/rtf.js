@@ -100,7 +100,7 @@ function createContext(document, options) {
   return {
     document,
     warnings: options.warnings || [],
-    counts: { images: 0, objects: 0 },
+    counts: { images: 0, objects: 0, shapes: 0, equations: 0 },
     lists: createListState(document),
     listIndex: new Map(),
     font(value) {
@@ -189,6 +189,7 @@ function runsRtf(paragraph, context, options = {}) {
     if (reference) {
       pieces.push({ raw: noteRtf(reference, run, context), link: null });
     } else if (run?.style?.equation) {
+      context.counts.equations += 1;
       const codes = characterCodes(run.style, context);
       pieces.push({ raw: `{${codes} ${rtfText(mathText(run.style.equation.root))}}`, link: safeLink(run.style.link) });
     } else {
@@ -402,10 +403,12 @@ function blockRtf(block, context, options = {}) {
     return tableRtf(block, context, options);
   }
   if (block.kind === "equation") {
+    context.counts.equations += 1;
     const equation = { kind: "paragraph", id: block.id, style: { align: block.align || "center" }, runs: [{ text: mathText(block.equation?.root) || "[Equation]", style: { italic: true, fontFamily: "Cambria Math" } }] };
     return paragraphRtf(equation, context, options);
   }
   if (block.kind === "shape") {
+    context.counts.shapes += 1;
     const blocks = block.text?.blocks?.length ? block.text.blocks : [{ kind: "paragraph", id: block.id, style: {}, runs: [{ text: "[Shape]", style: { italic: true } }] }];
     return blocks.map((child, index) => blockRtf(child, context, { ...options, cellEnd: options.cellEnd && index === blocks.length - 1 })).join("");
   }
@@ -480,6 +483,8 @@ export function documentToRtf(document, options = {}) {
   ].filter(Boolean).join("\n");
   if (context.counts.images) context.warnings.push(`${context.counts.images} ${context.counts.images === 1 ? "picture is" : "pictures are"} not PNG or JPEG and ${context.counts.images === 1 ? "is" : "are"} shown as a placeholder in the RTF file.`);
   if (context.counts.objects) context.warnings.push(`${context.counts.objects} ${context.counts.objects === 1 ? "object" : "objects"} that RTF cannot represent ${context.counts.objects === 1 ? "is" : "are"} shown as a placeholder.`);
+  if (context.counts.shapes) context.warnings.push(`${context.counts.shapes} ${context.counts.shapes === 1 ? "shape or text box keeps" : "shapes and text boxes keep"} only the text in the RTF file.`);
+  if (context.counts.equations) context.warnings.push(`${context.counts.equations} ${context.counts.equations === 1 ? "equation is" : "equations are"} plain text in the RTF file.`);
   return `${header}\n${body}}\n`;
 }
 

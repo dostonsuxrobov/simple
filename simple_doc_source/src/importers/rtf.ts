@@ -241,6 +241,8 @@ class RtfReader {
   private lastPnKey: string | null = null;
   private lastWasPn = false;
   private hasHeader = false;
+  /** Reading the page header or footer. */
+  private inBand = false;
   private hasFooter = false;
   counts = { unsupportedPictures: 0, nestedTables: 0 };
 
@@ -663,7 +665,10 @@ class RtfReader {
       case "margr": this.page.right = param ?? undefined; return;
       case "margt": this.page.top = param ?? undefined; return;
       case "margb": this.page.bottom = param ?? undefined; return;
-      case "chftn": case "chpgn": case "chdate": case "chtime": case "chatn": return;
+      case "chpgn":
+        if (this.inBand) this.pushInline(createElement("span", {}, [{ type: "text", text: "{page}" }], this.charCss(state)));
+        return;
+      case "chftn": case "chdate": case "chtime": case "chatn": return;
       default: {
         const special = SPECIAL_WORDS[word];
         if (special) this.emitText(special, state);
@@ -856,6 +861,12 @@ class RtfReader {
     const result = group.items.find((item): item is RtfGroup => item.t === "g" && fieldPart(item) === "fldrslt");
     const instructionText = instruction ? this.groupText({ t: "g", items: instruction.items }) : "";
     const hyperlink = /^\s*HYPERLINK\s+(?:\\[a-z]\s+(?:"[^"]*"\s+)?)*"?([^"\s]+)"?/i.exec(instructionText);
+    const page = this.inBand ? /^\s*(PAGE|NUMPAGES)\b/i.exec(instructionText) : null;
+    if (page) {
+      // Page fields stay live in the header and footer; the body keeps their last text.
+      this.pushInline(createElement("span", {}, [{ type: "text", text: page[1].toUpperCase() === "PAGE" ? "{page}" : "{pages}" }], this.charCss(parent)));
+      return;
+    }
     if (!result) return;
     const state = this.clone(parent);
     if (hyperlink && /^(?:https?|mailto|tel|ftp):/i.test(hyperlink[1])) state.link = hyperlink[1];
@@ -889,7 +900,9 @@ class RtfReader {
     this.sink = newSink();
     const state = this.clone(parent);
     state.para = defaultPara();
+    this.inBand = true;
     this.walkGroup({ t: "g", items: group.items.slice(1) }, state);
+    this.inBand = false;
     this.finishSink(state);
     const blocks = this.sink.blocks;
     this.sink = saved;

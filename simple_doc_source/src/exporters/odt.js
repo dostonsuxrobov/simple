@@ -99,7 +99,7 @@ function createContext(document, options) {
   const context = {
     document,
     warnings: options.warnings || [],
-    counts: { images: 0, objects: 0 },
+    counts: { images: 0, objects: 0, shapes: 0, equations: 0 },
     lists: createListState(document),
     textStyles: styleRegistry("T"),
     paragraphStyles: styleRegistry("P"),
@@ -185,6 +185,7 @@ function inlineXml(paragraph, context, options = {}) {
       // Notes inside notes are not allowed in ODF; keep the marker text instead.
       pieces.push(options.inNote ? { run, text } : { raw: noteXml(reference, context) });
     } else if (run?.style?.equation) {
+      context.counts.equations += 1;
       pieces.push({ run, text: mathText(run.style.equation.root) });
     } else {
       let start = 0;
@@ -339,9 +340,11 @@ function blockXml(block, context, options = {}) {
   if (block.kind === "image") return imageXml(block, context, options);
   if (block.kind === "table") return tableXml(block, context, options);
   if (block.kind === "equation") {
+    context.counts.equations += 1;
     return paragraphXml({ id: block.id, style: { align: block.align || "center" }, runs: [{ text: mathText(block.equation?.root) || "[Equation]", style: { italic: true, fontFamily: "Cambria Math" } }] }, context, options);
   }
   if (block.kind === "shape") {
+    context.counts.shapes += 1;
     const blocks = block.text?.blocks?.length ? block.text.blocks : [{ kind: "paragraph", id: block.id, style: {}, runs: [{ text: "[Shape]", style: { italic: true } }] }];
     return blocks.map((child) => blockXml(child, context, options)).join("");
   }
@@ -497,6 +500,8 @@ export function documentToOdtParts(document, options = {}) {
   const manifest = `<?xml version="1.0" encoding="UTF-8"?>\n<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3">${manifestEntries.join("")}</manifest:manifest>`;
   if (context.counts.images) context.warnings.push(`${context.counts.images} ${context.counts.images === 1 ? "picture" : "pictures"} could not be embedded and ${context.counts.images === 1 ? "is" : "are"} shown as a placeholder in the ODT file.`);
   if (context.counts.objects) context.warnings.push(`${context.counts.objects} ${context.counts.objects === 1 ? "object" : "objects"} that ODT cannot represent ${context.counts.objects === 1 ? "is" : "are"} shown as a placeholder.`);
+  if (context.counts.shapes) context.warnings.push(`${context.counts.shapes} ${context.counts.shapes === 1 ? "shape or text box keeps" : "shapes and text boxes keep"} only the text in the ODT file.`);
+  if (context.counts.equations) context.warnings.push(`${context.counts.equations} ${context.counts.equations === 1 ? "equation is" : "equations are"} plain text in the ODT file.`);
   return { "content.xml": content, "styles.xml": styles, "meta.xml": meta, "META-INF/manifest.xml": manifest, media: context.media };
 }
 

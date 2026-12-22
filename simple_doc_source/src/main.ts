@@ -151,6 +151,8 @@ document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
             <div class="menu-heading">Convert document to</div>
             <button role="menuitem" data-export-format="docx">${icons.file}<span><strong>Word document</strong><small>Editable .docx copy</small></span></button>
             <button role="menuitem" data-export-format="pdf">${icons.pdf}<span><strong>PDF document</strong><small>Fixed, printable page layout</small></span></button>
+            <button role="menuitem" data-export-format="odt">${icons.file}<span><strong>OpenDocument text</strong><small>.odt · shapes and equations become text</small></span></button>
+            <button role="menuitem" data-export-format="rtf">${icons.file}<span><strong>Rich Text</strong><small>.rtf · shapes and equations become text</small></span></button>
             <button role="menuitem" data-export-format="html">${icons.web}<span><strong>Web page</strong><small>Text, tables and embedded images</small></span></button>
             <button role="menuitem" data-export-format="md">${icons.markdown}<span><strong>Markdown</strong><small>Headings, lists and tables</small></span></button>
             <button role="menuitem" data-export-format="txt">${icons.text}<span><strong>Plain text</strong><small>Readable text without formatting</small></span></button>
@@ -160,7 +162,7 @@ document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
         <button class="action-button icon-only" id="print-button" title="Print (Ctrl+P)" aria-label="Print">${icons.print}</button>
         <button class="action-button icon-only" id="more-button" title="More document actions" aria-haspopup="menu" aria-expanded="false"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg></button>
         <div class="action-menu" id="action-menu" role="menu" hidden>
-          <button role="menuitem" id="export-menu-item">${icons.export}<span><strong>Export As…</strong><small>Word, PDF, web page, Markdown or text</small></span></button>
+          <button role="menuitem" id="export-menu-item">${icons.export}<span><strong>Export As…</strong><small>Word, PDF, OpenDocument, web page and more</small></span></button>
           <button role="menuitem" id="save-as-button">${icons.saveAs}<span><strong>Save as</strong><small>F12 or Ctrl+Shift+S</small></span></button>
           <button role="menuitem" id="author-button" title="The name shown on your comments and suggestions">${icons.person}<span><strong>Author name</strong><small id="author-name-label">Author</small></span></button>
         </div>
@@ -1495,7 +1497,7 @@ async function saveBeforeClose(): Promise<boolean> {
   return saveDocument(false);
 }
 
-type DocumentExportFormat = "docx" | "pdf" | StructuredDocumentExportFormat;
+type DocumentExportFormat = "docx" | "pdf" | "odt" | "rtf" | StructuredDocumentExportFormat;
 
 function documentSnapshot(): DocumentSnapshot {
   if (!handle) throw new Error("Open a document first.");
@@ -1616,7 +1618,24 @@ const EXPORT_LABELS: Record<DocumentExportFormat, string> = {
   html: "web page",
   md: "Markdown",
   txt: "plain text",
+  odt: "OpenDocument text",
+  rtf: "Rich Text",
 };
+
+/** ODT or RTF bytes, with pictures these formats cannot hold converted in a copy. */
+async function nativeExport(format: "odt" | "rtf", model: WordDocument): Promise<PdfResult> {
+  // Both writers are only needed here, so they load with the first such export.
+  const write = format === "odt" ? (await import("./exporters/odt.js")).documentToOdt : (await import("./exporters/rtf.js")).documentToRtfBytes;
+  const pictures = await documentForPdf(model);
+  try {
+    const document = await prepareDocumentForExport(pictures.document ?? model);
+    const warnings = [...pictures.warnings];
+    const data = await write(document, { title: documentName, warnings });
+    return { data: new Uint8Array(data), warnings };
+  } finally {
+    pictures.release();
+  }
+}
 
 async function exportDocument(format: DocumentExportFormat) {
   if (!handle || !documentOpen || saving || saveFlowActive) return;
@@ -1647,6 +1666,10 @@ async function exportDocument(format: DocumentExportFormat) {
       const pdf = await currentPdf();
       data = pdf.data;
       warnings.push(...pdf.warnings);
+    } else if (format === "odt" || format === "rtf") {
+      const native = await nativeExport(format, handle.getDocument());
+      data = native.data;
+      warnings.push(...native.warnings);
     } else {
       const document = format === "txt" ? handle.getDocument() : await prepareDocumentForExport(handle.getDocument());
       const serialized = serializeDocumentWithWarnings(document, format, documentName);
@@ -2507,7 +2530,7 @@ function searchCommands(): SearchCommand[] {
     { id: "simple:save", label: "Save", group: "File", shortcut: "Ctrl+S", enabled: documentOpen, run: () => void saveDocument(false) },
     { id: "simple:save-as", label: "Save as", group: "File", keywords: ["save copy", "rename"], shortcut: "F12", enabled: documentOpen, run: () => void saveDocument(true) },
     { id: "simple:print", label: "Print", group: "File", keywords: ["printer", "paper"], shortcut: "Ctrl+P", enabled: documentOpen && !saving, run: () => void printDocument() },
-    ...(["docx", "pdf", "html", "md", "txt"] as DocumentExportFormat[]).map((format): SearchCommand => ({
+    ...(["docx", "pdf", "odt", "rtf", "html", "md", "txt"] as DocumentExportFormat[]).map((format): SearchCommand => ({
       id: `simple:export-${format}`,
       label: `Export as ${EXPORT_LABELS[format]}`,
       group: "File",
