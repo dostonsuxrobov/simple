@@ -212,7 +212,7 @@ function pageRangeOf(value) {
 
 /**
  * Printer settings for the native job (never used for layout): an explicitly chosen printer
- * queue, copies and collation. Without deviceName the job goes to the Windows default.
+ * queue, copies and collation. Without deviceName the job goes to the default printer.
  */
 function printJobOf(value) {
   const input = value && typeof value === 'object' ? value : {}

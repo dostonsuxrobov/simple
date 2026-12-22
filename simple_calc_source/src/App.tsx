@@ -5184,7 +5184,9 @@ export default function App() {
   renderPageBreakPreviewRef.current = renderPageBreakPreview
 
   const printWorkbook = useCallback(async (options: SpreadsheetPrintOptions) => {
-    return window.simpleCalc.printWorkbook(createPrintPayload(options))
+    const result = await window.simpleCalc.printWorkbook(createPrintPayload(options))
+    if (result.printed) setToast(`Sent ${result.pages} ${result.pages === 1 ? 'page' : 'pages'} to ${result.printer ? `"${result.printer}"` : 'the default printer'}`)
+    return result
   }, [createPrintPayload])
 
   const exportWorkbook = useCallback(async (format: SpreadsheetExportFormat, options: SpreadsheetPrintOptions) => {

@@ -563,6 +563,8 @@ export interface SpreadsheetPrintResult {
   sheets: number
   cells: number
   pages: number
+  /** The printer the job was sent to by name; empty for the system's default printer. */
+  printer?: string
 }
 
 export interface RecentWorkbook {

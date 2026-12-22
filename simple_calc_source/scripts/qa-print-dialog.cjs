@@ -182,12 +182,20 @@ async function drive() {
     assert.equal(await js('window.harness.pdf[0].printer'), undefined, 'a PDF carries no printer job')
   }
 
+  async function noDefaultMode() {
+    await open('nodefault')
+    await idle()
+    await waitFor("document.querySelector('[aria-label=\"Printer\"]').value === 'printer:Label'", 'an available printer to be selected')
+    assert.equal(await js("[...document.querySelector('[aria-label=\"Printer\"]').options].some((option) => option.value === '')"), false, 'there is no default printer to offer')
+    assert.equal(await js("document.querySelector('.print-native-note').textContent"), 'No default printer is set. Print sends these pages to Label Printer.')
+  }
+
   async function legacyMode() {
     await open('noprinters')
     await idle()
     assert.equal(await js("Boolean(document.querySelector('[aria-label=\"Printer\"]'))"), false, 'without the printer IPC the dialog prints to the default printer, as before')
     assert.equal(await js("Boolean(document.querySelector('.print-advanced'))"), false, 'page setup editing appears only with the app callbacks')
-    assert.equal(await js("document.querySelector('.print-native-note').textContent"), 'Print sends these pages directly to your default Windows printer.')
+    assert.equal(await js("document.querySelector('.print-native-note').textContent"), 'Print sends these pages directly to your default printer.')
     await js("document.querySelector('.print-close').focus()")
     assert.equal(await js("(() => { document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true })); return document.activeElement?.getAttribute('aria-label') })()"), 'Preview zoom', 'focus wraps inside the dialog')
     await click('.print-controls-actions .primary-action')
@@ -219,6 +227,7 @@ async function drive() {
     window = new BrowserWindow({ show: false, width: 1280, height: 860, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } })
     await printMode()
     await pdfMode()
+    await noDefaultMode()
     await legacyMode()
     await exportMode()
     console.log('Print dialog QA passed: page range preview, custom scale and margins, input validation, printer, copies and collation in the print request, Save as PDF, collapsed page setup (print area, title rows/columns, header field, page break), the legacy default-printer path, focus wrap, and Export As custom layout.')

@@ -55,7 +55,7 @@ function Harness() {
       paper: document.paper, options: document.options, warnings: document.warnings,
     }
   }, [])
-  const listPrinters = useCallback(async () => printers, [])
+  const listPrinters = useCallback(async () => (mode === 'nodefault' ? printers.map((printer) => (printer.name === 'Label' ? { ...printer, suggested: true } : printer)) : printers), [])
   if (!open) return <div id="closed">closed</div>
   if (mode === 'export') {
     return <SpreadsheetExportDialog sheetCount={1} selectionLabel="B20:D30" defaultGridlines compatibilityWarning={false} onClose={() => setOpen(false)} onExport={async (format, options) => { window.harness.pdf.push({ format, options }); return true }} />

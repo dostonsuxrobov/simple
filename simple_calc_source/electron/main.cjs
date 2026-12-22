@@ -208,8 +208,8 @@ async function printSpreadsheet(input, owner) {
     printWindow.removeMenu()
     await printWindow.loadFile(htmlPath)
     // The printer, copies and collation chosen in the print dialog (printDocument.printJob);
-    // without a choice the job goes to the Windows default printer.
-    await ensurePrinterInstalled(printWindow.webContents, printDocument.printJob)
+    // without a choice the job goes to the default printer, or to one that is available.
+    printDocument.printJob = await ensurePrinterInstalled(printWindow.webContents, printDocument.printJob)
     const outcome = await new Promise((resolve, reject) => {
       printWindow.webContents.print(printOptionsForDocument(printDocument), (success, failureReason) => {
         if (success) {
@@ -224,6 +224,7 @@ async function printSpreadsheet(input, owner) {
       sheets: printDocument.sheetCount,
       cells: printDocument.printedCells,
       pages: printDocument.pageCount,
+      printer: (printDocument.printJob && printDocument.printJob.deviceName) || '',
     }
   } finally {
     if (printWindow && !printWindow.isDestroyed()) printWindow.destroy()

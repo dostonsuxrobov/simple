@@ -51,6 +51,10 @@ export interface SpreadsheetPrinterInfo {
   name: string
   displayName: string
   description?: string
+  /** The system's default printer, where the system names it. */
+  isDefault?: boolean
+  /** The printer to select when the system has no default printer. */
+  suggested?: boolean
 }
 
 /** Scaling choices beyond the shared PrintScaling type (electron/spreadsheet-print.cjs). */
@@ -315,9 +319,13 @@ export function SpreadsheetPrintDialog({
       request = Promise.reject(reason)
     }
     request.then((list) => {
-      if (active) setPrinters(Array.isArray(list) ? list.filter((printer) => printer && typeof printer.name === 'string' && printer.name) : [])
+      if (!active) return
+      const usable = Array.isArray(list) ? list.filter((printer) => printer && typeof printer.name === 'string' && printer.name) : []
+      setPrinters(usable)
+      const suggested = usable.find((printer) => printer.suggested)
+      if (suggested) setDestination((current) => current || `printer:${suggested.name}`)
     }).catch(() => {
-      // Without the printer list the job goes to the Windows default printer, as before.
+      // Without the printer list the job goes to the default printer.
       if (active) setPrinters(null)
     })
     return () => { active = false }
@@ -484,11 +492,14 @@ export function SpreadsheetPrintDialog({
       ? `${preview.pages === 1 ? `Page ${firstPage}` : `Pages ${firstPage}–${firstPage + preview.pages - 1}`} of ${totalPages}`
       : `${preview.pages} ${preview.pages === 1 ? 'page' : 'pages'}`
     : ''
+  const defaultPrinter = printers?.find((printer) => printer.isDefault)
+  const suggestedPrinter = printers?.find((printer) => printer.suggested)
+  const chosenPrinter = printers?.find((printer) => `printer:${printer.name}` === destination)
   const note = savingPdf
     ? 'Saves these pages as a PDF file on this computer.'
     : destination.startsWith('printer:')
-      ? `Print sends these pages to ${printers?.find((printer) => `printer:${printer.name}` === destination)?.displayName || 'the chosen printer'}.`
-      : 'Print sends these pages directly to your default Windows printer.'
+      ? `${chosenPrinter && chosenPrinter === suggestedPrinter ? 'No default printer is set. ' : ''}Print sends these pages to ${chosenPrinter?.displayName || 'the chosen printer'}.`
+      : `Print sends these pages directly to ${defaultPrinter ? `${defaultPrinter.displayName}, your default printer` : 'your default printer'}.`
 
   return (
     <div className="prompt-overlay print-overlay" onMouseDown={(event) => { if (event.target === event.currentTarget && !printing) onClose() }}>
@@ -511,7 +522,7 @@ export function SpreadsheetPrintDialog({
                   <span>Print to</span>
                   <select aria-label="Printer" value={destination} onChange={(event) => setDestination(event.target.value)}>
                     {onSavePdf && <option value={PDF_DESTINATION}>Save as PDF</option>}
-                    <option value="">Default printer</option>
+                    {!suggestedPrinter && <option value="">{defaultPrinter ? `Default printer (${defaultPrinter.displayName})` : 'Default printer'}</option>}
                     {printers?.map((printer) => <option key={printer.name} value={`printer:${printer.name}`} title={printer.description || undefined}>{printer.displayName}</option>)}
                   </select>
                 </label>
