@@ -11,7 +11,7 @@ const fs = require('node:fs/promises')
 const path = require('node:path')
 
 const RECENT_LIMIT = 12
-const RECOVERY_LIMIT = 10
+const RECOVERY_LIMIT = 50
 
 /** Runs tasks one after another; a failing task never stops the next one. */
 function createQueue() {
@@ -41,10 +41,10 @@ function createRecentFiles({ read, write, limit = RECENT_LIMIT }) {
     }),
     list: () => run(async () => {
       const recents = list(await read())
-      const present = await Promise.all(recents.map((item) => fs.access(item.path).then(() => true, () => false)))
-      const valid = recents.filter((_item, index) => present[index])
-      if (valid.length !== recents.length) await write(valid)
-      return valid
+      // A file that cannot be reached now (an unplugged drive, a network folder) is not
+      // shown but stays on the list, so it is there again when the drive is.
+      const present = await Promise.all(recents.map((item) => fs.access(item.path).then(() => true, (error) => !['ENOENT', 'ENOTDIR'].includes(error.code))))
+      return recents.filter((_item, index) => present[index])
     }),
     remove: (filePath) => run(async () => write(list(await read()).filter((item) => pathKey(item.path) !== pathKey(filePath)))),
   }
@@ -54,7 +54,7 @@ function safeRecoveryId(id) {
   return String(id ?? '').replace(/[^a-zA-Z0-9-]/g, '')
 }
 
-function createRecoveryStore({ read, write, directory, writeFile, limit = RECOVERY_LIMIT }) {
+function createRecoveryStore({ read, write, directory, writeFile, limit = RECOVERY_LIMIT, isOpen = () => false }) {
   const run = createQueue()
   const fileFor = (id) => path.join(directory(), `${id}.docx`)
 
@@ -94,16 +94,21 @@ function createRecoveryStore({ read, write, directory, writeFile, limit = RECOVE
       await writeFile(fileFor(id), input.data)
       const { entries } = await reconcile()
       const next = [
-        { id, title: input.title, sourcePath: input.sourcePath || null, updatedAt: Date.now() },
+        { id, title: input.title, sourcePath: input.sourcePath || null, updatedAt: input.updatedAt || Date.now() },
         ...entries.filter((item) => item.id !== id),
-      ]
-      await write(next.slice(0, limit))
-      await Promise.all(next.slice(limit).map((item) => fs.rm(fileFor(item.id), { force: true }).catch(() => {})))
+      ].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      // The work of an open window is never pushed out, whatever the limit.
+      const kept = next.filter((item, index) => index < limit || isOpen(item.id))
+      const dropped = next.filter((item) => !kept.includes(item))
+      await write(kept)
+      await Promise.all(dropped.map((item) => fs.rm(fileFor(item.id), { force: true }).catch(() => {})))
     }),
     list: () => run(async () => {
       const { entries, changed } = await reconcile()
       if (changed) await write(entries)
-      return entries
+      // What another window is still editing is not lost work: restoring it here would
+      // take over that window's only copy.
+      return entries.filter((item) => !isOpen(item.id))
     }),
     load: (requested) => run(async () => {
       const id = safeRecoveryId(requested)
@@ -120,4 +125,25 @@ function createRecoveryStore({ read, write, directory, writeFile, limit = RECOVE
   }
 }
 
-module.exports = { RECENT_LIMIT, RECOVERY_LIMIT, createQueue, createRecentFiles, createRecoveryStore, safeRecoveryId }
+/**
+ * Takes back the recovery copies earlier versions lost sight of: at every start the shared
+ * layer moved them into its own journal (recovery/<id>/), which the start screen of this
+ * workspace never lists. Each copy leaves the journal only once it is back in this list.
+ */
+async function reclaimRecoveries({ journal, store, stem = (title) => title, warn = () => {} }) {
+  let reclaimed = 0
+  for (const entry of await journal.list({ includeLive: true, markOffered: false })) {
+    if (entry.module !== 'docs' || !entry.migratedFrom) continue
+    try {
+      const found = await journal.read(entry.id)
+      const data = found.ok && found.parts.find((part) => part.name === 'document.docx')?.data
+      if (!data) continue
+      await store.save({ id: entry.id, title: stem(entry.title || 'Recovered document'), sourcePath: entry.suggestedPath, updatedAt: Date.parse(entry.updatedAt) || undefined, data })
+      await journal.discard(entry.id)
+      reclaimed += 1
+    } catch (error) { warn(error) }
+  }
+  return reclaimed
+}
+
+module.exports = { RECENT_LIMIT, RECOVERY_LIMIT, createQueue, createRecentFiles, createRecoveryStore, reclaimRecoveries, safeRecoveryId }

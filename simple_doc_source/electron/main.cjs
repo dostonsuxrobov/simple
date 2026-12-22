@@ -1,6 +1,5 @@
 const { app, BrowserWindow, dialog, ipcMain, shell, protocol, net } = require('electron')
 const fs = require('node:fs/promises')
-const { constants: fsConstants } = require('node:fs')
 const path = require('node:path')
 const os = require('node:os')
 const crypto = require('node:crypto')
@@ -16,9 +15,9 @@ const { defaultPrinterName, printerSummaries } = require('./printers.cjs')
 const { createFontCatalog } = require('./document-fonts.cjs')
 const { findOfficeConverter, convertOfficeBytes } = require('./office-converter.cjs')
 const { dialogDefaultPath, isAbsoluteDocumentPath, safeStem, sameFilePath } = require('./document-paths.cjs')
-const { proposedSiblingPath, writeBesideSource } = require('./sibling-save.cjs')
+const { keepOriginal, proposedSiblingPath, writeBesideSource } = require('./sibling-save.cjs')
 const { documentShortcutAction } = require('./shortcuts.cjs')
-const { createRecentFiles, createRecoveryStore } = require('./state-files.cjs')
+const { createQueue, createRecentFiles, createRecoveryStore, reclaimRecoveries, safeRecoveryId } = require('./state-files.cjs')
 const { chooseSaveTarget, ensureExtension } = require('./save-target.cjs')
 const { configureSpellingSession, createSpellHost, createUserDictionary, registerSpellingIpc } = require('./spelling.cjs')
 const { registerSharedIo, bridgeArguments } = require('./simple-io/io-ipc.cjs')
@@ -105,11 +104,28 @@ const recentFiles = createRecentFiles({
   read: () => readJson('recent-files.json', []),
   write: (value) => writeJson('recent-files.json', value),
 })
+/** The list is a convenience: failing to write it never fails the open or save it notes. */
+const noteRecentFile = (filePath) => recentFiles.add(filePath).catch((error) => console.warn('[recent-files]', error))
+// Two windows can save one file at the same moment; the check for outside changes and
+// the write that follows it belong together.
+const inSaveOrder = createQueue()
+
+/** Without a backup nothing is written: the original would be gone. */
+function backupFailure(error, target) {
+  const reason = ['ENOSPC', 'EDQUOT'].includes(error.code) ? 'the disk is full'
+    : ['EACCES', 'EPERM', 'EROFS'].includes(error.code) ? 'Simple may not write in this folder'
+      : 'the backup could not be written'
+  return `No backup of "${path.basename(target)}" could be made because ${reason}, so nothing was saved and the original is unchanged. Use Save as to save somewhere else.`
+}
+
+// The recovery copy each open window writes, by window.
+const openRecoveries = new Map()
 const recoveryStore = createRecoveryStore({
   read: () => readJson('recoveries.json', []),
   write: (value) => writeJson('recoveries.json', value),
   directory: () => statePath('recovery'),
   writeFile: atomicWrite,
+  isOpen: (id) => [...openRecoveries.values()].includes(id),
 })
 
 /**
@@ -284,7 +300,7 @@ async function loadDocument(filePath, sender = null) {
     path: payload.path,
     kind: payload.template ? 'template' : payload.convertedFrom === 'doc' ? `doc-${payload.conversionMethod}` : payload.convertedFrom || payload.format || 'docx',
   })
-  await recentFiles.add(resolved)
+  await noteRecentFile(resolved)
   return payload
 }
 
@@ -407,6 +423,12 @@ function createWindow(openPath = null) {
   // Windows sign-out), never closing during a save, and crash/hang handling.
   guard.installWindowGuard(window)
   window.removeMenu()
+  // A closed, crashed or reloaded window no longer works on its recovery copy: list it again.
+  const contentsId = window.webContents.id
+  const releaseRecovery = () => openRecoveries.delete(contentsId)
+  window.webContents.once('destroyed', releaseRecovery)
+  window.webContents.on('render-process-gone', releaseRecovery)
+  window.webContents.on('did-start-navigation', (details) => { if (details.isMainFrame && !details.isSameDocument) releaseRecovery() })
   window.webContents.on('before-input-event', (event, input) => {
     // Shortcuts follow the physical key on Cyrillic, Greek, Hebrew, Arabic and
     // other non-Latin layouts, where `key` is the layout's own character.
@@ -542,18 +564,27 @@ function registerIpc() {
       data = repaired.bytes
       warnings = repaired.warnings
     }
-    if (!input.forceDialog && input.path && input.expectedHash) {
-      const existing = await fs.readFile(target).catch(() => null)
-      if (!existing || sha256(existing) !== input.expectedHash) throw new Error('This file changed outside Simple. Use Save as to keep both versions.')
-    }
-    if (!input.forceDialog && input.path && input.protectOriginal) {
-      const backupPath = path.join(path.dirname(target), `${path.basename(target, path.extname(target))}.before-simple-edit${path.extname(target)}`)
-      try { await fs.copyFile(target, backupPath, fsConstants.COPYFILE_EXCL) } catch (error) { if (!['ENOENT', 'EEXIST'].includes(error.code)) throw error }
-    }
-    await atomicWrite(target, data)
+    const { path: openPath, sourcePath } = documentContext(event.sender)
+    const backup = await inSaveOrder(async () => {
+      let kept = null
+      let changedOutside = false
+      if (input.path && input.expectedHash && sameFilePath(input.path, target)) {
+        const existing = await fs.readFile(target).catch(() => null)
+        changedOutside = !existing || sha256(existing) !== input.expectedHash
+        if (changedOutside && !input.forceDialog) throw new Error('This file changed outside Simple. Use Save as to keep both versions.')
+      }
+      // A save dialog can point at the opened file too, so the target decides, not the command.
+      if (changedOutside || (input.protectOriginal && [input.path, openPath, sourcePath].some((filePath) => sameFilePath(filePath, target)))) {
+        try { kept = await keepOriginal(target) } catch (error) {
+          if (error.code !== 'ENOENT') throw new Error(backupFailure(error, target))
+        }
+      }
+      await atomicWrite(target, data)
+      return kept
+    })
     rememberDocument(event.sender, { sourcePath: target, path: target, kind: format })
-    await recentFiles.add(target)
-    return { path: target, name: path.basename(target), format, sourceHash: sha256(data), ...(format === 'doc' ? { sourceData: new Uint8Array(data) } : {}), ...(warnings.length ? { warnings } : {}) }
+    await noteRecentFile(target)
+    return { path: target, name: path.basename(target), format, sourceHash: sha256(data), ...(format === 'doc' ? { sourceData: new Uint8Array(data) } : {}), ...(backup ? { backupName: path.basename(backup) } : {}), ...(warnings.length ? { warnings } : {}) }
   })
   // Legacy .doc (and RTF/HTML saved as .doc) without a local Office engine:
   // the renderer asks the user, then edits go to name.docx (or
@@ -572,7 +603,7 @@ function registerIpc() {
     const repaired = await docxRepair().repairDocxPackage(validateDocxBytes(input?.data))
     const target = await writeBesideSource(sourcePath, repaired.bytes, atomicWrite)
     rememberDocument(event.sender, { sourcePath: target, path: target, kind: 'docx' })
-    await recentFiles.add(target)
+    await noteRecentFile(target)
     return {
       path: target,
       name: path.basename(target),
@@ -622,12 +653,15 @@ function registerIpc() {
   ipcMain.handle('file:print-pdf', (event, input) => printPdf(input, callingWindow(event), event.sender))
   ipcMain.handle('recent:list', () => recentFiles.list())
   ipcMain.handle('recent:remove', (_event, filePath) => recentFiles.remove(filePath))
-  ipcMain.handle('recovery:save', (_event, input) => recoveryStore.save({
-    id: input.id,
-    title: safeStem(input.title),
-    sourcePath: input.sourcePath,
-    data: validateDocxBytes(input.data),
-  }))
+  ipcMain.handle('recovery:save', (event, input) => {
+    openRecoveries.set(event.sender.id, safeRecoveryId(input.id))
+    return recoveryStore.save({
+      id: input.id,
+      title: safeStem(input.title),
+      sourcePath: input.sourcePath,
+      data: validateDocxBytes(input.data),
+    })
+  })
   ipcMain.handle('recovery:list', () => recoveryStore.list())
   ipcMain.handle('recovery:load', async (event, id) => {
     const { metadata, bytes } = await recoveryStore.load(id)
@@ -665,6 +699,13 @@ function incomingDocumentPaths(argv) {
   return [...new Set(argv.filter((argument) => isOpenableDocumentPath(argument)).map((argument) => path.resolve(argument)))]
 }
 
+async function storeUpkeep() {
+  const warn = (error) => console.warn('[recovery] upkeep', error)
+  const journal = stores.recoveryStore()
+  await reclaimRecoveries({ journal, store: recoveryStore, stem: safeStem, warn }).catch(warn)
+  void journal.prune().then(() => stores.versionsStore().prune()).catch(warn)
+}
+
 const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) app.quit()
 else {
@@ -698,9 +739,13 @@ else {
       stores,
       officeEngine,
       openInWindow: (filePath) => { createWindow(filePath); return true },
+      // Its upkeep would move this workspace's recovery copies out of the list the start
+      // screen shows; storeUpkeep() below does the rest of it.
+      maintenance: false,
     })
     // Finish or undo any save a crash interrupted before documents open.
     void sweep().catch((error) => console.error('[simple-io] sweep failed', error))
+      .then(storeUpkeep)
       .then(() => cleanupStalePrintDirectories()).finally(() => {
       const incoming = incomingDocumentPaths(process.argv)
       if (incoming.length) incoming.forEach((filePath) => createWindow(filePath))
