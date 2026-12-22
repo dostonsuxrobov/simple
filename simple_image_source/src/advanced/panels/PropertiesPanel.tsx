@@ -9,7 +9,7 @@
 //   - pixel layer: position (X / Y, editable unless locked) and size of its content, quick actions;
 //   - a layer mask section when the layer has one (enable, link, invert, apply, delete);
 //   - the document (canvas size, resolution, layers, memory) when no layer is active and under pixel layers.
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import {
   AlignCenter,
@@ -381,11 +381,8 @@ function PixelProperties({ context, layer, suspended }: { readonly context: Pane
 }
 
 function DocumentProperties({ context, state, suspended, compact }: { readonly context: PanelContext; readonly state: DocumentState; readonly suspended: boolean; readonly compact?: boolean }) {
-  const [memory, setMemory] = useState(() => context.store.memoryUsage().total)
-  useEffect(() => {
-    const timer = setInterval(() => setMemory(context.store.memoryUsage().total), 2000)
-    return () => clearInterval(timer)
-  }, [context])
+  const version = usePixelVersion(context.store, 2000)
+  const memory = useMemo(() => context.store.memoryUsage().total, [context, state, version])
   const megapixels = (state.width * state.height) / 1_000_000
   const rows: [string, string][] = [
     ['Canvas', `${state.width.toLocaleString()} × ${state.height.toLocaleString()} px`],

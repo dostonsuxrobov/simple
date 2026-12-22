@@ -10,8 +10,7 @@
 //     pans in every tool; two touch points pinch-zoom and pan (the tool gesture is cancelled first).
 //   - Wheel: Ctrl / Alt / trackpad pinch zoom at the cursor; plain wheel and Shift+wheel scroll.
 //   - Overlay: a thin document outline, the marching ants of the selection (traced at the display level,
-//     cached per selection version, animated at 10 fps only while a selection exists and the page is
-//     visible) and the active controller's own overlay (crop and transform handles, brush ring, lasso path).
+//     cached per selection version, animated at 10 fps only while the focused window is in use) and the active controller's own overlay (crop and transform handles, brush ring, lasso path).
 //     Brush-ring overlays disappear when the pointer leaves the canvas.
 //   - CanvasSurface: cursor, DOM-overlay element and focus for the tool context, usable before mount.
 // Keyboard input is not handled here: the host forwards keys to AdvancedEditor (one window listener).
@@ -256,6 +255,8 @@ function internals(surface: CanvasSurface): SurfaceInternals {
 const MAX_OUTLINE_SEGMENTS = 200_000
 /** Pixels of the selection mask traced at most (a coarser trace is used beyond it). */
 const MAX_TRACE_PIXELS = 4_000_000
+/** The selection outline keeps moving this long after the last input, then stands still (no idle cost). */
+const ANTS_ACTIVE_MS = 4000
 
 interface Outline {
   readonly key: string
@@ -281,40 +282,54 @@ function traceSelection(selection: Selection, level: number): Outline {
   return { key, segments, originX: rect.x, originY: rect.y, bounds }
 }
 
-function drawAnts(context: CanvasRenderingContext2D, outline: Outline, view: ViewTransform, dpr: number, phase: number): void {
+/** An outline as a path in device pixels, kept until the outline, the view or the display scale changes. */
+interface AntPath {
+  readonly outline: Outline
+  readonly ox: number
+  readonly oy: number
+  readonly scale: number
+  readonly path: Path2D
+}
+
+function antPath(previous: AntPath | null, outline: Outline, view: ViewTransform, dpr: number): AntPath {
   // Device pixels, with the document origin snapped like the compositor does (edges sit on pixel edges).
   const ox = Math.round(view.offsetX * dpr)
   const oy = Math.round(view.offsetY * dpr)
   const scale = view.zoom * dpr
+  if (previous && previous.outline === outline && previous.ox === ox && previous.oy === oy && previous.scale === scale) return previous
+  const path = new Path2D()
+  if (outline.segments) {
+    const s = outline.segments
+    const px = (x: number) => Math.round(ox + (outline.originX + x) * scale) + 0.5
+    const py = (y: number) => Math.round(oy + (outline.originY + y) * scale) + 0.5
+    for (let i = 0; i < s.length; i += 4) {
+      path.moveTo(px(s[i]), py(s[i + 1]))
+      path.lineTo(px(s[i + 2]), py(s[i + 3]))
+    }
+  } else {
+    const b = outline.bounds
+    const x0 = Math.round(ox + b.x * scale) + 0.5
+    const y0 = Math.round(oy + b.y * scale) + 0.5
+    const x1 = Math.round(ox + (b.x + b.width) * scale) - 0.5
+    const y1 = Math.round(oy + (b.y + b.height) * scale) - 0.5
+    path.rect(x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0))
+  }
+  return { outline, ox, oy, scale, path }
+}
+
+function drawAnts(context: CanvasRenderingContext2D, path: Path2D, dpr: number, phase: number): void {
   const dash = Math.max(3, Math.round(4 * dpr))
   context.save()
   try {
     context.setTransform(1, 0, 0, 1, 0, 0)
-    context.beginPath()
-    if (outline.segments) {
-      const s = outline.segments
-      const px = (x: number) => Math.round(ox + (outline.originX + x) * scale) + 0.5
-      const py = (y: number) => Math.round(oy + (outline.originY + y) * scale) + 0.5
-      for (let i = 0; i < s.length; i += 4) {
-        context.moveTo(px(s[i]), py(s[i + 1]))
-        context.lineTo(px(s[i + 2]), py(s[i + 3]))
-      }
-    } else {
-      const b = outline.bounds
-      const x0 = Math.round(ox + b.x * scale) + 0.5
-      const y0 = Math.round(oy + b.y * scale) + 0.5
-      const x1 = Math.round(ox + (b.x + b.width) * scale) - 0.5
-      const y1 = Math.round(oy + (b.y + b.height) * scale) - 0.5
-      context.rect(x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0))
-    }
     context.lineWidth = 1
     context.setLineDash([])
     context.strokeStyle = '#ffffff'
-    context.stroke()
+    context.stroke(path)
     context.setLineDash([dash, dash])
     context.lineDashOffset = -phase * dash / 2
     context.strokeStyle = '#000000'
-    context.stroke()
+    context.stroke(path)
   } finally {
     context.restore()
   }
@@ -396,6 +411,7 @@ export function CanvasView({ store, compositor, view, surface, input, suspended,
   const insideRef = useRef(false)
   const rectRef = useRef<DOMRect | null>(null)
   const outlineRef = useRef<Outline | null>(null)
+  const antPathRef = useRef<AntPath | null>(null)
   const phaseRef = useRef(0)
   const drawRef = useRef<() => void>(() => {})
 
@@ -494,9 +510,11 @@ export function CanvasView({ store, compositor, view, surface, input, suspended,
           }
           outlineRef.current = outline
         }
-        drawAnts(context, outline, current, size.dpr, phaseRef.current)
+        antPathRef.current = antPath(antPathRef.current, outline, current, size.dpr)
+        drawAnts(context, antPathRef.current.path, size.dpr, phaseRef.current)
       } else {
         outlineRef.current = null
+        antPathRef.current = null
       }
       const target = inputRef.current.target()
       if (target && (insideRef.current || pointerRef.current || !inputRef.current.hoverOnly(target))) {
@@ -516,18 +534,44 @@ export function CanvasView({ store, compositor, view, surface, input, suspended,
       frame = requestAnimationFrame(draw)
       timer = setTimeout(draw, 100)
     }
-    drawRef.current = schedule
-    const offOverlay = view.onOverlay(schedule)
-    schedule()
-    // Marching ants: 10 fps while a selection exists and the page is visible.
-    const ants = setInterval(() => {
-      if (!store.getState().selection || document.visibilityState === 'hidden') return
+    // Marching ants: 10 fps while a selection exists, the window has focus and something happened in the last
+    // few seconds. After that the outline stays on screen but stands still, and nothing runs at all.
+    let ants: ReturnType<typeof setInterval> | null = null
+    let antsUntil = 0
+    const stopAnts = () => {
+      if (ants !== null) clearInterval(ants)
+      ants = null
+    }
+    const march = () => {
+      if (!store.getState().selection || document.visibilityState === 'hidden' || !document.hasFocus() || Date.now() > antsUntil) {
+        stopAnts()
+        return
+      }
       phaseRef.current = (phaseRef.current + 1) % 1024
       schedule()
-    }, 100)
+    }
+    const wakeAnts = () => {
+      if (!store.getState().selection) return
+      antsUntil = Date.now() + ANTS_ACTIVE_MS
+      if (ants === null) ants = setInterval(march, 100)
+    }
+    const redraw = () => {
+      wakeAnts()
+      schedule()
+    }
+    drawRef.current = redraw
+    const offOverlay = view.onOverlay(redraw)
+    const stage = stageRef.current
+    stage?.addEventListener('pointermove', wakeAnts, { passive: true })
+    window.addEventListener('focus', wakeAnts)
+    window.addEventListener('blur', stopAnts)
+    redraw()
     return () => {
       offOverlay()
-      clearInterval(ants)
+      stopAnts()
+      stage?.removeEventListener('pointermove', wakeAnts)
+      window.removeEventListener('focus', wakeAnts)
+      window.removeEventListener('blur', stopAnts)
       if (frame !== null) cancelAnimationFrame(frame)
       if (timer !== null) clearTimeout(timer)
       drawRef.current = () => {}

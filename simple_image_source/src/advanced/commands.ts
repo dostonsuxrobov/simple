@@ -1560,15 +1560,28 @@ async function paste(ctx: ToolContext, inPlace: boolean): Promise<boolean> {
   }
   let rect: IntRect | null = null
   if (!pixels && internal) pixels = internal.pixels
-  if (pixels && internal && samePixels(pixels, internal.pixels)) rect = internal.rect
+  if (pixels && internal && sameClipboardPixels(pixels, internal.pixels)) rect = internal.rect
   if (!pixels) return fail(ctx, 'The clipboard has no image to paste.')
   const at: 'center' | Point = inPlace && rect ? { x: rect.x, y: rect.y } : 'center'
   return placePixelsAsLayer(ctx, pixels, 'Layer', at, inPlace ? 'Paste in Place' : 'Paste') !== null
 }
 
-function samePixels(a: PixelBuffer, b: PixelBuffer): boolean {
+/**
+ * True when `a` came back from the clipboard as `b` was written. PNG clipboards pass through premultiplied
+ * canvases, which changes the colour of see-through pixels slightly (soft selection edges), so only what is
+ * visible is compared: alpha exactly, colour as it shows through that alpha.
+ */
+export function sameClipboardPixels(a: PixelBuffer, b: PixelBuffer): boolean {
   if (a.width !== b.width || a.height !== b.height || a.data.length !== b.data.length) return false
-  for (let i = 0; i < a.data.length; i += 1) if (a.data[i] !== b.data[i]) return false
+  const x = a.data
+  const y = b.data
+  for (let i = 0; i < x.length; i += 4) {
+    const alpha = x[i + 3]
+    if (alpha !== y[i + 3]) return false
+    if (alpha === 0) continue
+    const tolerance = alpha === 255 ? 0 : 2 * 255
+    for (let c = i; c < i + 3; c += 1) if (Math.abs(x[c] - y[c]) * alpha > tolerance) return false
+  }
   return true
 }
 

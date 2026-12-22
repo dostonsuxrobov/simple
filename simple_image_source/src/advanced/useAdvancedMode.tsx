@@ -26,6 +26,7 @@ import type { PixelBuffer } from '../imaging/types.ts'
 import type { AdvancedModeApi, AdvancedModeDeps, EditorMode, ExportFormat, OpenImage, SaveFormat } from '../shared/session.ts'
 import { bufferToCanvas, releaseCanvas } from '../shared/canvas.ts'
 import { trimImagingWorkers } from '../shared/workerClient.ts'
+import { hostChord } from './shortcuts.ts'
 import './integration.css'
 
 // ---------------------------------------------------------------------------------------------
@@ -163,20 +164,6 @@ export function pixelsHaveAlpha(buffer: PixelBuffer | null): boolean {
 
 function messageOf(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback
-}
-
-type HostChord = 'open' | 'save' | 'print' | 'export'
-
-/** Shortcuts the host keeps in Advanced mode (Photoshop: Ctrl+Shift+E is Merge Visible there). */
-function hostChord(event: KeyboardEvent): HostChord | null {
-  if (!(event.ctrlKey || event.metaKey)) return null
-  const key = event.key.toLowerCase()
-  if (event.altKey) return event.shiftKey && (key === 'w' || event.code === 'KeyW') ? 'export' : null
-  if (key === 's') return 'save'
-  if (event.shiftKey) return null
-  if (key === 'o') return 'open'
-  if (key === 'p') return 'print'
-  return null
 }
 
 // ---------------------------------------------------------------------------------------------

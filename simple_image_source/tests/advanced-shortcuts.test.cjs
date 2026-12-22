@@ -161,6 +161,20 @@ test('chordFromEvent normalises modifiers and keys', () => {
   assert.equal(chord(altGr), '', 'AltGr typing is text, not a shortcut')
 })
 
+test('host shortcuts (Save, Open, Print, Export) work on non-Latin layouts', () => {
+  const ctrl = (name, code, extra = {}) => shortcuts.hostChord(key(name, { code, ctrlKey: true, ...extra }))
+  assert.equal(ctrl('s', 'KeyS'), 'save')
+  assert.equal(ctrl('S', 'KeyS', { shiftKey: true }), 'save')
+  assert.equal(ctrl('ы', 'KeyS'), 'save', 'Russian')
+  assert.equal(ctrl('щ', 'KeyO'), 'open')
+  assert.equal(ctrl('з', 'KeyP'), 'print')
+  assert.equal(ctrl('σ', 'KeyS'), 'save', 'Greek')
+  assert.equal(ctrl('Ц', 'KeyW', { altKey: true, shiftKey: true }), 'export')
+  assert.equal(ctrl('o', 'KeyS'), 'open', 'Dvorak: the typed letter wins')
+  assert.equal(ctrl('O', 'KeyO', { shiftKey: true }), null)
+  assert.equal(shortcuts.hostChord(key('s', { code: 'KeyS' })), null)
+})
+
 test('shortcutForEvent finds the binding of a key event', () => {
   assert.equal(shortcuts.shortcutForEvent(key('j', { code: 'KeyJ', ctrlKey: true })).command, 'layer.via-copy')
   assert.equal(shortcuts.shortcutForEvent(key(']', { code: 'BracketRight' })).command, 'brush.larger')

@@ -822,6 +822,33 @@ test('copy and paste: Ctrl+C copies the selected pixels, Paste in Place puts the
   assert.deepEqual(external.pixel(external.active(), external.active().offsetX, external.active().offsetY), [0, 0, 255, 255])
 })
 
+test('Paste in Place keeps the position of soft-edged pixels after a premultiplied clipboard round trip', async () => {
+  // What a PNG written and read through a canvas does: the colour of see-through pixels changes slightly.
+  const roundTrip = (pixels) => {
+    const data = new Uint8ClampedArray(pixels.data)
+    for (let i = 0; i < data.length; i += 4) {
+      const a = data[i + 3]
+      for (let c = i; c < i + 3; c += 1) data[c] = a === 0 ? 0 : Math.round((Math.round((data[c] * a) / 255) * 255) / a)
+    }
+    return { width: pixels.width, height: pixels.height, data }
+  }
+  let written = null
+  const layer = documentModule.createRasterLayer({ name: 'Soft', surface: tiles.surfaceFromBuffer(solid(30, 30, { r: 201, g: 77, b: 33 })), offsetX: 4, offsetY: 5 })
+  const h = makeHarness({ layers: [layer], services: { clipboard: { write: async (pixels) => { written = roundTrip(pixels) }, read: async () => written } } })
+  h.select({ x: 12, y: 14, width: 9, height: 9 })
+  assert.equal(await commands.modifySelection(h.ctx, 'feather', 2), true)
+  await h.run('edit.copy')
+  const entry = commands.internalClipboard(h.store)
+  assert.notDeepEqual(Array.from(written.data), Array.from(entry.pixels.data), 'the round trip changes soft pixels')
+  await h.run('edit.paste-in-place')
+  assert.deepEqual({ x: h.active().offsetX, y: h.active().offsetY }, { x: entry.rect.x, y: entry.rect.y })
+  // Another picture of the same size is not mistaken for the copied one.
+  const other = { ...written, data: new Uint8ClampedArray(written.data).fill(255) }
+  assert.equal(commands.sameClipboardPixels(other, entry.pixels), false)
+  const recoloured = { ...written, data: written.data.map((value, index) => (index % 4 === 0 ? 255 - value : value)) }
+  assert.equal(commands.sameClipboardPixels(recoloured, entry.pixels), false)
+})
+
 test('modifySelection expands and contracts in the worker without marking the document modified', async () => {
   const h = makeHarness()
   h.select({ x: 20, y: 20, width: 10, height: 10 })

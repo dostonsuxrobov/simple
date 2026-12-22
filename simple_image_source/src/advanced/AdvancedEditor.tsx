@@ -84,7 +84,7 @@ import type { CanvasInput, CanvasSurface, ViewModel } from './CanvasView.tsx'
 import { CanvasView, createCanvasSurface, createViewModel } from './CanvasView.tsx'
 import { MenuBar } from './menus/MenuBar.tsx'
 import type { DialogController, PanelContext } from './panels/PanelHost.tsx'
-import { DialogHost, PanelHost, createDialogController, useEditorState, useHistoryState } from './panels/PanelHost.tsx'
+import { DialogHost, PanelHost, createDialogController, useEditorState, useHistoryState, usePixelVersion } from './panels/PanelHost.tsx'
 import { releaseHistorySnapshots } from './panels/HistoryPanel.tsx'
 import { ColorPickerPopover } from './panels/ColorPicker.tsx'
 import type { CommandContext, CommandServices, EditorCommandId } from './commands.ts'
@@ -492,11 +492,26 @@ function createEditorSession(host: AdvancedHost, initial: InitialDocument, isSus
   }
 
   const busyNow = () => commandsBusy(store) || Boolean(services.busy?.())
-  const busyTimer = setInterval(() => busy.set(busyNow()), 120)
+  // The busy state follows the jobs without a permanent timer: anything that can start a job (input, a
+  // command, a document or tool change) asks for a check, and checks repeat only while a job runs.
+  let busyTimer: ReturnType<typeof setTimeout> | null = null
+  const checkBusy = () => {
+    busyTimer = null
+    if (disposed) return
+    const now = busyNow()
+    busy.set(now)
+    if (now) busyTimer = setTimeout(checkBusy, 120)
+  }
+  const watchBusy = () => {
+    if (busyTimer === null && !disposed) busyTimer = setTimeout(checkBusy, 40)
+  }
 
   const input: CanvasInput = {
     target: () => (transformOpen() ? transform : active),
-    busy: () => busyNow(),
+    busy: () => {
+      watchBusy()
+      return busyNow()
+    },
     stripAlt: () => springKey === 'alt',
     hoverOnly: (controller) => HOVER_ONLY_TOOLS.has(controller.id),
     hover: (point) => {
@@ -512,6 +527,7 @@ function createEditorSession(host: AdvancedHost, initial: InitialDocument, isSus
     if (disposed || isSuspended()) return
     const pending = runCommandAsync(command, context)
     busy.set(busyNow())
+    watchBusy()
     void pending.finally(() => busy.set(busyNow()))
     // Keep the keyboard on the canvas after menus and buttons (dialogs take focus themselves).
     if (!dialogs.current()) surface.focus()
@@ -538,6 +554,7 @@ function createEditorSession(host: AdvancedHost, initial: InitialDocument, isSus
 
   const handleKeyDown = (event: KeyboardEvent): boolean => {
     if (disposed || isSuspended()) return false
+    watchBusy()
     if (event.isComposing || event.keyCode === 229) return false
     // An open dialog owns the keyboard (its own handlers stop the keys they use).
     if (dialogs.current()) return false
@@ -682,7 +699,11 @@ function createEditorSession(host: AdvancedHost, initial: InitialDocument, isSus
     handleKeyUp,
   }
 
-  const unsubscribeEditor = editor.subscribe(syncTool)
+  const unsubscribeEditor = editor.subscribe(() => {
+    syncTool()
+    watchBusy()
+  })
+  const unsubscribeBusy = store.subscribe(watchBusy)
   // Keep EditorState.view in step with the canvas view (throttled: panning must not re-render panels).
   let viewTimer: ReturnType<typeof setTimeout> | null = null
   const unsubscribeView = view.subscribe(() => {
@@ -744,7 +765,8 @@ function createEditorSession(host: AdvancedHost, initial: InitialDocument, isSus
       active = null
       transform = null
       controllers.clear()
-      clearInterval(busyTimer)
+      if (busyTimer !== null) clearTimeout(busyTimer)
+      unsubscribeBusy()
       if (hoverTimer !== null) clearTimeout(hoverTimer)
       if (viewTimer !== null) clearTimeout(viewTimer)
       window.removeEventListener('blur', onBlur)
@@ -1340,11 +1362,10 @@ function StatusBar({ session }: { readonly session: EditorSession }) {
   const state = session.store.getState()
   const view = session.view.getView()
   const dpr = session.view.getViewportSize().dpr
-  const [memory, setMemory] = useState(() => session.store.memoryUsage().total)
-  useEffect(() => {
-    const timer = setInterval(() => setMemory(session.store.memoryUsage().total), 1500)
-    return () => clearInterval(timer)
-  }, [session])
+  // Counted again only when the document changes: an idle editor does no work.
+  const version = usePixelVersion(session.store, 1500)
+  const history = useHistoryState(session.store)
+  const memory = useMemo(() => session.store.memoryUsage().total, [history, session, version])
   void size
   return (
     <footer className="ae-status" aria-label="Status">

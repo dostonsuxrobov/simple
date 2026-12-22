@@ -114,6 +114,23 @@ export function chordFromEvent(event: ChordSource): string {
   return parts.join('+')
 }
 
+export type HostChord = 'open' | 'save' | 'print' | 'export'
+
+/**
+ * Shortcuts the host keeps in Advanced mode (Photoshop: Ctrl+Shift+E is Merge Visible there). The key is
+ * resolved like every editor shortcut, so they also work on non-Latin keyboard layouts.
+ */
+export function hostChord(event: ChordSource): HostChord | null {
+  if (!(event.ctrlKey || event.metaKey)) return null
+  const key = keyName(event)
+  if (event.altKey) return event.shiftKey && (key === 'w' || event.code === 'KeyW') ? 'export' : null
+  if (key === 's') return 'save'
+  if (event.shiftKey) return null
+  if (key === 'o') return 'open'
+  if (key === 'p') return 'print'
+  return null
+}
+
 /** True for a chord without Ctrl or Alt (letters, digits, [ ], Delete, Enter, Esc, Tab, F-keys, Shift+key). */
 export function isSingleKeyChord(chord: string): boolean {
   const parts = chord.split('+')
