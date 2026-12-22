@@ -19,7 +19,11 @@ import {
   Play,
   Plus,
   Printer,
+  Repeat,
+  SkipBack,
+  SkipForward,
   Square,
+  Captions,
   Volume1,
   Volume2,
   VolumeX,
@@ -29,9 +33,12 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties, type Drag
 import { PrintDialog } from './PrintDialog'
 import { Timeline } from './Timeline'
 import { formatTime } from './format'
+import { stepFrame, videoFrameSeek, type FramePosition } from './frameStep'
+import { toWebVtt } from './subtitles'
 import { waitForPresentedFrame } from './frameCapture'
 
 const SUPPORTED_EXTENSIONS = ['mp4', 'm4v', 'webm', 'ogv', 'mov', 'mkv']
+const SUBTITLE_EXTENSIONS = ['srt', 'vtt']
 const PLAYBACK_RATES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
 type FitMode = 'contain' | 'cover' | 'actual'
 type FrameFormat = 'png' | 'jpeg'
@@ -39,6 +46,11 @@ type ExportOperation = FrameFormat | 'copy'
 type FrameContextMenu = { x: number; y: number }
 /** The controls and the pointer disappear after this long without input while a video plays. */
 const CONTROLS_IDLE_MS = 2600
+/** Playback positions are also saved now and then, in case the computer goes down. */
+const POSITION_SAVE_MS = 20_000
+type Toast = { text: string; action?: { label: string; run: () => void } }
+
+const hasExtension = (filePath: string, extensions: string[]) => extensions.some((extension) => filePath.toLowerCase().endsWith(`.${extension}`))
 
 function formatBytes(bytes: number) {
   if (!Number.isFinite(bytes) || bytes < 1) return '0 B'
@@ -90,6 +102,11 @@ function App() {
   const openRequestRef = useRef(0)
   const ratePickedByPointer = useRef(false)
   const lastActivity = useRef(0)
+  /** The file whose position the video element on screen stands for. */
+  const playingPath = useRef<string | null>(null)
+  const playWhenLoaded = useRef(false)
+  const frameRef = useRef<(FramePosition & { at: number }) | null>(null)
+  const stepping = useRef(false)
   const lastPointer = useRef({ x: -1, y: -1 })
   const [file, setFile] = useState<VideoFilePayload | null>(null)
   const [openGeneration, setOpenGeneration] = useState(0)
@@ -115,8 +132,20 @@ function App() {
   const [frameContextMenu, setFrameContextMenu] = useState<FrameContextMenu | null>(null)
   const [printSession, setPrintSession] = useState<VideoPrintSession | null>(null)
   const [printOpening, setPrintOpening] = useState(false)
-  const [toast, setToast] = useState<string | null>(null)
+  const [toast, showToast] = useState<Toast | null>(null)
+  const [loop, setLoop] = useState(false)
+  const [adjacent, setAdjacent] = useState<AdjacentVideos | null>(null)
+  const [subtitles, setSubtitles] = useState<{ name: string; url: string } | null>(null)
+  const [subtitlesOn, setSubtitlesOn] = useState(true)
   const [mediaError, setMediaError] = useState<string | null>(null)
+
+  const setToast = useCallback((text: string | null) => showToast(text ? { text } : null), [])
+
+  const savePosition = useCallback(() => {
+    const video = videoRef.current
+    if (!video || !playingPath.current || video.readyState < HTMLMediaElement.HAVE_METADATA) return
+    window.simpleVideo.savePosition({ path: playingPath.current, position: video.ended ? video.duration : video.currentTime, duration: video.duration })
+  }, [])
 
   const closePrintDialog = useCallback(() => {
     setPrintSession((current) => {
@@ -134,6 +163,12 @@ function App() {
   }, [])
 
   const adoptFile = useCallback((payload: VideoFilePayload) => {
+    savePosition()
+    playingPath.current = payload.path
+    frameRef.current = null
+    setSubtitles(null)
+    setAdjacent(null)
+    showToast(null)
     setLoading(true)
     setPlaying(false)
     setDuration(0)
@@ -147,19 +182,22 @@ function App() {
     setOpenGeneration((value) => value + 1)
     window.simpleVideo.setTitle(`${payload.name} — simple`)
     void refreshRecents()
-  }, [closePrintDialog, refreshRecents])
+  }, [closePrintDialog, refreshRecents, savePosition])
 
   const openPath = useCallback(async (filePath: string) => {
     const request = ++openRequestRef.current
     try {
       const payload = await window.simpleVideo.openPath(filePath)
-      if (request === openRequestRef.current) adoptFile(payload)
+      if (request !== openRequestRef.current) return false
+      adoptFile(payload)
+      return true
     } catch (error) {
-      if (request !== openRequestRef.current) return
+      if (request !== openRequestRef.current) return false
       setLoading(false)
       setToast(errorMessage(error))
+      return false
     }
-  }, [adoptFile])
+  }, [adoptFile, setToast])
 
   const chooseFile = useCallback(async () => {
     const request = ++openRequestRef.current
@@ -171,6 +209,46 @@ function App() {
       setToast(errorMessage(error))
     }
   }, [adoptFile])
+
+  const openAdjacent = useCallback(async (direction: 'previous' | 'next') => {
+    const video = videoRef.current
+    if (!file || !video) return
+    try {
+      const target = (await window.simpleVideo.adjacentVideos(file.path))[direction]
+      if (videoRef.current !== video) return
+      if (!target) {
+        setToast(`This is the ${direction === 'next' ? 'last' : 'first'} video in its folder.`)
+        return
+      }
+      const continues = !video.paused || video.ended
+      if (await openPath(target)) playWhenLoaded.current = continues
+    } catch (error) {
+      setToast(errorMessage(error))
+    }
+  }, [file, openPath, setToast])
+
+  const showSubtitles = useCallback((subtitle: SubtitleFile) => {
+    const url = URL.createObjectURL(new Blob([toWebVtt(subtitle.text)], { type: 'text/vtt' }))
+    setSubtitles({ name: subtitle.name, url })
+    setSubtitlesOn(true)
+    setToast(`Subtitles: ${subtitle.name}`)
+  }, [setToast])
+
+  const chooseSubtitles = useCallback(async () => {
+    const video = videoRef.current
+    if (!file || !video) return
+    try {
+      const subtitle = await window.simpleVideo.openSubtitles(file.path)
+      if (subtitle && videoRef.current === video) showSubtitles(subtitle)
+    } catch (error) {
+      setToast(errorMessage(error))
+    }
+  }, [file, setToast, showSubtitles])
+
+  const toggleSubtitles = useCallback(() => {
+    if (subtitles) setSubtitlesOn((value) => !value)
+    else void chooseSubtitles()
+  }, [chooseSubtitles, subtitles])
 
   const openExportDialog = useCallback(() => {
     if (!file) return
@@ -356,6 +434,27 @@ function App() {
     video.currentTime = Math.max(0, Math.min(video.duration, video.currentTime + delta))
   }, [])
 
+  const stepOneFrame = useCallback(async (direction: 1 | -1) => {
+    const video = videoRef.current
+    // While a step is still decoding, a repeating key adds nothing.
+    if (!video || stepping.current || !Number.isFinite(video.duration)) return
+    stepping.current = true
+    video.pause()
+    try {
+      const seek = videoFrameSeek(video)
+      let from = frameRef.current?.at === video.currentTime ? frameRef.current : null
+      if (!from) {
+        // Playback or a seek ended somewhere inside a frame: ask where that frame starts.
+        const here = Math.min(video.currentTime + 0.00005, video.duration)
+        from = { start: await seek(here) ?? here, gap: frameRef.current?.gap || 0, at: here }
+      }
+      const next = await stepFrame(seek, from, direction, video.duration)
+      frameRef.current = videoRef.current === video ? { ...next, at: video.currentTime } : null
+    } finally {
+      stepping.current = false
+    }
+  }, [])
+
   const changeVolume = useCallback((nextVolume: number) => {
     const next = Math.max(0, Math.min(1, nextVolume))
     setVolume(next)
@@ -435,9 +534,34 @@ function App() {
 
   useEffect(() => {
     if (!toast) return
-    const timer = setTimeout(() => setToast(null), 4200)
+    const timer = setTimeout(() => showToast(null), toast.action ? 9000 : 4200)
     return () => clearTimeout(timer)
   }, [toast])
+
+  useEffect(() => {
+    if (!playing) return
+    const timer = setInterval(savePosition, POSITION_SAVE_MS)
+    return () => clearInterval(timer)
+  }, [playing, savePosition])
+
+  useEffect(() => {
+    window.addEventListener('pagehide', savePosition)
+    return () => window.removeEventListener('pagehide', savePosition)
+  }, [savePosition])
+
+  useEffect(() => {
+    if (!file) return
+    let current = true
+    void window.simpleVideo.adjacentVideos(file.path).then((value) => { if (current) setAdjacent(value) }, () => {})
+    return () => { current = false }
+  }, [file])
+
+  const subtitleUrl = subtitles?.url
+  useEffect(() => subtitleUrl ? () => URL.revokeObjectURL(subtitleUrl) : undefined, [subtitleUrl])
+
+  useEffect(() => {
+    for (const track of videoRef.current?.textTracks || []) track.mode = subtitlesOn ? 'showing' : 'hidden'
+  }, [subtitleUrl, subtitlesOn])
 
   useEffect(() => {
     if (!frameContextMenu) return
@@ -578,6 +702,19 @@ function App() {
         event.preventDefault()
         changeVolume(volume - 0.05)
         revealControls()
+      } else if (key === ',' || key === '.') {
+        event.preventDefault()
+        void stepOneFrame(key === '.' ? 1 : -1)
+        revealControls()
+      } else if (key === 'n') {
+        void openAdjacent('next')
+      } else if (key === 'p') {
+        void openAdjacent('previous')
+      } else if (key === 'r') {
+        setLoop((value) => !value)
+        setToast(loop ? 'Loop is off.' : 'Loop is on.')
+      } else if (key === 'c') {
+        toggleSubtitles()
       } else if (key === 'm') {
         setMuted((value) => !value)
       } else if (key === 'f') {
@@ -596,7 +733,7 @@ function App() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [changeVolume, chooseFile, closePrintDialog, copyCurrentFrame, exportBusy, exportOpen, file, frameContextMenu, fullscreen, openExportDialog, openPrintDialog, printOpening, printSession, rate, revealControls, seekBy, selectRate, shortcutsOpen, togglePlay, volume])
+  }, [changeVolume, chooseFile, closePrintDialog, copyCurrentFrame, exportBusy, exportOpen, file, frameContextMenu, fullscreen, loop, openAdjacent, openExportDialog, openPrintDialog, printOpening, printSession, rate, revealControls, seekBy, selectRate, setToast, shortcutsOpen, stepOneFrame, togglePlay, toggleSubtitles, volume])
 
   /** A click on a player button must not leave Space bound to that button; Tab still focuses it. */
   const keepKeyboardOnPlayer = (event: React.MouseEvent) => {
@@ -622,14 +759,22 @@ function App() {
     const paths = Array.from(event.dataTransfer.files)
       .map((item) => window.simpleVideo.pathForFile(item))
       .filter((item): item is string => Boolean(item))
-      .filter((item) => SUPPORTED_EXTENSIONS.some((extension) => item.toLowerCase().endsWith(`.${extension}`)))
-    if (!paths.length) {
-      setToast('Drop a supported video file here.')
+    const videos = paths.filter((item) => hasExtension(item, SUPPORTED_EXTENSIONS))
+    const subtitlePath = paths.find((item) => hasExtension(item, SUBTITLE_EXTENSIONS))
+    if (!videos.length && !(subtitlePath && file)) {
+      setToast(subtitlePath ? 'Open a video first, then drop its subtitles.' : 'Drop a supported video or subtitle file here.')
       return
     }
-    await openPath(paths[0])
-    if (paths.length > 1) {
-      const results = await Promise.allSettled(paths.slice(1).map((item) => window.simpleVideo.openInNewWindow(item)))
+    if (videos.length && !await openPath(videos[0])) return
+    if (subtitlePath) {
+      try {
+        showSubtitles(await window.simpleVideo.openSubtitlePath(subtitlePath))
+      } catch (error) {
+        setToast(errorMessage(error))
+      }
+    }
+    if (videos.length > 1) {
+      const results = await Promise.allSettled(videos.slice(1).map((item) => window.simpleVideo.openInNewWindow(item)))
       if (results.some((result) => result.status === 'rejected')) {
         setToast('One or more additional videos could not be opened.')
       }
@@ -647,6 +792,11 @@ function App() {
 
   const clearCurrent = () => {
     videoRef.current?.pause()
+    savePosition()
+    playingPath.current = null
+    setSubtitles(null)
+    setAdjacent(null)
+    showToast(null)
     if (fullscreen) window.simpleVideo.exitFullscreen()
     setFile(null)
     setPlaying(false)
@@ -728,6 +878,7 @@ function App() {
                 ref={videoRef}
                 className={`video-element fit-${fit}`}
                 src={file.url}
+                loop={loop}
                 preload="metadata"
                 playsInline
                 onClick={togglePlay}
@@ -738,12 +889,21 @@ function App() {
                   setResolution({ width: video.videoWidth, height: video.videoHeight })
                   setMediaError(null)
                   setLoading(false)
+                  if (file.resumeAt && file.resumeAt < video.duration) {
+                    video.currentTime = file.resumeAt
+                    showToast({
+                      text: `Resumed at ${formatTime(file.resumeAt)}.`,
+                      action: { label: 'Start over', run: () => { video.currentTime = 0 } },
+                    })
+                  }
+                  if (playWhenLoaded.current) void video.play().catch(() => {})
+                  playWhenLoaded.current = false
                 }}
                 onCanPlay={() => setLoading(false)}
                 onDurationChange={(event) => setDuration(Number.isFinite(event.currentTarget.duration) ? event.currentTarget.duration : 0)}
                 onPlay={() => setPlaying(true)}
-                onPause={() => setPlaying(false)}
-                onEnded={() => setPlaying(false)}
+                onPause={() => { setPlaying(false); savePosition() }}
+                onEnded={() => { setPlaying(false); savePosition() }}
                 onError={(event) => {
                   const video = event.currentTarget
                   const code = video.error?.code
@@ -760,7 +920,18 @@ function App() {
                     setMediaError(message)
                   })()
                 }}
-              />
+              >
+                {subtitles && (
+                  <track
+                    key={subtitles.url}
+                    kind="subtitles"
+                    label={subtitles.name}
+                    src={subtitles.url}
+                    default
+                    onError={() => { setSubtitles(null); setToast('These subtitles could not be read.') }}
+                  />
+                )}
+              </video>
               {frameContextMenu && (
                 <div ref={frameContextMenuRef} className="video-context-menu" role="menu" aria-label="Video frame menu" style={{ left: frameContextMenu.x, top: frameContextMenu.y }}>
                   <button role="menuitem" disabled={copyingFrame || loading || Boolean(mediaError)} onClick={() => { setFrameContextMenu(null); void copyCurrentFrame() }}><Copy /><span>{copyingFrame ? 'Copying frame…' : 'Copy current frame'}</span><kbd>Ctrl C</kbd></button>
@@ -805,6 +976,9 @@ function App() {
                     <button type="button" onClick={() => void chooseFile()}><FolderOpen /><span>Open another video</span><kbd>Ctrl O</kbd></button>
                     <button type="button" onClick={openExportDialog}><Download /><span>Export As</span><kbd>Ctrl Shift E</kbd></button>
                     <button type="button" onClick={() => void openPrintDialog()}><Printer /><span>Print current frame</span><kbd>Ctrl P</kbd></button>
+                    <button type="button" onClick={() => { setMoreOpen(false); void chooseSubtitles() }}><Captions /><span>Load subtitles…</span></button>
+                    {subtitles && <button type="button" onClick={() => { setMoreOpen(false); toggleSubtitles() }}><Captions /><span>{subtitlesOn ? 'Hide subtitles' : 'Show subtitles'}</span><kbd>C</kbd></button>}
+                    <button type="button" onClick={() => { setMoreOpen(false); setLoop(!loop) }} aria-pressed={loop}><Repeat /><span>{loop ? 'Stop looping' : 'Loop video'}</span><kbd>R</kbd></button>
                     <button type="button" onClick={() => window.simpleVideo.openInNewWindow(file.path)}><Plus /><span>Open in new window</span></button>
                     <button type="button" onClick={() => window.simpleVideo.revealFile(file.path)}><FileVideo2 /><span>Show in folder</span></button>
                     <button type="button" onClick={() => setShortcutsOpen(true)}><Keyboard /><span>Keyboard shortcuts</span><kbd>?</kbd></button>
@@ -835,6 +1009,12 @@ function App() {
               <Timeline key={openGeneration} videoRef={videoRef} active={controlsVisible} />
               <div className="control-row">
                 <button className="play-button" type="button" onClick={togglePlay} aria-label={playing ? 'Pause' : 'Play'}>{playing ? <Pause /> : <Play />}</button>
+                {adjacent && adjacent.total > 1 && (
+                  <>
+                    <button type="button" disabled={!adjacent.previous} onClick={() => void openAdjacent('previous')} aria-label="Previous video in folder" title="Previous video in folder (P)"><SkipBack /></button>
+                    <button type="button" disabled={!adjacent.next} onClick={() => void openAdjacent('next')} aria-label="Next video in folder" title="Next video in folder (N)"><SkipForward /></button>
+                  </>
+                )}
                 <button type="button" onClick={() => setMuted((value) => !value)} aria-label={muted ? 'Unmute' : 'Mute'}>{volumeIcon}</button>
                 <input
                   className="volume-range"
@@ -885,7 +1065,7 @@ function App() {
       )}
       {file && printSession && <PrintDialog session={printSession} onClose={closePrintDialog} />}
       {shortcutsOpen && <Shortcuts onClose={() => setShortcutsOpen(false)} />}
-      {toast && <div className="toast" role="status">{toast}<button type="button" onClick={() => setToast(null)}><X /></button></div>}
+      {toast && <div className="toast" role="status">{toast.text}{toast.action && <button className="toast-action" type="button" onClick={() => { toast.action?.run(); showToast(null) }}>{toast.action.label}</button>}<button type="button" aria-label="Dismiss" onClick={() => showToast(null)}><X /></button></div>}
     </main>
   )
 }
@@ -1030,12 +1210,18 @@ function Shortcuts({ onClose }: { onClose: () => void }) {
     ['Seek 10 seconds', 'J / L'],
     ['Volume', '↑ / ↓'],
     ['Mute', 'M'],
+    ['One frame back / forward', ', / .'],
     ['Playback speed', '[ / ]'],
     ['Beginning / end', 'Home / End'],
+    ['Loop', 'R'],
+    ['Subtitles', 'C'],
+    ['Previous / next in folder', 'P / N'],
     ['Fullscreen', 'F'],
+    ['Copy current frame', 'Ctrl C'],
     ['Open video', 'Ctrl O'],
     ['Export As', 'Ctrl Shift E'],
     ['Print current frame', 'Ctrl P'],
+    ['This list', '?'],
   ]
   return (
     <div className="modal-backdrop" onMouseDown={(event) => event.currentTarget === event.target && onClose()}>

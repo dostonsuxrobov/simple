@@ -85,6 +85,9 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .video-element.fit-contain { width: 100%; height: 100%; object-fit: contain; }
 .video-element.fit-cover { width: 100%; height: 100%; object-fit: cover; }
 .video-element.fit-actual { width: auto; height: auto; max-width: none; max-height: none; object-fit: none; }
+.video-element::cue { background: rgb(0 0 0 / .75); color: #fff; font-family: inherit; }
+/* Subtitles move up while the controls cover the bottom of the picture. */
+.player-shell:not(.controls-hidden) .video-element::-webkit-media-text-track-container { transform: translateY(-96px); }
 .center-play { position: absolute; left: 50%; top: 50%; width: 66px; height: 66px; display: grid; place-items: center; transform: translate(-50%,-50%); border: 1px solid rgba(255,255,255,.34); border-radius: 50%; background: rgba(10,10,10,.72); color: #fff; box-shadow: 0 7px 30px rgba(0,0,0,.4); transition: transform 120ms, background 120ms; }
 .center-play:hover { transform: translate(-50%,-50%) scale(1.05); background: rgba(32,32,32,.86); }
 .center-play svg { width: 27px; height: 27px; margin-left: 3px; fill: currentColor; stroke-width: 1.2; }
@@ -155,6 +158,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .control-row { height: 36px; display: flex; align-items: center; gap: 3px; padding-top: 5px; }
 .control-row > button { width: 32px; height: 32px; display: grid; place-items: center; flex: none; border: 0; border-radius: 6px; background: transparent; color: #fff; }
 .control-row > button:hover { background: rgba(255,255,255,.13); }
+.control-row > button:disabled { opacity: .4; }
 .control-row > button svg { width: 17px; height: 17px; }
 .control-row .play-button { width: 36px; }
 .play-button svg { fill: currentColor; stroke-width: 1.2; }
@@ -182,7 +186,8 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .modal-heading > button { width: 28px; height: 28px; display: grid; place-items: center; border: 0; border-radius: 6px; background: transparent; }
 .modal-heading > button:hover { background: #eee; }
 .modal-heading > button svg { width: 14px; height: 14px; }
-.shortcut-list { overflow: hidden; border: 1px solid #ddd; border-radius: 9px; }
+.shortcut-list { max-height: min(60vh, 520px); overflow-y: auto; }
+.shortcut-list { border: 1px solid #ddd; border-radius: 9px; }
 .shortcut-list > div { min-height: 38px; display: flex; align-items: center; justify-content: space-between; padding: 0 11px; border-bottom: 1px solid #eee; font-size: 11px; }
 .shortcut-list > div:last-child { border-bottom: 0; }
 kbd { font-family: inherit; }
@@ -280,8 +285,11 @@ kbd { font-family: inherit; }
 .video-print-preview-updating { position: absolute; left: 50%; top: 10px; display: flex; align-items: center; gap: 6px; transform: translateX(-50%); padding: 7px 9px; border: 1px solid #c8ceca; border-radius: 7px; background: rgba(255,255,255,.94); color: #444; box-shadow: 0 3px 10px rgba(0,0,0,.14); font-size: 8.5px; }
 .video-print-preview-updating svg { width: 14px; height: 14px; }
 .toast { position: fixed; z-index: 400; left: 50%; bottom: 28px; max-width: min(520px,calc(100% - 30px)); display: flex; align-items: center; gap: 10px; transform: translateX(-50%); padding: 10px 10px 10px 14px; border: 1px solid rgba(255,255,255,.2); border-radius: 9px; background: #181818; color: #fff; box-shadow: 0 10px 34px rgba(0,0,0,.32); font-size: 11px; }
+
 .toast button { width: 24px; height: 24px; display: grid; place-items: center; flex: none; border: 0; border-radius: 5px; background: transparent; color: #fff; }
 .toast button:hover { background: rgba(255,255,255,.14); }
+.toast .toast-action { width: auto; padding: 0 10px; background: #fff; color: #111; font-weight: 600; }
+.toast .toast-action:hover { background: #ddd; }
 .toast svg { width: 13px; height: 13px; }
 .video-context-menu { position: fixed; z-index: 420; width: 218px; padding: 5px; border: 1px solid #3d3d3d; border-radius: 9px; background: rgba(25,25,25,.98); color: #fff; box-shadow: 0 16px 42px rgba(0,0,0,.42); }
 .video-context-menu button { width: 100%; min-height: 32px; display: grid; grid-template-columns: 18px minmax(0,1fr) auto; align-items: center; gap: 7px; padding: 0 8px; border: 0; border-radius: 6px; background: transparent; color: inherit; text-align: left; font-size: 10px; }

@@ -8,6 +8,20 @@ declare global {
     size: number
     modifiedAt: number
     extension: string
+    /** Where playback stopped last time, in seconds. */
+    resumeAt: number | null
+  }
+
+  interface AdjacentVideos {
+    previous: string | null
+    next: string | null
+    index: number
+    total: number
+  }
+
+  interface SubtitleFile {
+    name: string
+    text: string
   }
 
   interface RecentVideo {
@@ -80,6 +94,11 @@ declare global {
       listRecents: () => Promise<RecentVideo[]>
       removeRecent: (filePath: string) => Promise<RecentVideo[]>
       clearRecents: () => Promise<RecentVideo[]>
+      /** Stored with the recent entry; the main process decides whether it is worth resuming at. */
+      savePosition: (payload: { path: string; position: number; duration: number }) => void
+      adjacentVideos: (filePath: string) => Promise<AdjacentVideos>
+      openSubtitles: (videoPath: string) => Promise<SubtitleFile | null>
+      openSubtitlePath: (filePath: string) => Promise<SubtitleFile>
       revealFile: (filePath: string) => Promise<boolean>
       exportOriginalCopy: (filePath: string) => Promise<VideoExportResult>
       exportFrame: (payload: VideoFrameExportPayload) => Promise<VideoExportResult>

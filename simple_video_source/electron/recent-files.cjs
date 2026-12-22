@@ -12,6 +12,25 @@ function recentIdentity(filePath, platform = process.platform) {
   return platform === 'win32' ? resolved.toLowerCase() : resolved
 }
 
+/** The first seconds are no place to resume at, and neither are the credits. */
+const RESUME_FROM = 5
+
+/**
+ * Where to continue a video stopped at `position`, or null when it should start
+ * at the beginning next time (barely started, or as good as finished).
+ */
+function resumablePosition(position, duration) {
+  if (!Number.isFinite(position) || !Number.isFinite(duration) || position < RESUME_FROM) return null
+  const ending = Math.max(RESUME_FROM, Math.min(30, duration * 0.03))
+  return position < duration - ending ? position : null
+}
+
+function recentEntry(resolved, openedAt, position) {
+  const entry = { path: resolved, name: path.basename(resolved), openedAt }
+  if (Number.isFinite(position) && position > 0) entry.position = position
+  return entry
+}
+
 function validRecent(item) {
   return item
     && typeof item.path === 'string'
@@ -30,7 +49,7 @@ function sanitizeRecents(value, platform = process.platform) {
     const identity = recentIdentity(resolved, platform)
     if (seen.has(identity)) continue
     seen.add(identity)
-    result.push({ path: resolved, name: path.basename(resolved), openedAt: item.openedAt })
+    result.push(recentEntry(resolved, item.openedAt, item.position))
     if (result.length === RECENT_LIMIT) break
   }
   return result
@@ -39,7 +58,13 @@ function sanitizeRecents(value, platform = process.platform) {
 function mergeRecent(recents, filePath, openedAt = Date.now(), platform = process.platform) {
   const resolved = path.resolve(filePath)
   const remaining = removeRecent(recents, resolved, platform)
-  return [{ path: resolved, name: path.basename(resolved), openedAt }, ...remaining].slice(0, RECENT_LIMIT)
+  const position = findRecent(recents, resolved, platform)?.position
+  return [recentEntry(resolved, openedAt, position), ...remaining].slice(0, RECENT_LIMIT)
+}
+
+function findRecent(recents, filePath, platform = process.platform) {
+  const identity = recentIdentity(filePath, platform)
+  return sanitizeRecents(recents, platform).find((item) => recentIdentity(item.path, platform) === identity)
 }
 
 function removeRecent(recents, filePath, platform = process.platform) {
@@ -82,8 +107,9 @@ function createRecentStore(statePath) {
 
   function mutate(updater) {
     const mutation = queue.then(async () => {
-      const next = sanitizeRecents(updater(await read()))
-      await write(next)
+      const current = await read()
+      const next = sanitizeRecents(updater(current))
+      if (JSON.stringify(next) !== JSON.stringify(current)) await write(next)
       return next
     })
     queue = mutation.then(() => undefined, () => undefined)
@@ -98,9 +124,20 @@ function createRecentStore(statePath) {
     add: (filePath) => mutate((current) => mergeRecent(current, filePath)),
     remove: (filePath) => mutate((current) => removeRecent(current, filePath)),
     clear: () => mutate(() => []),
+    /** Remembers where this video was stopped; a video no longer in the list stays forgotten. */
+    setPosition: (filePath, position, duration) => mutate((current) => {
+      const entry = findRecent(current, filePath)
+      return current.map((item) => (item.path === entry?.path
+        ? recentEntry(item.path, item.openedAt, resumablePosition(position, duration))
+        : item))
+    }),
+    async position(filePath) {
+      await queue
+      return findRecent(await read().catch(() => []), filePath)?.position ?? null
+    },
     /** Resolves once everything asked for so far is on disk (or has failed). */
     idle: () => queue,
   }
 }
 
-module.exports = { RECENT_LIMIT, createRecentStore, mergeRecent, recentIdentity, removeRecent, sanitizeRecents }
+module.exports = { RECENT_LIMIT, createRecentStore, mergeRecent, recentIdentity, removeRecent, resumablePosition, sanitizeRecents }

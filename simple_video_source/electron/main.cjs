@@ -8,6 +8,8 @@ const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { SUPPORTED_EXTENSIONS, isSupportedVideoPath, supportedPaths } = require('./routing.cjs')
 const { createRecentStore } = require('./recent-files.cjs')
+const { adjacentVideos } = require('./folder-videos.cjs')
+const { SUBTITLE_EXTENSIONS, readSubtitle } = require('./subtitle-files.cjs')
 const {
   FRAME_FORMATS,
   assertCopyTarget,
@@ -50,6 +52,7 @@ async function checkedVideo(filePath) {
 
 async function videoPayload(filePath) {
   const { resolved, stat } = await checkedVideo(filePath)
+  const resumeAt = await recents.position(resolved)
   // The list is a convenience: a full disk or a read-only profile must not stop playback.
   recents.add(resolved).catch((error) => console.warn(`The recent-video list could not be saved: ${error.message}`))
   return {
@@ -59,6 +62,7 @@ async function videoPayload(filePath) {
     size: stat.size,
     modifiedAt: stat.mtimeMs,
     extension: path.extname(resolved).slice(1).toUpperCase(),
+    resumeAt,
   }
 }
 
@@ -297,6 +301,22 @@ function registerIpc() {
   ipcMain.handle('recent:list', () => recents.list())
   ipcMain.handle('recent:remove', (_event, filePath) => recents.remove(String(filePath || '')))
   ipcMain.handle('recent:clear', () => recents.clear())
+  // One-way: it is also sent while the window closes, when no answer would arrive.
+  ipcMain.on('recent:position', (_event, payload) => {
+    if (!payload || typeof payload.path !== 'string') return
+    recents.setPosition(payload.path, Number(payload.position), Number(payload.duration)).catch(() => {})
+  })
+  ipcMain.handle('file:adjacent', async (_event, filePath) => adjacentVideos((await checkedVideo(filePath)).resolved))
+  ipcMain.handle('subtitles:open-path', (_event, filePath) => readSubtitle(filePath))
+  ipcMain.handle('subtitles:open-dialog', async (event, videoPath) => {
+    const result = await showOpenDialogFor(event, {
+      title: 'Load subtitles',
+      ...(typeof videoPath === 'string' && isSupportedVideoPath(videoPath) ? { defaultPath: path.dirname(path.resolve(videoPath)) } : {}),
+      properties: ['openFile'],
+      filters: [{ name: 'Subtitles', extensions: SUBTITLE_EXTENSIONS.map((extension) => extension.slice(1)) }],
+    })
+    return result.canceled || !result.filePaths[0] ? null : readSubtitle(result.filePaths[0])
+  })
   ipcMain.handle('shell:show-item', (_event, filePath) => {
     if (typeof filePath !== 'string' || !isSupportedVideoPath(filePath)) return false
     shell.showItemInFolder(path.resolve(filePath))
