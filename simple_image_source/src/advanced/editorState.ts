@@ -100,6 +100,7 @@ export const DEFAULT_EDITOR_STATE: EditorState = freeze({
   view: { zoom: 1, offsetX: 0, offsetY: 0 },
   panels: DEFAULT_PANELS,
   rulers: false,
+  chosenLayers: [],
   lastFilter: null,
 } as EditorState)
 
@@ -522,6 +523,10 @@ export function createEditorStore(storageKey: string = EDITOR_STORAGE_KEY, optio
           case 'view':
             clean = sanitizeView(value, state.view)
             break
+          case 'chosenLayers':
+            if (!Array.isArray(value)) continue
+            clean = value.filter((id) => typeof id === 'string')
+            break
           case 'lastFilter':
             if (value !== null && (typeof value !== 'object' || typeof (value as { type?: unknown }).type !== 'string')) continue
             break
@@ -531,7 +536,7 @@ export function createEditorStore(storageKey: string = EDITOR_STORAGE_KEY, optio
         if ((next as Record<string, unknown>)[key] === clean) continue
         next[key] = clean
         changed = true
-        if (key !== 'view' && key !== 'lastFilter') persistent = true
+        if (key !== 'view' && key !== 'lastFilter' && key !== 'chosenLayers') persistent = true
       }
       if (!changed) return
       const nextState = next as unknown as EditorState

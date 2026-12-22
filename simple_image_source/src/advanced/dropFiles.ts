@@ -18,7 +18,7 @@ import { fitInside } from './toolGeometry.ts'
 const PDF_LAYER_PAGES = 10
 
 /** Where dropped layers go: centred on a document point, or into the stack at an index (0 = bottom). */
-export type DropPlace = { readonly point: Point } | { readonly index: number } | null
+export type DropPlace = { readonly point: Point } | { readonly index: number; readonly parentId?: LayerId | null } | null
 
 /** Reads one dropped item; tests replace the browser decoding. Pages of a PDF arrive one by one. */
 export type DropDecoder = (source: File | string, canvas: Size, add: (image: PlacedImage) => boolean) => Promise<string | null>

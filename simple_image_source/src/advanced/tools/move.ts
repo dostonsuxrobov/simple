@@ -13,8 +13,10 @@
 // The drag is previewed through the compositor at the display level, so the layer keeps its place in the
 // stack, its blend mode and opacity while it moves; releasing records exactly one history step.
 import type { IntRect, Point } from '../../imaging/types.ts'
-import type { DocumentState, Layer, LayerId, ToolContext, ToolPointerEvent, ViewTransform } from '../types.ts'
-import { duplicateLayer, nextLayerName, pixelEditBlocker } from '../document.ts'
+import type { DocumentState, Layer, LayerId, ToolContext, ToolPointerEvent, Transaction, ViewTransform } from '../types.ts'
+import { LIMITS } from '../types.ts'
+import { duplicateBlock, nextLayerName, pixelEditBlocker } from '../document.ts'
+import { blockOf, isGroup, parentIdOf, positionLock, shownInGroups, treeBounds } from '../groups.ts'
 import { ensureMemory, layerBytes } from '../memory.ts'
 import { translateSelection } from '../selection.ts'
 import type { SnapLines, TransformFrame } from '../toolGeometry.ts'
@@ -33,10 +35,10 @@ import {
   isBackgroundLayer,
   isToolContext,
   layerIndexOf,
-  layerOrigin,
   layerPixelBounds,
   liftFloating,
   movedLayerPreview,
+  movingLayers,
   nextSelectionVersion,
   optionsOf,
   pixelSourceOf,
@@ -45,6 +47,7 @@ import {
   ROTATE_CURSOR,
   screenToDocDistance,
   setInteractive,
+  shiftLayers,
   snapTargets,
   strokeFramePath,
   toLevelRect,
@@ -60,6 +63,9 @@ import { createFreeTransform, drawFrame, SNAP_PX, TURN_REACH_PX } from './transf
 interface LayerDrag {
   readonly kind: 'layer'
   readonly layerId: LayerId
+  /** Everything that moves: the layer alone, or the groups and layers chosen with all they hold. */
+  readonly ids: readonly LayerId[]
+  readonly tops: readonly LayerId[]
   readonly start: Point
   dx: number
   dy: number
@@ -81,7 +87,8 @@ interface FloatDrag {
   readonly previewer: FloatingPreviewer
 }
 
-function lockedMessage(layer: Layer): string {
+function lockedMessage(state: DocumentState, moved: Layer): string {
+  const layer = positionLock(state.layers, moved) ?? moved
   return isBackgroundLayer(layer)
     ? `"${layer.name}" is locked in place. Convert it to a normal layer (Layer > Layer from Background), or select an area to move pixels.`
     : `"${layer.name}" is locked in place. Unlock its position in the Layers panel first.`
@@ -95,14 +102,14 @@ interface GuideDrag {
   at: number
 }
 
-/** Layers a drag cannot move: the Background and position-locked ones. */
-function fixedLayer(layer: Layer): boolean {
-  return layer.locks.position || isBackgroundLayer(layer)
+/** Layers a drag cannot move: the Background, and what is locked in place itself or with its group. */
+function fixedLayer(state: DocumentState, layer: Layer): boolean {
+  return isBackgroundLayer(layer) || positionLock(state.layers, layer) !== null
 }
 
 /** The picture everything else sits on: a fixed layer, or the bottom one when it fills the canvas. */
 function backdrop(state: DocumentState, layer: Layer): boolean {
-  if (fixedLayer(layer)) return true
+  if (fixedLayer(state, layer)) return true
   const bounds = layer === state.layers[0] ? layerPixelBounds(layer) : null
   return bounds !== null && bounds.x <= 0 && bounds.y <= 0 && bounds.x + bounds.width >= state.width && bounds.y + bounds.height >= state.height
 }
@@ -113,6 +120,53 @@ function directHit(ctx: ToolContext, frame: TransformFrame, point: Point): Retur
 
 function outlineOf(view: ViewTransform, r: IntRect): Point[] {
   return [{ x: r.x, y: r.y }, { x: r.x + r.width, y: r.y }, { x: r.x + r.width, y: r.y + r.height }, { x: r.x, y: r.y + r.height }].map((p) => toScreen(view, p))
+}
+
+export interface LayerCopies {
+  readonly tops: LayerId[]
+  readonly ids: LayerId[]
+  /** Puts the copies above the layers they were made from and makes the top one active. */
+  readonly insert: (tx: Transaction) => void
+}
+
+/** Copies of layers (groups with all they hold), or null after saying why there is no room. */
+export function copyLayers(ctx: ToolContext, tops: readonly LayerId[]): LayerCopies | null {
+  const state = ctx.store.getState()
+  const blocks = tops.map((id) => blockOf(state.layers, id)).filter((block) => block.length)
+  const originals = blocks.flat()
+  if (!originals.length) return null
+  if (state.layers.length + originals.length > LIMITS.maxLayers) {
+    ctx.host.notify(`A document can have at most ${LIMITS.maxLayers} layers. Merge or delete some layers first.`, 'error')
+    return null
+  }
+  const bytes = originals.reduce((sum, layer) => sum + layerBytes(layer).pixels + layerBytes(layer).mask, 0)
+  const room = ensureMemory(ctx.store, bytes, originals.length > 1 ? 'copy these layers' : 'copy this layer')
+  if (!room.ok) {
+    ctx.host.notify(room.message, 'error')
+    return null
+  }
+  const names: { layers: Pick<Layer, 'name'>[] } = { layers: [...state.layers] }
+  const copies = blocks.map((block) => {
+    const top = block[block.length - 1]
+    const made = duplicateBlock(state, top.id, nextLayerName(names, `${top.name} copy`))
+    names.layers.push(...made)
+    return { after: top, made }
+  })
+  return {
+    tops: copies.map(({ made }) => made[made.length - 1].id),
+    ids: copies.flatMap(({ made }) => made.map((layer) => layer.id)),
+    insert(tx) {
+      const last = copies[copies.length - 1].after
+      // One parent: the copies go together above the topmost original, in the same order.
+      const together = copies.every(({ after }) => parentIdOf(after) === parentIdOf(last))
+      for (const { after, made } of together ? [...copies].reverse() : copies) {
+        const at = layerIndexOf(tx.state, together ? last.id : after.id) + 1
+        // Groups first: each layer then finds its group directly above.
+        for (const layer of [...made].reverse()) tx.insertLayer(layer, at)
+      }
+      tx.setActiveLayer(copies[copies.length - 1].made[copies[copies.length - 1].made.length - 1].id)
+    },
+  }
 }
 
 export function createMoveTool(): AdvancedToolController {
@@ -134,11 +188,19 @@ export function createMoveTool(): AdvancedToolController {
   const pickAt = (state: DocumentState, point: Point): Layer | null => {
     const hit = topmostLayerAt(state, point)
     const active = activeLayerOf(state)
-    if (!active || !active.visible || hit === active || (hit && !backdrop(state, hit))) return hit
-    const bounds = fixedLayer(active) ? null : layerPixelBounds(active)
+    // What belongs to the chosen group or layers is dragged with them, not picked out of them.
+    if (active && hit && movingNow(state).ids.includes(hit.id)) return active
+    if (!active || !shownInGroups(state.layers, active) || (hit && !backdrop(state, hit))) return hit
+    const bounds = fixedLayer(state, active) ? null : movingBounds(state)
     const inside = bounds && point.x >= bounds.x && point.y >= bounds.y && point.x < bounds.x + bounds.width && point.y < bounds.y + bounds.height
     return inside ? active : hit
   }
+
+  /** The layers a drag takes along now. */
+  const movingNow = (state: DocumentState) => movingLayers(state, ctx?.editor.getState().chosenLayers ?? [])
+
+  /** Bounds of everything a drag takes along. */
+  const movingBounds = (state: DocumentState): IntRect | null => movingNow(state).tops.reduce<IntRect | null>((all, top) => union(all, treeBounds(state.layers, top, true)), null)
 
   const setHover = (event: ToolPointerEvent | null) => {
     if (!ctx) return
@@ -183,9 +245,9 @@ export function createMoveTool(): AdvancedToolController {
     if (!ctx || !optionsOf(ctx).move.showTransformControls) return null
     const state = ctx.store.getState()
     const layer = activeLayerOf(state)
-    if (!layer || layer.kind === 'adjustment' || !layer.visible) return null
-    if (fixedLayer(layer) && !(state.selection && layer.kind === 'raster')) return null
-    const bounds = state.selection && layer.kind === 'raster' ? state.selection.bounds : layerPixelBounds(layer)
+    if (!layer || layer.kind === 'adjustment' || !shownInGroups(state.layers, layer) || movingNow(state).tops.length > 1) return null
+    if (fixedLayer(state, layer) && !(state.selection && layer.kind === 'raster')) return null
+    const bounds = state.selection && layer.kind === 'raster' ? state.selection.bounds : treeBounds(state.layers, layer, true)
     return bounds ? createTransformFrame(bounds) : null
   }
 
@@ -228,6 +290,11 @@ export function createMoveTool(): AdvancedToolController {
   }
 
   const updateLayerPreview = (d: LayerDrag) => {
+    if (ctx && d.ids.length > 1) {
+      // Copies stay an outline until they are dropped.
+      ctx.compositor.setPreview(d.duplicate ? null : { kind: 'shift', layerId: d.layerId, ids: d.ids, dx: d.dx, dy: d.dy })
+      return
+    }
     if (!ctx || !d.source || !d.bounds || d.maskOnly) {
       ctx?.view.requestOverlay()
       return
@@ -259,19 +326,13 @@ export function createMoveTool(): AdvancedToolController {
     const layer = findLayer(state, d.layerId)
     if (!layer) return
     if (d.duplicate) {
-      const bytes = layerBytes(layer)
-      const room = ensureMemory(context.store, bytes.pixels + bytes.mask, 'copy this layer')
-      if (!room.ok) {
-        context.host.notify(room.message, 'error')
-        return
-      }
-      const copy = duplicateLayer(layer, nextLayerName(state, `${layer.name} copy`))
-      const origin = layerOrigin(copy)
+      const made = copyLayers(context, d.tops)
+      if (!made) return
       context.store.transact('Move', 'move', (tx) => {
-        tx.insertLayer(copy, layerIndexOf(tx.state, layer.id) + 1)
-        tx.updateLayer(copy.id, { offset: { x: origin.x + d.dx, y: origin.y + d.dy } })
-        tx.setActiveLayer(copy.id)
+        made.insert(tx)
+        shiftLayers(tx, made.ids, d.dx, d.dy)
       })
+      context.editor.update({ chosenLayers: made.tops })
       return
     }
     if (d.maskOnly && layer.mask) {
@@ -279,8 +340,7 @@ export function createMoveTool(): AdvancedToolController {
       context.store.transact('Move', 'move', (tx) => tx.setMask(layer.id, { ...mask, offsetX: mask.offsetX + d.dx, offsetY: mask.offsetY + d.dy }))
       return
     }
-    const origin = layerOrigin(layer)
-    context.store.transact('Move', 'move', (tx) => tx.updateLayer(layer.id, { offset: { x: origin.x + d.dx, y: origin.y + d.dy } }))
+    context.store.transact('Move', 'move', (tx) => shiftLayers(tx, d.ids, d.dx, d.dy))
   }
 
   /** Another layer a click here would pick. It goes before turning the active one. */
@@ -361,7 +421,7 @@ export function createMoveTool(): AdvancedToolController {
             }
             if (optionsOf(context).move.autoSelect === event.ctrl) return
             const state = context.store.getState()
-            const hit = topmostLayerAt(state, event.doc)
+            const hit = pickAt(state, event.doc)
             if (hit && hit.id !== state.activeLayerId) context.store.transact('Select Layer', 'layer', (tx) => tx.setActiveLayer(hit.id))
           })
           return
@@ -392,16 +452,17 @@ export function createMoveTool(): AdvancedToolController {
           context.host.notify('Select a layer to move.', 'error')
           return
         }
-        if (!layer.visible) {
+        const { tops, ids } = movingNow(state)
+        if (!shownInGroups(state.layers, layer)) {
           context.host.notify(`"${layer.name}" is hidden. Show it before moving it.`, 'error')
           return
         }
-        if (state.selection && layer.kind === 'raster') {
+        if (state.selection && layer.kind === 'raster' && tops.length === 1) {
           if (state.editTarget === 'mask') {
             context.host.notify('Moving selected pixels of a layer mask is not supported. Select the layer thumbnail to move its pixels.', 'error')
             return
           }
-          const blocker = pixelEditBlocker(layer, 'pixels')
+          const blocker = pixelEditBlocker(layer, 'pixels', state)
           if (blocker) {
             context.host.notify(blocker, 'error')
             return
@@ -412,23 +473,26 @@ export function createMoveTool(): AdvancedToolController {
           return
         }
         floating = null
-        const maskOnly = state.editTarget === 'mask' && Boolean(layer.mask) && !layer.mask?.linked && layer.kind !== 'adjustment'
-        if (!maskOnly && !event.alt && fixedLayer(layer)) {
-          refused = { message: lockedMessage(layer), screen: { x: event.screen.x, y: event.screen.y } }
+        const maskOnly = tops.length === 1 && state.editTarget === 'mask' && Boolean(layer.mask) && !layer.mask?.linked && layer.kind !== 'adjustment'
+        const fixed = tops.find((top) => fixedLayer(state, top))
+        if (!maskOnly && !event.alt && fixed) {
+          refused = { message: lockedMessage(state, fixed), screen: { x: event.screen.x, y: event.screen.y } }
           return
         }
         if (layer.kind === 'adjustment' && !layer.mask && !event.alt) return
         drag = {
           kind: 'layer',
           layerId: layer.id,
+          ids,
+          tops: tops.map((top) => top.id),
           start: { x: event.doc.x, y: event.doc.y },
           dx: 0,
           dy: 0,
           duplicate: event.alt,
           maskOnly,
           source: pixelSourceOf(layer),
-          bounds: layerPixelBounds(layer),
-          lines: maskOnly ? { xs: [], ys: [] } : snapTargets(context, event.alt ? null : layer.id),
+          bounds: movingBounds(state),
+          lines: maskOnly ? { xs: [], ys: [] } : snapTargets(context, event.alt ? [] : ids),
           guides: null,
         }
         setInteractive(context, true)
@@ -541,8 +605,9 @@ export function createMoveTool(): AdvancedToolController {
         const state = context.store.getState()
         const layer = activeLayerOf(state)
         if (!layer) return false
-        if (state.selection && layer.kind === 'raster') {
-          const blocker = state.editTarget === 'mask' ? 'Nudging selected pixels of a layer mask is not supported.' : pixelEditBlocker(layer, 'pixels')
+        const { tops, ids } = movingNow(state)
+        if (state.selection && layer.kind === 'raster' && tops.length === 1) {
+          const blocker = state.editTarget === 'mask' ? 'Nudging selected pixels of a layer mask is not supported.' : pixelEditBlocker(layer, 'pixels', state)
           if (blocker) {
             context.host.notify(blocker, 'error')
             return true
@@ -552,12 +617,12 @@ export function createMoveTool(): AdvancedToolController {
           return true
         }
         floating = null
-        if (layer.locks.position || isBackgroundLayer(layer)) {
-          context.host.notify(lockedMessage(layer), 'error')
+        const fixed = tops.find((top) => fixedLayer(state, top))
+        if (fixed) {
+          context.host.notify(lockedMessage(state, fixed), 'error')
           return true
         }
-        const origin = layerOrigin(layer)
-        context.store.transact('Nudge', 'move', (tx) => tx.updateLayer(layer.id, { offset: { x: origin.x + delta.x, y: origin.y + delta.y } }), { coalesceKey: 'nudge-move' })
+        context.store.transact('Nudge', 'move', (tx) => shiftLayers(tx, ids, delta.x, delta.y), { coalesceKey: 'nudge-move' })
       } catch (error) {
         reportError(context, error, 'The layer could not be moved.')
       }
@@ -588,6 +653,10 @@ export function createMoveTool(): AdvancedToolController {
       }
       const frame = controlsFrame()
       if (frame) drawFrame(context, view, frame, false)
+      else if (ctx && optionsOf(ctx).move.showTransformControls && movingNow(ctx.store.getState()).tops.length > 1) {
+        const bounds = movingBounds(ctx.store.getState())
+        if (bounds) strokeFramePath(context, outlineOf(view, bounds), true)
+      }
     },
     hasSession: () => Boolean(transform && transform.hasSession()),
     commitSession(): void {

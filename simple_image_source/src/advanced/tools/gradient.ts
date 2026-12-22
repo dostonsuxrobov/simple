@@ -89,7 +89,7 @@ export function createGradientTool(): AdvancedToolController {
     const now = context.store.getState()
     if (now.width !== state.width || now.height !== state.height) return
     const layer = findLayer(now, target.layer.id)
-    if (!layer || pixelEditBlocker(layer, target.target)) return
+    if (!layer || pixelEditBlocker(layer, target.target, now)) return
     const coverage = now.selection ? cropMask(now.selection.mask, rect).data : null
     context.store.transact('Gradient', 'gradient', (tx) => {
       const editor = tx.editPixels(layer.id, target.target)

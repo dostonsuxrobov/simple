@@ -6,6 +6,10 @@
 //   out = transparent
 //   for each unit bottom to top (a layer, or a clipping group = base + the clipped layers above it):
 //     skip when the base is hidden (its clipped layers are hidden too)
+//     a layer group (groups.ts): its layers are the units of a list of their own.
+//       pass through, full opacity, no mask: those units are drawn as if there were no group
+//       pass through otherwise: R = copy of out; draw them on R; out = mix(out, R, mask * opacity), premultiplied
+//       isolated (or clipped, or a clipping base): draw them on transparent, then use the result as one layer
 //     single layer: draw(out, layer)
 //     group:        G = transparent; draw(G, base, opacity 1, normal)        (base mask applied here)
 //                   for each clipped C: draw(G, C) with G's alpha locked      (source-atop)
@@ -43,6 +47,7 @@ import { progressReporter, throwIfAborted } from '../imaging/buffer.ts'
 import { hash2, hashString, mixSeed } from '../imaging/random.ts'
 import { MAX_LEVEL, levelOffset, levelSize, readMaskLevel, readSurfaceLevel } from './pyramid.ts'
 import { tileIndex, toIntRect } from './tiles.ts'
+import { ancestorsOf, blockStart, isGroup } from './groups.ts'
 
 export type CompositeDocument = Pick<DocumentState, 'width' | 'height' | 'layers'>
 
@@ -55,7 +60,8 @@ const ACC = 0
 const SRC = 1
 const T1 = 2
 const T0 = 3
-const GROUP = 4
+/** Two more per nesting depth: the clipping group and the contents of the layer group being drawn there. */
+const DEPTH = 4
 const COV = 0
 const SEL = 1
 
@@ -112,6 +118,16 @@ function clamp01(value: number): number {
 }
 
 function propsOf(layer: Layer, preview: CompositePreview | null): LayerProps {
+  const props = previewedProps(layer, preview)
+  return passesThrough(layer, preview) ? { ...props, blendMode: 'normal' } : props
+}
+
+function passesThrough(layer: Layer, preview: CompositePreview | null): boolean {
+  if (!isGroup(layer) || !layer.passThrough) return false
+  return !(preview && preview.kind === 'layer-props' && preview.layerId === layer.id && preview.blendMode !== undefined)
+}
+
+function previewedProps(layer: Layer, preview: CompositePreview | null): LayerProps {
   if (preview && preview.kind === 'layer-props' && preview.layerId === layer.id) {
     return {
       visible: preview.visible ?? layer.visible,
@@ -144,11 +160,52 @@ function seedOf(layer: Layer, level: number): number {
 interface PlanLayer {
   readonly layer: Layer
   readonly props: LayerProps
+  /** What is in a layer group; null for a layer with pixels or an adjustment. */
+  readonly units: readonly PlanUnit[] | null
+}
+
+/** The layer list as a tree: siblings bottom to top. */
+interface LayerNode {
+  readonly layer: Layer
+  readonly children: LayerNode[]
+}
+
+const trees = new WeakMap<readonly Layer[], readonly LayerNode[]>()
+
+function treeOf(layers: readonly Layer[]): readonly LayerNode[] {
+  const known = trees.get(layers)
+  if (known) return known
+  const root: LayerNode[] = []
+  const open: LayerNode[] = []
+  for (let index = layers.length - 1; index >= 0; index -= 1) {
+    const layer = layers[index]
+    const parent = layer.parentId ?? null
+    while (open.length && open[open.length - 1].layer.id !== parent) open.pop()
+    const node: LayerNode = { layer, children: [] }
+    // A layer whose group is not part of this list stands on its own.
+    ;(open.length ? open[open.length - 1].children : root).unshift(node)
+    if (isGroup(layer)) open.push(node)
+  }
+  trees.set(layers, root)
+  return root
+}
+
+/** The layer as the 'shift' preview shows it: what a move by (dx, dy) would leave. */
+function shifted(layer: Layer, dx: number, dy: number): Layer {
+  const follows = layer.mask && (layer.mask.linked || layer.kind === 'adjustment')
+  const mask = layer.mask && follows ? { ...layer.mask, offsetX: layer.mask.offsetX + dx, offsetY: layer.mask.offsetY + dy } : layer.mask
+  if (layer.kind === 'raster') return { ...layer, mask, offsetX: layer.offsetX + dx, offsetY: layer.offsetY + dy }
+  if (layer.kind === 'text' || layer.kind === 'shape') {
+    return { ...layer, mask, raster: { ...layer.raster, offsetX: layer.raster.offsetX + dx, offsetY: layer.raster.offsetY + dy } }
+  }
+  return { ...layer, mask }
 }
 
 interface PlanUnit {
   readonly base: PlanLayer
   readonly clipped: readonly PlanLayer[]
+  /** A pass-through group that is partly transparent or masked. */
+  readonly through?: boolean
 }
 
 interface Plan {
@@ -158,36 +215,70 @@ interface Plan {
   readonly onlyMode: boolean
 }
 
+/** One preview is drawn tile by tile: its moved layers are made once. */
+let lastShift: { readonly preview: CompositePreview; readonly from: readonly Layer[]; readonly layers: readonly Layer[] } | null = null
+
 function planComposite(doc: CompositeDocument, options: CompositeOptions): Plan {
   const preview = options.preview ?? null
-  const all = doc.layers ?? []
+  let all: readonly Layer[] = doc.layers ?? []
+  if (preview && preview.kind === 'shift' && (preview.dx || preview.dy)) {
+    if (lastShift?.preview !== preview || lastShift.from !== all) {
+      lastShift = { preview, from: all, layers: all.map((layer) => (preview.ids.includes(layer.id) ? shifted(layer, preview.dx, preview.dy) : layer)) }
+    }
+    all = lastShift.layers
+  }
   if (options.onlyLayerId !== undefined && options.onlyLayerId !== null) {
-    return { units: [], only: all.find((layer) => layer.id === options.onlyLayerId) ?? null, onlyMode: true }
+    const only = all.findIndex((layer) => layer.id === options.onlyLayerId)
+    if (!isGroup(all[only])) return { units: [], only: all[only] ?? null, onlyMode: true }
+    return { units: planUnits(treeOf(all.slice(blockStart(all, only), only)), preview), only: null, onlyMode: false }
   }
   let layers: readonly Layer[] = all
   if (options.belowLayerId !== undefined && options.belowLayerId !== null) {
     const index = all.findIndex((layer) => layer.id === options.belowLayerId)
-    if (index >= 0) layers = all.slice(0, options.includeBelowLayer ? index + 1 : index)
+    if (index >= 0) {
+      const above = ancestorsOf(all, all[index])
+      if (options.includeBelowLayer) {
+        // The groups around the layer keep their opacity, mask and blend mode for what is shown of them.
+        layers = [...all.slice(0, index + 1), ...above]
+      } else {
+        // What the layer is drawn on: inside an isolated group that is only what lies below it in there.
+        const isolated = above.find((group) => !passesThrough(group, preview))
+        const from = isolated ? blockStart(all, all.indexOf(isolated)) : 0
+        layers = [...all.slice(from, blockStart(all, index)), ...(isolated ? above.slice(0, above.indexOf(isolated)) : above)]
+      }
+    }
   }
+  return { units: planUnits(treeOf(layers), preview), only: null, onlyMode: false }
+}
+
+function planLayer(node: LayerNode, props: LayerProps, preview: CompositePreview | null): PlanLayer {
+  return { layer: node.layer, props, units: isGroup(node.layer) ? planUnits(node.children, preview) : null }
+}
+
+function planUnits(nodes: readonly LayerNode[], preview: CompositePreview | null): PlanUnit[] {
   // Clipped layers join the nearest non-clipped layer below; a clipped layer with nothing below is a base.
-  const groups: { base: Layer; clipped: Layer[] }[] = []
-  for (const layer of layers) {
+  const groups: { base: LayerNode; clipped: LayerNode[] }[] = []
+  for (const node of nodes) {
     const last = groups[groups.length - 1]
-    if (layer.clipped && last) last.clipped.push(layer)
-    else groups.push({ base: layer, clipped: [] })
+    if (node.layer.clipped && last) last.clipped.push(node)
+    else groups.push({ base: node, clipped: [] })
   }
   const units: PlanUnit[] = []
   for (const group of groups) {
-    const props = propsOf(group.base, preview)
+    const { layer } = group.base
+    const props = propsOf(layer, preview)
     if (!props.visible || props.opacity <= 0) continue
     const clipped: PlanLayer[] = []
-    for (const layer of group.clipped) {
-      const clippedProps = propsOf(layer, preview)
-      if (clippedProps.visible && clippedProps.opacity > 0) clipped.push({ layer, props: clippedProps })
+    for (const node of group.clipped) {
+      const clippedProps = propsOf(node.layer, preview)
+      if (clippedProps.visible && clippedProps.opacity > 0) clipped.push(planLayer(node, clippedProps, preview))
     }
-    units.push({ base: { layer: group.base, props }, clipped })
+    const base = planLayer(group.base, props, preview)
+    const through = !group.clipped.length && passesThrough(layer, preview)
+    if (through && props.opacity >= 1 && !(layer.mask && layer.mask.enabled)) units.push(...base.units as PlanUnit[])
+    else units.push({ base, clipped, through })
   }
-  return { units, only: null, onlyMode: false }
+  return units
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -427,18 +518,47 @@ function previewTargets(layer: Layer, preview: CompositePreview | null): boolean
   return Boolean(preview && preview.layerId === layer.id && (preview.kind === 'layer-pixels' || preview.kind === 'adjustment'))
 }
 
-/** Draws one layer onto `dst`. alphaLocked = inside a clipping group (source-atop). */
-function drawLayer(dst: Uint8ClampedArray, layer: Layer, opacity: number, mode: BlendMode, ctx: BlockContext, alphaLocked: boolean): void {
+/** True when a layer in `units` may have pixels in the block (adjustments alone show nothing on transparency). */
+function unitsTouch(units: readonly PlanUnit[], ctx: BlockContext): boolean {
+  return units.some(({ base, clipped }) => {
+    // What is clipped to an adjustment shows through its mask.
+    const parts = base.layer.kind === 'adjustment' ? clipped : [base]
+    return parts.some(({ layer, units: inner }) => {
+      if (inner) return unitsTouch(inner, ctx)
+      const source = layerPixelSource(layer)
+      return Boolean(source && (sourceTouches(source, ctx) || previewTargets(layer, ctx.preview)))
+    })
+  })
+}
+
+/** The pixels of a layer, or of everything in a layer group on its own; null when it has none in the block. */
+function sourcePixels(plan: PlanLayer, ctx: BlockContext, depth: number): Uint8ClampedArray | null {
+  const { layer, units } = plan
+  if (units) {
+    if (!unitsTouch(units, ctx)) return null
+    const contents = rgbaScratch(DEPTH + depth * 2 + 1, ctx.n)
+    contents.fill(0)
+    compositeUnits(units, contents, ctx, depth + 1, true)
+    return contents
+  }
+  const source = layerPixelSource(layer)
+  if (!source) return null
+  if (!sourceTouches(source, ctx) && !previewTargets(layer, ctx.preview)) return null
+  const src = rgbaScratch(SRC, ctx.n)
+  readLayerPixels(layer, source, ctx, src)
+  return src
+}
+
+/** Draws one layer or layer group onto `dst`. alphaLocked = inside a clipping group (source-atop). */
+function drawLayer(dst: Uint8ClampedArray, plan: PlanLayer, opacity: number, mode: BlendMode, ctx: BlockContext, depth: number, alphaLocked: boolean): void {
   if (opacity <= 0) return
+  const { layer } = plan
   if (layer.kind === 'adjustment') {
     drawAdjustment(dst, layer, opacity, mode, ctx)
     return
   }
-  const source = layerPixelSource(layer)
-  if (!source) return
-  if (!sourceTouches(source, ctx) && !previewTargets(layer, ctx.preview)) return
-  const src = rgbaScratch(SRC, ctx.n)
-  readLayerPixels(layer, source, ctx, src)
+  const src = sourcePixels(plan, ctx, depth)
+  if (!src) return
   let coverage = maskCoverage(layer, ctx)
   let blendMode = mode
   let amount = opacity
@@ -484,7 +604,7 @@ function mergeGroup(acc: Uint8ClampedArray, group: Uint8ClampedArray, base: Plan
  */
 function copyOntoEmpty(acc: Uint8ClampedArray, unit: PlanUnit, ctx: BlockContext): 'copied' | 'skipped' | 'no' {
   const { layer, props } = unit.base
-  if (unit.clipped.length || layer.kind === 'adjustment' || props.opacity < 1 || props.blendMode === 'dissolve') return 'no'
+  if (unit.clipped.length || layer.kind === 'adjustment' || layer.kind === 'group' || props.opacity < 1 || props.blendMode === 'dissolve') return 'no'
   if (layer.mask && layer.mask.enabled) return 'no'
   const source = layerPixelSource(layer)
   if (!source) return 'no'
@@ -501,6 +621,26 @@ function copyOntoEmpty(acc: Uint8ClampedArray, unit: PlanUnit, ctx: BlockContext
   return 'copied'
 }
 
+/** Draws a pass-through group that is partly transparent or masked: the picture with it, mixed into the one without. */
+function drawThrough(acc: Uint8ClampedArray, plan: PlanLayer, ctx: BlockContext, depth: number): void {
+  const units = plan.units ?? []
+  if (!units.length) return
+  const shown = rgbaScratch(DEPTH + depth * 2 + 1, ctx.n)
+  shown.set(acc)
+  compositeUnits(units, shown, ctx, depth + 1, false)
+  const coverage = maskCoverage(plan.layer, ctx)
+  for (let i = 0, p = 0; i < ctx.n; i += 1, p += 4) {
+    const weight = coverage ? plan.props.opacity * coverage[i] / 255 : plan.props.opacity
+    if (weight <= 0) continue
+    const a0 = acc[p + 3] * (1 - weight)
+    const a1 = shown[p + 3] * weight
+    const alpha = a0 + a1
+    if (alpha <= 0) continue
+    for (let c = p; c < p + 3; c += 1) acc[c] = (acc[c] * a0 + shown[c] * a1) / alpha
+    acc[p + 3] = alpha
+  }
+}
+
 function compositeBlock(plan: Plan, acc: Uint8ClampedArray, ctx: BlockContext): void {
   if (plan.onlyMode) {
     const layer = plan.only
@@ -511,8 +651,13 @@ function compositeBlock(plan: Plan, acc: Uint8ClampedArray, ctx: BlockContext): 
     readLayerPixels(layer, source, ctx, acc)
     return
   }
-  let empty = true
-  for (const unit of plan.units) {
+  compositeUnits(plan.units, acc, ctx, 0, true)
+}
+
+/** Draws `units` bottom to top onto `acc` (blank = nothing is on it yet). */
+function compositeUnits(units: readonly PlanUnit[], acc: Uint8ClampedArray, ctx: BlockContext, depth: number, blank: boolean): void {
+  let empty = blank
+  for (const unit of units) {
     const base = unit.base
     if (empty) {
       const shortcut = copyOntoEmpty(acc, unit, ctx)
@@ -523,16 +668,20 @@ function compositeBlock(plan: Plan, acc: Uint8ClampedArray, ctx: BlockContext): 
       }
     }
     empty = false
-    if (!unit.clipped.length) {
-      drawLayer(acc, base.layer, base.props.opacity, base.props.blendMode, ctx, false)
+    if (unit.through) {
+      drawThrough(acc, base, ctx, depth)
       continue
     }
-    const group = rgbaScratch(GROUP, ctx.n)
+    if (!unit.clipped.length) {
+      drawLayer(acc, base, base.props.opacity, base.props.blendMode, ctx, depth, false)
+      continue
+    }
+    const group = rgbaScratch(DEPTH + depth * 2, ctx.n)
     group.fill(0)
     if (base.layer.kind === 'adjustment') {
       // The adjustment affects what is below; the layers clipped to it show through its mask.
-      drawLayer(acc, base.layer, base.props.opacity, base.props.blendMode, ctx, false)
-      for (const clipped of unit.clipped) drawLayer(group, clipped.layer, clipped.props.opacity, clipped.props.blendMode, ctx, false)
+      drawLayer(acc, base, base.props.opacity, base.props.blendMode, ctx, depth, false)
+      for (const clipped of unit.clipped) drawLayer(group, clipped, clipped.props.opacity, clipped.props.blendMode, ctx, depth, false)
       const coverage = maskCoverage(base.layer, ctx)
       if (coverage) {
         for (let i = 0, p = 3; i < ctx.n; i += 1, p += 4) {
@@ -541,9 +690,9 @@ function compositeBlock(plan: Plan, acc: Uint8ClampedArray, ctx: BlockContext): 
         }
       }
     } else {
-      drawLayer(group, base.layer, 1, 'normal', ctx, false)
+      drawLayer(group, base, 1, 'normal', ctx, depth, false)
       if (!anyAlpha(group)) continue
-      for (const clipped of unit.clipped) drawLayer(group, clipped.layer, clipped.props.opacity, clipped.props.blendMode, ctx, true)
+      for (const clipped of unit.clipped) drawLayer(group, clipped, clipped.props.opacity, clipped.props.blendMode, ctx, depth, true)
     }
     mergeGroup(acc, group, base, ctx)
   }

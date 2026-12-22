@@ -31,11 +31,13 @@ import type {
   ToolController,
   ToolOptions,
   ToolPointerEvent,
+  Transaction,
   ViewTransform,
 } from '../types.ts'
 import { LIMITS, TILE_SIZE } from '../types.ts'
 import { createRasterLayer, joinNextStep, nextLayerName, pixelEditBlocker } from '../document.ts'
 import { compositeRect } from '../composite.ts'
+import { ancestorsOf, blockOf, effectiveLocks, isGroup, parentIdOf, placeForNew, selectedIds, shownInGroups, topmostOf } from '../groups.ts'
 import { applySelectionOp, selectionCoverage } from '../selection.ts'
 import { accumulateDab, compositeStroke, placeDabs } from '../../imaging/brush.ts'
 import type { BrushDynamics, DabCarry } from '../../imaging/brush.ts'
@@ -285,13 +287,35 @@ export function layerOrigin(layer: Layer): Point {
   return layer.mask ? { x: layer.mask.offsetX, y: layer.mask.offsetY } : { x: 0, y: 0 }
 }
 
+/** Everything the selected layers take along when they move: the layers, and what is in the groups among them. */
+export function movingLayers(state: DocumentState, chosen: readonly LayerId[]): { readonly tops: readonly Layer[]; readonly ids: readonly LayerId[] } {
+  const tops = topmostOf(state.layers, selectedIds(state, chosen))
+  return { tops, ids: tops.flatMap((top) => blockOf(state.layers, top.id).map((layer) => layer.id)) }
+}
+
+/** Moves the layers `ids` by whole pixels; linked masks go along. */
+export function shiftLayers(tx: Transaction, ids: readonly LayerId[], dx: number, dy: number): void {
+  if (!dx && !dy) return
+  for (const id of ids) {
+    const layer = findLayer(tx.state, id)
+    if (!layer || (isGroup(layer) && !layer.mask?.linked)) continue
+    const origin = layerOrigin(layer)
+    tx.updateLayer(id, { offset: { x: origin.x + dx, y: origin.y + dy } })
+  }
+}
+
+/** Pixels over a document rectangle: a layer's own, or what a group shows by itself. */
+export function readShownRect(state: DocumentState, layer: Layer, rect: IntRect): PixelBuffer {
+  return isGroup(layer) ? compositeRect(state, rect, { onlyLayerId: layer.id }) : readLayerRect(layer, rect)
+}
+
 /** What a moving layer snaps to: the canvas, the other visible layers and the ruler guides. */
-export function snapTargets(ctx: ToolContext, movingId: LayerId | null): SnapLines {
+export function snapTargets(ctx: ToolContext, moving: readonly LayerId[]): SnapLines {
   const state = ctx.store.getState()
   if (!optionsOf(ctx).move.snap) return { xs: [], ys: [] }
   const rects: IntRect[] = [canvasRect(state)]
   for (const layer of state.layers) {
-    if (layer.id === movingId || !layer.visible || layer.kind === 'adjustment' || isBackgroundLayer(layer)) continue
+    if (moving.includes(layer.id) || !shownInGroups(state.layers, layer) || layer.kind === 'adjustment' || isBackgroundLayer(layer)) continue
     const bounds = layerPixelBounds(layer)
     if (bounds) rects.push(bounds)
   }
@@ -325,10 +349,16 @@ export function topmostLayerAt(state: DocumentState, point: Point): Layer | null
   if (point.x < 0 || point.y < 0 || point.x >= state.width || point.y >= state.height) return null
   for (let index = state.layers.length - 1; index >= 0; index -= 1) {
     const layer = state.layers[index]
-    if (!layer.visible || layer.opacity <= 0 || layer.kind === 'adjustment') continue
+    if (!layer.visible || layer.opacity <= 0 || layer.kind === 'adjustment' || layer.kind === 'group') continue
+    if (!ancestorsOf(state.layers, layer).every((group) => group.visible && group.opacity > 0 && maskShowsAt(group.mask, point))) continue
     if (layerAlphaAt(layer, point.x, point.y) > 0) return layer
   }
   return null
+}
+
+function maskShowsAt(mask: LayerMask | null, point: Point): boolean {
+  if (!mask || !mask.enabled) return true
+  return mask.surface.read({ x: Math.floor(point.x) - mask.offsetX, y: Math.floor(point.y) - mask.offsetY, width: 1, height: 1 }).data[0] > 0
 }
 
 /**
@@ -339,7 +369,7 @@ export function topmostLayerAt(state: DocumentState, point: Point): Layer | null
 export async function sampleDocumentPixels(ctx: ToolContext, state: DocumentState, sample: SampleSource): Promise<PixelBuffer> {
   const rect = canvasRect(state)
   const active = activeLayerOf(state)
-  if (sample === 'current' && active && active.kind !== 'adjustment') return readLayerRect(active, rect)
+  if (sample === 'current' && active && active.kind !== 'adjustment') return readShownRect(state, active, rect)
   if (sample !== 'all' && active) return compositeRect(state, rect, { belowLayerId: active.id, includeBelowLayer: true })
   return ctx.compositor.flatten()
 }
@@ -421,6 +451,9 @@ export interface AutoLayer {
 export function needsPaintLayer(state: DocumentState): boolean {
   const layer = activeLayerOf(state)
   if (!layer || !layer.visible || (state.editTarget === 'mask' && layer.mask)) return false
+  // A locked or hidden group takes no new layer either: say so instead.
+  if (ancestorsOf(state.layers, layer).some((group) => group.locks.pixels || !group.visible)) return false
+  if (isGroup(layer) && layer.locks.pixels) return false
   return layer.kind !== 'raster' || layer.locks.pixels
 }
 
@@ -431,13 +464,16 @@ export function needsPaintLayer(state: DocumentState): boolean {
 function takePaintLayer(ctx: ToolContext, auto: AutoLayer): 'made' | 'taken' | null {
   const state = ctx.store.getState()
   const active = activeLayerOf(state) as Layer
+  const where = isGroup(active) && active.expanded ? `in "${active.name}"` : `above "${active.name}"`
   // Layers clipped to the active one stay clipped to it.
-  let index = layerIndexOf(state, active.id) + 1
-  while (index < state.layers.length && state.layers[index].clipped) index += 1
-  const above = state.layers[index]
-  if (above && above.kind === 'raster' && !above.isBackground && !above.mask && above.opacity === 1 && !pixelEditBlocker(above, 'pixels') && !above.surface.contentBounds()) {
+  const place = placeForNew(state)
+  const parentId = place.parentId
+  let index = place.index
+  if (parentId !== active.id) while (index < state.layers.length && state.layers[index].clipped && parentIdOf(state.layers[index]) === parentId) index += 1
+  const above = parentId === active.id ? state.layers[index - 1] : state.layers[index]
+  if (above && parentIdOf(above) === parentId && above.kind === 'raster' && !above.isBackground && !above.mask && above.opacity === 1 && !pixelEditBlocker(above, 'pixels') && !above.surface.contentBounds()) {
     ctx.store.transact('Select Layer', 'layer', (tx) => tx.setActiveLayer(above.id))
-    ctx.host.notify(`Painting on "${above.name}", above "${active.name}".`)
+    ctx.host.notify(`Painting on "${above.name}", ${where}.`)
     return 'taken'
   }
   if (state.layers.length >= LIMITS.maxLayers) {
@@ -446,11 +482,11 @@ function takePaintLayer(ctx: ToolContext, auto: AutoLayer): 'made' | 'taken' | n
   }
   const layer = createRasterLayer({ name: nextLayerName(state, auto.name) })
   ctx.store.transact(auto.label, auto.icon, (tx) => {
-    tx.insertLayer(layer, index)
+    tx.insertLayer(layer, index, parentId)
     tx.setActiveLayer(layer.id)
   })
   joinNextStep(ctx.store)
-  ctx.host.notify(`Painting on a new layer, "${layer.name}", above "${active.name}".`)
+  ctx.host.notify(`Painting on a new layer, "${layer.name}", ${where}.`)
   return 'made'
 }
 
@@ -465,7 +501,7 @@ export function resolvePaintTarget(ctx: ToolContext, options: { readonly allowMa
   const layer = activeLayerOf(state)
   let target: EditTarget = state.editTarget === 'mask' && layer?.mask ? 'mask' : 'pixels'
   if (target === 'mask' && options.allowMask === false) target = 'pixels'
-  const blocker = pixelEditBlocker(layer, target)
+  const blocker = pixelEditBlocker(layer, target, state)
   if (blocker || !layer) {
     ctx.host.notify(blocker ?? 'Select a layer first.', 'error')
     return null
@@ -482,7 +518,7 @@ export function resolvePaintTarget(ctx: ToolContext, options: { readonly allowMa
     target: 'pixels',
     origin: { x: layer.offsetX, y: layer.offsetY },
     channels: 4,
-    preserveAlpha: layer.locks.transparency || layer.isBackground,
+    preserveAlpha: effectiveLocks(state.layers, layer).transparency || layer.isBackground,
     clip: canvasRect(state),
     ...(own ? { fresh: true, made: own === 'made' } : {}),
   }

@@ -2,8 +2,8 @@
 // Layered Photoshop documents through ag-psd 31.0.2 (MIT), design 6.2.
 //   importPsd(): readPsd with useRawData, so channel data stays compressed until each layer is decoded and
 //     peak memory is the file plus one decoded layer. Layers (bottom to top) become raster, text and
-//     adjustment layers with their masks; vector masks are rasterized; pass-through groups dissolve
-//     ("Group / Layer" names) and other groups flatten through the pure compositor; everything Simple
+//     adjustment layers with their masks; vector masks are rasterized; groups stay groups (only
+//     those nested deeper than LIMITS.maxGroupDepth flatten through the pure compositor); everything Simple
 //     cannot keep is reported as a PsdFidelityIssue. 16/32-bit channels are reduced to 8-bit.
 //   exportPsd(): the document as an 8-bit RGB PSD with the merged image embedded (so every reader shows the
 //     exact look), raster layers with tight bounds, masks, text layers that Photoshop re-renders on open,
@@ -17,6 +17,7 @@ import type {
   ExportPsd,
   ImportPsd,
   Layer,
+  LayerId,
   LayerMask,
   PsdExportOptions,
   PsdFidelityIssue,
@@ -65,7 +66,8 @@ import {
 } from './psdMapping.ts'
 import type { FontResolver, PsdSampleArray } from './psdMapping.ts'
 import { loadLocalFonts, postScriptNameFor, resolvePostScriptFont } from './fonts.ts'
-import { createAdjustmentLayer, createLayerMask, createRasterLayer, createTextLayer, layerContentBounds, rasterCacheFrom } from './document.ts'
+import { ancestorsOf, blockStart, isGroup, siblingAbove } from './groups.ts'
+import { createAdjustmentLayer, createGroupLayer, createLayerMask, createRasterLayer, createTextLayer, layerContentBounds, rasterCacheFrom } from './document.ts'
 import { maskFromBuffer, surfaceFromBuffer } from './tiles.ts'
 import { compositeRect, flattenDocument } from './composite.ts'
 import { estimateRasterBytes } from './memory.ts'
@@ -493,11 +495,6 @@ async function convertLayer(context: ImportContext, node: PsdLayer, rootBottom: 
   }
 }
 
-/** Layers whose isolation does not matter: normal pixel layers (a 'normal' group of them can dissolve). */
-function isolationIrrelevant(layers: readonly Layer[]): boolean {
-  return layers.every((layer) => layer.kind !== 'adjustment' && layer.blendMode === 'normal' && !layer.clipped)
-}
-
 function canvasRect(context: Pick<ImportContext, 'width' | 'height'>): IntRect {
   return { x: 0, y: 0, width: context.width, height: context.height }
 }
@@ -525,27 +522,18 @@ function releaseLayers(context: ImportContext, layers: readonly Layer[]): void {
   if (context.budget.used < 0) context.budget.used = 0
 }
 
-async function convertGroup(context: ImportContext, node: PsdLayer, clippedAbove: boolean, clippable: boolean): Promise<Layer[]> {
+/** A PSD group as a layer group: its layers, then the group itself. Groups nested too deep become one pixel layer. */
+async function convertGroup(context: ImportContext, node: PsdLayer, clippable: boolean, depth: number): Promise<Layer[]> {
   const name = String(node.name ?? '').trim() || 'Group'
-  const children = await convertChildren(context, node.children ?? [], false)
-  if (!children.length) return []
+  const children = await convertChildren(context, node.children ?? [], false, depth + 1)
   const passThrough = node.blendMode === undefined || node.blendMode === 'pass through'
-  const opaque = (node.opacity ?? 1) >= 1 - 1e-9 && (node.fillOpacity ?? 1) >= 1 - 1e-9
-  const masked = Boolean((node.mask && !node.mask.disabled) || node.realMask || (node.vectorMask && !node.vectorMask.disable))
-  const dissolvable = opaque && !masked && !hasEnabledEffects(node) && !clippedAbove && !node.clipping
-    && (passThrough || (node.blendMode === 'normal' && isolationIrrelevant(children)))
-  if (dissolvable) {
-    return children.map((layer, index) => ({
-      ...layer,
-      name: `${name} / ${layer.name}`,
-      visible: layer.visible && !node.hidden,
-      // Clipping never reaches out of a group: its bottom layer is not clipped.
-      clipped: index === 0 ? false : layer.clipped,
-    }))
-  }
-  context.issues.add('group-flattened', name, 'The layer group was merged into one layer.')
-  const props = layerProps(context, node, name, clippable)
+  const props = layerProps(context, passThrough ? { ...node, blendMode: 'normal' } : node, name, clippable)
   const mask = decodeLayerMask(context, node, name)
+  if (depth < LIMITS.maxGroupDepth) {
+    const group = withProps(createGroupLayer(name, { passThrough, expanded: node.opened !== false }), props, mask)
+    return [...children.map((layer) => (layer.parentId ? layer : { ...layer, parentId: group.id })), group]
+  }
+  context.issues.add('group-flattened', name, 'The layer group was merged into one layer (groups can be 10 deep).')
   const pixels = compositeLayers(context, children)
   releaseLayers(context, children)
   const layer = rasterFromPixels(context, pixels ?? emptyPixels(0, 0), { name })
@@ -553,13 +541,13 @@ async function convertGroup(context: ImportContext, node: PsdLayer, clippedAbove
 }
 
 /** PSD siblings (bottom to top) as Advanced layers (bottom to top). */
-async function convertChildren(context: ImportContext, nodes: readonly PsdLayer[], root: boolean): Promise<Layer[]> {
+async function convertChildren(context: ImportContext, nodes: readonly PsdLayer[], root: boolean, depth = 0): Promise<Layer[]> {
   const out: Layer[] = []
   for (let index = 0; index < nodes.length; index += 1) {
     const node = nodes[index]
     const clippable = out.length > 0
     if (node.children) {
-      out.push(...await convertGroup(context, node, Boolean(nodes[index + 1]?.clipping), clippable))
+      out.push(...await convertGroup(context, node, clippable, depth))
     } else {
       const layer = await convertLayer(context, node, root && index === 0, clippable)
       if (layer) out.push(layer)
@@ -570,13 +558,25 @@ async function convertChildren(context: ImportContext, nodes: readonly PsdLayer[
 }
 
 /**
- * Keeps the layer count within LIMITS.maxLayers by merging the bottom layers into one. Exact: the
- * composite of the bottom layers is the backdrop every layer above sees.
+ * Keeps the layer count within LIMITS.maxLayers: first takes groups apart that change nothing about the
+ * picture, then merges the bottom layers into one. Exact: the composite of the bottom layers is the backdrop
+ * every layer above sees (groups are never cut in two).
  */
-function enforceLayerLimit(context: ImportContext, layers: Layer[]): Layer[] {
+function enforceLayerLimit(context: ImportContext, all: Layer[]): Layer[] {
+  let layers = all
+  for (const group of all.filter(isGroup)) {
+    if (layers.length <= LIMITS.maxLayers) return layers
+    const plain = group.passThrough && group.opacity === 1 && !group.mask && !group.clipped && !siblingAbove(layers, group.id)?.clipped
+    if (!plain) continue
+    context.issues.add('group-flattened', group.name, `The group was taken apart (Simple edits up to ${LIMITS.maxLayers} layers).`)
+    const lowest = layers.find((layer) => layer.parentId === group.id)
+    layers = layers.filter((layer) => layer !== group && layer.id !== group.id).map((layer) => (layer.parentId === group.id
+      ? { ...layer, parentId: layers.find((entry) => entry.id === group.id)?.parentId ?? null, name: `${group.name} / ${layer.name}`, visible: layer.visible && group.visible, clipped: layer !== lowest && layer.clipped }
+      : layer))
+  }
   if (layers.length <= LIMITS.maxLayers) return layers
   let count = layers.length - LIMITS.maxLayers + 1
-  while (count < layers.length && layers[count].clipped) count += 1
+  while (count < layers.length && (layers[count].clipped || layers[count - 1].parentId)) count += 1
   const bottom = layers.slice(0, count)
   const pixels = compositeLayers(context, bottom)
   releaseLayers(context, bottom)
@@ -762,6 +762,25 @@ function maskToPsd(mask: LayerMask, canvas: IntRect): LayerMaskData {
   }
 }
 
+/** PSD layers for everything directly in `parentId`, bottom to top; groups hold theirs. */
+async function childrenToPsd(doc: ExportDocument, parentId: LayerId | null, canvas: IntRect): Promise<PsdLayer[]> {
+  const out: PsdLayer[] = []
+  for (let index = 0; index < doc.layers.length; index += 1) {
+    const layer = doc.layers[index]
+    if ((layer.parentId ?? null) !== parentId) continue
+    if (isGroup(layer)) {
+      const group = commonToPsd(layer, out.length > 0)
+      if (layer.passThrough) group.blendMode = 'pass through'
+      if (layer.mask) group.mask = maskToPsd(layer.mask, canvas)
+      out.push({ ...group, opened: layer.expanded, children: await childrenToPsd(doc, layer.id, canvas) })
+    } else {
+      out.push(layerToPsd(doc, index, out.length > 0, canvas))
+    }
+    if (index % 8 === 7) await yieldToEventLoop()
+  }
+  return out
+}
+
 function commonToPsd(layer: Layer, clippable: boolean): PsdLayer {
   return {
     name: layer.name,
@@ -787,9 +806,9 @@ function withPixels(target: PsdLayer, pixels: ExportedPixels | null): PsdLayer {
 
 type ExportDocument = Pick<DocumentState, 'width' | 'height' | 'ppi' | 'layers'> & Partial<Pick<DocumentState, 'guides'>>
 
-function layerToPsd(doc: ExportDocument, index: number, canvas: IntRect): PsdLayer {
+function layerToPsd(doc: ExportDocument, index: number, clippable: boolean, canvas: IntRect): PsdLayer {
   const layer = doc.layers[index]
-  const base = commonToPsd(layer, index > 0)
+  const base = commonToPsd(layer, clippable)
   if (layer.mask) base.mask = maskToPsd(layer.mask, canvas)
   if (layer.kind === 'raster') {
     if (layer.isBackground && index === 0) {
@@ -805,12 +824,16 @@ function layerToPsd(doc: ExportDocument, index: number, canvas: IntRect): PsdLay
     if (layer.kind === 'text') target.text = textToPsd(layer.text, postScriptNameFor(layer.text.style), measureText)
     return target
   }
+  if (layer.kind === 'group') return base
   const adjustment = adjustmentToPsd(layer.adjustment)
   if (adjustment) return { ...base, adjustment: adjustment as PsdLayer['adjustment'] }
   // No Photoshop equivalent (Simple's quick adjust): keep the exact look as a pixel layer holding the
   // composite up to and including this layer. The layers below stay in the file.
   if (!layer.visible) return { ...base, name: layer.name }
-  const stamp = compositeRect({ width: doc.width, height: doc.height, layers: doc.layers.slice(0, index + 1) }, canvas)
+  // In a group that is not pass through, that is only what the group holds.
+  const isolated = ancestorsOf(doc.layers, layer).find((group) => !group.passThrough)
+  const from = isolated ? blockStart(doc.layers, doc.layers.indexOf(isolated)) : 0
+  const stamp = compositeRect({ width: doc.width, height: doc.height, layers: doc.layers.slice(from, index + 1) }, canvas)
   const stamped: PsdLayer = { ...base, name: `${layer.name} (merged)`, opacity: 1, blendMode: 'normal' }
   delete stamped.mask
   return withPixels(stamped, { left: 0, top: 0, imageData: { width: stamp.width, height: stamp.height, data: stamp.data } })
@@ -833,11 +856,7 @@ export const exportPsd: ExportPsd = async (doc, composite, options = {}) => {
   const exportOptions: PsdExportOptions = { invalidateText: true, ...options }
   const ag = await loadAgPsd()
   const canvas: IntRect = { x: 0, y: 0, width, height }
-  const children: PsdLayer[] = []
-  for (let index = 0; index < doc.layers.length; index += 1) {
-    children.push(layerToPsd(doc, index, canvas))
-    if (index % 8 === 7) await yieldToEventLoop()
-  }
+  const children = await childrenToPsd(doc, null, canvas)
   const first = doc.layers[0]
   const hasBackground = Boolean(first && first.kind === 'raster' && first.isBackground)
   const psd: Psd = {

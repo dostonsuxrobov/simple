@@ -29,9 +29,10 @@ import {
   Underline,
   Image as ImageIcon,
   FileImage,
+  Folder,
 } from 'lucide-react'
 import type { AdjustmentSpec, Histogram, Rgba8 } from '../../imaging/types.ts'
-import type { AdjustmentLayer, DocumentState, Layer, RasterLayer, ShapeLayer, ShapeSpec, TextLayer, TextStyle } from '../types.ts'
+import type { AdjustmentLayer, DocumentState, GroupLayer, Layer, RasterLayer, ShapeLayer, ShapeSpec, TextLayer, TextStyle } from '../types.ts'
 import { adjustmentLabel, defaultAdjustment } from '../../imaging/adjustments.ts'
 import { autoTone } from '../../imaging/autoEnhance.ts'
 import { blendModeLabel } from '../../imaging/blend.ts'
@@ -39,7 +40,8 @@ import { compositeRect } from '../composite.ts'
 import { formatBytes } from '../memory.ts'
 import { availableFontFamilies } from '../fonts.ts'
 import { cssFont } from '../../shared/vector.ts'
-import { isBackgroundLayer, layerPixelBounds, setInteractive } from '../tools/shared.ts'
+import { blockOf, positionLock, treeBounds } from '../groups.ts'
+import { isBackgroundLayer, setInteractive, shiftLayers } from '../tools/shared.ts'
 import type { PanelContext, PanelDefinition, PanelProps } from './PanelHost.tsx'
 import { useDocumentSelector, usePixelVersion } from './PanelHost.tsx'
 import type { ChangePhase } from './AdjustmentControls.tsx'
@@ -335,27 +337,33 @@ function ShapeProperties({ context, layer, suspended }: { readonly context: Pane
 // Pixel layers and the document
 // ---------------------------------------------------------------------------------------------
 
-function PixelProperties({ context, layer, suspended }: { readonly context: PanelContext; readonly layer: RasterLayer; readonly suspended: boolean }) {
+function groupNote(count: number, layer: GroupLayer): string {
+  const mode = layer.passThrough ? 'Pass Through' : blendModeLabel(layer.blendMode)
+  return `Group of ${count} layer${count === 1 ? '' : 's'} · ${mode} · ${Math.round(layer.opacity * 100)}%`
+}
+
+function PixelProperties({ context, layer, suspended }: { readonly context: PanelContext; readonly layer: RasterLayer | GroupLayer; readonly suspended: boolean }) {
   const { store } = context
+  const { layers } = store.getState()
   // Painting grows a layer without replacing it: measured again when its pixels change.
   usePixelVersion(store, 500)
-  const bounds = layerPixelBounds(layer)
+  const bounds = treeBounds(layers, layer, layer.kind === 'group')
   const background = isBackgroundLayer(layer)
-  const positionLocked = background || layer.locks.position
+  const positionLocked = background || positionLock(layers, layer) !== null
   const moveTo = (x: number, y: number) => {
     if (!bounds) return
     const dx = Math.round(x) - bounds.x
     const dy = Math.round(y) - bounds.y
     if (!dx && !dy) return
     try {
-      store.transact('Move', 'move', (tx) => tx.updateLayer(layer.id, { offset: { x: layer.offsetX + dx, y: layer.offsetY + dy } }), { coalesceKey: `move:${layer.id}` })
+      store.transact('Move', 'move', (tx) => shiftLayers(tx, blockOf(layers, layer.id).map((entry) => entry.id), dx, dy), { coalesceKey: `move:${layer.id}` })
     } catch (error) {
       report(context, error, 'The layer could not be moved.')
     }
   }
   return (
-    <Section title={layer.name} icon={<ImageIcon className="ae-prop-icon" aria-hidden="true" />}>
-      <p className="ae-note">{background ? 'Background: opaque, locked in place. Make it a layer to move it or give it transparency.' : `Pixel layer · ${blendModeLabel(layer.blendMode)} · ${Math.round(layer.opacity * 100)}%`}</p>
+    <Section title={layer.name} icon={layer.kind === 'group' ? <Folder className="ae-prop-icon" aria-hidden="true" /> : <ImageIcon className="ae-prop-icon" aria-hidden="true" />}>
+      <p className="ae-note">{layer.kind === 'group' ? groupNote(blockOf(layers, layer.id).length - 1, layer) : background ? 'Background: opaque, locked in place. Make it a layer to move it or give it transparency.' : `Pixel layer · ${blendModeLabel(layer.blendMode)} · ${Math.round(layer.opacity * 100)}%`}</p>
       {bounds ? (
         <div className="ae-prop-grid">
           <label className="ae-mini-field" title={positionLocked ? 'The position is locked' : 'Left edge of the layer content'}>
@@ -371,7 +379,7 @@ function PixelProperties({ context, layer, suspended }: { readonly context: Pane
           <div className="ae-mini-field"><span>W</span><output>{bounds.width.toLocaleString()}</output><i>px</i></div>
           <div className="ae-mini-field"><span>H</span><output>{bounds.height.toLocaleString()}</output><i>px</i></div>
         </div>
-      ) : <p className="ae-note">This layer is empty.</p>}
+      ) : <p className="ae-note">{layer.kind === 'group' ? 'Nothing in this group has visible pixels.' : 'This layer is empty.'}</p>}
       <div className="ae-prop-buttons">
         {background
           ? <button type="button" className="ae-text-button" disabled={suspended} onClick={() => context.run('layer.from-background')}>Make it a layer</button>

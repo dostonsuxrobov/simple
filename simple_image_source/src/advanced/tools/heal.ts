@@ -113,7 +113,7 @@ export function createHealTool(): AdvancedToolController {
     const now = context.store.getState()
     if (now.width !== state.width || now.height !== state.height) return
     const live = findLayer(now, layer.id)
-    if (!live || live.kind !== 'raster' || pixelEditBlocker(live, 'pixels')) return
+    if (!live || live.kind !== 'raster' || pixelEditBlocker(live, 'pixels', now)) return
     const rect = { x: region.x + changed.x, y: region.y + changed.y, width: changed.width, height: changed.height }
     context.store.transact('Spot Healing Brush', 'spot-healing', (tx) => {
       const editor = tx.editPixels(live.id, 'pixels')

@@ -77,6 +77,7 @@ export const MENUS: readonly Menu[] = Object.freeze([
       sub('New Adjustment Layer', adjustmentItems('adjustment-layer')),
       cmd('layer.duplicate'), cmd('layer.delete'), SEP,
       sub('Layer Mask', [cmd('layer.add-mask'), cmd('layer.delete-mask'), cmd('layer.apply-mask'), cmd('layer.toggle-mask')]),
+      cmd('layer.group'), cmd('layer.new-group'), cmd('layer.ungroup'), SEP,
       cmd('layer.toggle-clipping'), cmd('layer.rasterize'), cmd('layer.from-background'), SEP,
       sub('Arrange', [cmd('layer.to-front'), cmd('layer.raise'), cmd('layer.lower'), cmd('layer.to-back')]),
       sub('Align', [

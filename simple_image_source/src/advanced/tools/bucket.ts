@@ -61,7 +61,7 @@ export function createBucketTool(): AdvancedToolController {
     const now = context.store.getState()
     if (now.width !== state.width || now.height !== state.height) return
     const layer = findLayer(now, target.layer.id)
-    if (!layer || pixelEditBlocker(layer, target.target)) return
+    if (!layer || pixelEditBlocker(layer, target.target, now)) return
     let region = maskBounds(flood)
     if (region && target.clip) region = intersect(region, target.clip)
     if (region && now.selection) region = intersect(region, now.selection.bounds)

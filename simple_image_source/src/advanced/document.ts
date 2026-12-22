@@ -22,6 +22,7 @@ import type {
   DocumentState,
   DocumentStore,
   EditTarget,
+  GroupLayer,
   Guides,
   HistoryIcon,
   Layer,
@@ -65,6 +66,8 @@ import {
 } from './tiles.ts'
 import { restoreSelection, snapshotSelection } from './selection.ts'
 import { documentBytes, usageOf } from './memory.ts'
+import { layerContentBounds } from './layerBounds.ts'
+import { ancestorsOf, blockOf, blockStart, groupProblem, isGroup, parentAt, parentIdOf, treeDirty } from './groups.ts'
 import { rasterizeShape, rasterizeText, rasterizeTextSync, specKey, wholePixelShift } from '../shared/vector.ts'
 import type { RasterResult } from '../shared/vector.ts'
 
@@ -144,26 +147,11 @@ function corrupt(what: string): Error {
   return new Error(`The document history is inconsistent (${what}).`)
 }
 
-/** Document-space bounds of a layer's pixels (raster surface or text/shape raster cache), or null. */
-export function layerContentBounds(layer: Layer): IntRect | null {
-  let bounds: IntRect | null = null
-  let ox = 0
-  let oy = 0
-  if (layer.kind === 'raster') {
-    bounds = layer.surface.contentBounds()
-    ox = layer.offsetX
-    oy = layer.offsetY
-  } else if (layer.kind === 'text' || layer.kind === 'shape') {
-    bounds = layer.raster.surface.contentBounds()
-    ox = layer.raster.offsetX
-    oy = layer.raster.offsetY
-  }
-  return bounds ? { x: bounds.x + ox, y: bounds.y + oy, width: bounds.width, height: bounds.height } : null
-}
+export { layerContentBounds }
 
 /** Area whose composite depends on `layer` ('all' for adjustment layers, which affect everything below). */
-function layerDirty(layer: Layer): IntRect | 'all' | null {
-  return layer.kind === 'adjustment' ? 'all' : layerContentBounds(layer)
+function layerDirty(s: Pick<DocumentState, 'layers'>, layer: Layer): IntRect | 'all' | null {
+  return treeDirty(s.layers, layer)
 }
 
 /** Document position of an edited surface, or null when it is no longer the layer's live surface. */
@@ -194,7 +182,7 @@ function swapTiles(op: TilesOp, origin: Point | null, dirty: DirtySet | null): v
 // Validation
 // ---------------------------------------------------------------------------------------------
 
-const LAYER_KINDS = new Set(['raster', 'text', 'shape', 'adjustment'])
+const LAYER_KINDS = new Set(['raster', 'text', 'shape', 'adjustment', 'group'])
 
 function validateCanvas(width: number, height: number): void {
   if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1) {
@@ -228,7 +216,7 @@ function validateLayer(layer: Layer): void {
   } else if (layer.kind === 'text' || layer.kind === 'shape') {
     if (!layer.raster || !isTiledSurface(layer.raster.surface)) throw new TypeError(`"${layer.name}" needs a raster cache.`)
     if (!Number.isInteger(layer.raster.offsetX) || !Number.isInteger(layer.raster.offsetY)) throw new TypeError('A raster cache offset must be whole pixels.')
-  } else if (!layer.adjustment || typeof layer.adjustment.type !== 'string') {
+  } else if (layer.kind === 'adjustment' && (!layer.adjustment || typeof layer.adjustment.type !== 'string')) {
     throw new TypeError(`"${layer.name}" needs an adjustment.`)
   }
 }
@@ -436,20 +424,27 @@ function editableSurface(layer: Layer, target: EditTarget): TiledSurface | Tiled
   if (target !== 'pixels') throw new RangeError(`Unknown edit target "${String(target)}".`)
   if (layer.kind === 'raster') return layer.surface
   if (layer.kind === 'adjustment') throw new Error(`"${layer.name}" is an adjustment layer; it has no pixels to edit.`)
+  if (layer.kind === 'group') throw new Error(`"${layer.name}" is a group; select a layer in it to edit pixels.`)
   throw new Error(`Rasterize "${layer.name}" before editing its pixels.`)
 }
 
 /**
  * Why pixels of `layer` (or its mask) cannot be painted, filtered or adjusted right now, or null.
  * Tools and commands show the message; whole-document operations (image size, rotate) ignore locks.
+ * With the document the groups around the layer count too.
  */
-export function pixelEditBlocker(layer: Layer | null | undefined, target: EditTarget = 'pixels'): string | null {
+export function pixelEditBlocker(layer: Layer | null | undefined, target: EditTarget = 'pixels', state?: Pick<DocumentState, 'layers'>): string | null {
   if (!layer) return 'Select a layer first.'
   if (target === 'mask') return layer.mask ? null : `"${layer.name}" has no layer mask.`
   if (layer.kind === 'adjustment') return `"${layer.name}" is an adjustment layer. Select a pixel layer or its mask.`
+  if (layer.kind === 'group') return `"${layer.name}" is a group. Select a layer in it.`
   if (layer.kind !== 'raster') return `"${layer.name}" is a ${layer.kind} layer. Rasterize it first to edit its pixels.`
   if (layer.locks.pixels) return `"${layer.name}" is locked. Unlock its pixels in the Layers panel first.`
   if (!layer.visible) return `"${layer.name}" is hidden. Show it before editing.`
+  for (const group of state ? ancestorsOf(state.layers, layer) : []) {
+    if (group.locks.pixels) return `The group "${group.name}" is locked. Unlock its pixels in the Layers panel first.`
+    if (!group.visible) return `The group "${group.name}" is hidden. Show it before editing.`
+  }
   return null
 }
 
@@ -512,6 +507,10 @@ function patchLayer(layer: Layer, patch: LayerPatch, index: number): Layer {
       if (background && index !== 0) throw new Error('Only the bottom layer can become the Background.')
       next.isBackground = background
     }
+  }
+  if (patch.passThrough !== undefined) {
+    if (next.kind !== 'group') throw new TypeError(`"${layer.name}" is not a group.`)
+    next.passThrough = Boolean(patch.passThrough)
   }
   if (patch.clipped !== undefined) next.clipped = Boolean(patch.clipped)
   if (next.kind === 'raster' && next.isBackground) next.clipped = false
@@ -656,6 +655,8 @@ export function createDocumentStore(init: DocumentStoreInit): AdvancedDocumentSt
     ids.add(layer.id)
     if (isBackgroundLayer(layer) && index !== 0) throw new Error('The Background layer must be the bottom layer.')
   })
+  const problem = groupProblem(layers)
+  if (problem) throw new Error(`The layer groups do not fit together: ${problem}.`)
   const startRevision = Number.isFinite(init.revision)
     ? Number(init.revision)
     : typeof host.currentRevision === 'function' ? host.currentRevision() : 0
@@ -733,8 +734,8 @@ export function createDocumentStore(init: DocumentStoreInit): AdvancedDocumentSt
         } else {
           throw corrupt('surface swap on a non-pixel layer')
         }
-        acc.dirty.add(layerDirty(layer))
-        acc.dirty.add(layerDirty(next))
+        acc.dirty.add(layerDirty(s, layer))
+        acc.dirty.add(layerDirty(s, next))
         acc.structure = true
         return withLayerAt(s, index, next)
       }
@@ -742,7 +743,7 @@ export function createDocumentStore(init: DocumentStoreInit): AdvancedDocumentSt
       case 'remove': {
         const adding = (op.kind === 'insert') !== (direction === 'undo')
         acc.structure = true
-        acc.dirty.add(layerDirty(op.layer))
+        acc.dirty.add(layerDirty(s, op.layer))
         const list = s.layers.slice()
         if (adding) {
           if (indexOfLayer(s, op.layer.id) >= 0) throw corrupt('layer inserted twice')
@@ -766,21 +767,39 @@ export function createDocumentStore(init: DocumentStoreInit): AdvancedDocumentSt
         acc.dirty.add('all')
         return { ...s, layers: list }
       }
+      case 'arrange': {
+        const slots = direction === 'undo' ? op.before : op.after
+        const known = new Map(s.layers.map((layer) => [layer.id, layer]))
+        if (slots.length !== known.size) throw corrupt('arranged layers do not match')
+        acc.structure = true
+        acc.dirty.add('all')
+        return {
+          ...s,
+          layers: slots.map(({ id, parentId }) => {
+            const layer = known.get(id)
+            if (!layer) throw corrupt('arranged layer missing')
+            return parentIdOf(layer) === parentId ? layer : { ...layer, parentId }
+          }),
+        }
+      }
       case 'layer': {
         const target = direction === 'undo' ? op.before : op.after
         const index = indexOfLayer(s, target.id)
         if (index < 0) throw corrupt('changed layer missing')
-        acc.dirty.add(layerDirty(s.layers[index]))
-        acc.dirty.add(layerDirty(target))
+        const live = s.layers[index]
+        acc.dirty.add(layerDirty(s, live))
+        acc.dirty.add(layerDirty(s, target))
         acc.structure = true
-        return withLayerAt(s, index, target)
+        // Opening a group in the panel is not part of the history.
+        const kept = target.kind === 'group' && live.kind === 'group' && target.expanded !== live.expanded ? { ...target, expanded: live.expanded } : target
+        return withLayerAt(s, index, kept)
       }
       case 'mask': {
         const mask = direction === 'undo' ? op.before : op.after
         const index = indexOfLayer(s, op.layerId)
         if (index < 0) throw corrupt('masked layer missing')
         const layer = s.layers[index]
-        acc.dirty.add(layerDirty(layer))
+        acc.dirty.add(layerDirty(s, layer))
         acc.structure = true
         return withLayerAt(s, index, { ...layer, mask } as Layer)
       }
@@ -850,7 +869,7 @@ export function createDocumentStore(init: DocumentStoreInit): AdvancedDocumentSt
       get state() {
         return ctx.state
       },
-      insertLayer(layer: Layer, index?: number): void {
+      insertLayer(layer: Layer, index?: number, parentId?: LayerId | null): void {
         check()
         validateLayer(layer)
         const s = ctx.state
@@ -865,29 +884,65 @@ export function createDocumentStore(init: DocumentStoreInit): AdvancedDocumentSt
           // Nothing goes below the Background (Photoshop).
           at = 1
         }
-        record({ kind: 'insert', layer, index: at })
+        const parent = parentAt(s.layers, at, parentId !== undefined ? parentId : layer.parentId)
+        if (isGroup(layer) && parent !== null && ancestorsOf(s.layers, { ...layer, parentId: parent }).length >= LIMITS.maxGroupDepth) {
+          throw new Error(`Groups can be at most ${LIMITS.maxGroupDepth} deep.`)
+        }
+        record({ kind: 'insert', layer: parentIdOf(layer) === parent ? layer : { ...layer, parentId: parent }, index: at })
       },
       removeLayer(id: LayerId): void {
         check()
         const s = ctx.state
         const index = requireIndex(s, id)
-        if (s.activeLayerId === id) {
-          // Photoshop selects the layer below (or above when there is none).
-          const replacement = s.layers[index - 1] ?? s.layers[index + 1] ?? null
-          record({ kind: 'active', before: { id, target: s.editTarget }, after: { id: replacement ? replacement.id : null, target: 'pixels' } })
+        const start = blockStart(s.layers, index)
+        if (s.activeLayerId !== null && s.layers.slice(start, index + 1).some((layer) => layer.id === s.activeLayerId)) {
+          // Photoshop selects the layer below (or above when there is none); a group's last layer leaves the group selected.
+          const parent = parentIdOf(s.layers[index])
+          const below = s.layers[start - 1]
+          const near = below && parentIdOf(below) === parent ? below : parent !== null ? s.layers[index + 1] : undefined
+          const replacement = near ?? below ?? s.layers[index + 1] ?? null
+          record({ kind: 'active', before: { id: s.activeLayerId, target: s.editTarget }, after: { id: replacement ? replacement.id : null, target: 'pixels' } })
         }
-        record({ kind: 'remove', layer: ctx.state.layers[index], index })
+        for (let at = start; at < index; at += 1) record({ kind: 'remove', layer: ctx.state.layers[start], index: start })
+        record({ kind: 'remove', layer: ctx.state.layers[start], index: start })
       },
-      moveLayer(id: LayerId, toIndex: number): void {
+      moveLayer(id: LayerId, toIndex: number, parentId?: LayerId | null): void {
         check()
         const s = ctx.state
         const from = requireIndex(s, id)
         const layer = s.layers[from]
         if (isBackgroundLayer(layer)) return
-        let to = Math.min(Math.max(0, Math.round(Number(toIndex) || 0)), s.layers.length - 1)
+        const start = blockStart(s.layers, from)
+        const block = s.layers.slice(start, from + 1)
+        const rest = [...s.layers.slice(0, start), ...s.layers.slice(from + 1)]
+        let to = Math.min(Math.max(0, Math.round(Number(toIndex) || 0)), rest.length)
         if (to === 0 && isBackgroundLayer(s.layers[0])) to = 1
-        if (to === from) return
-        record({ kind: 'move', layerId: id, from, to })
+        // Staying in its group is the first choice, so a small step does not take a layer out of it.
+        const parent = parentAt(rest, to, parentId !== undefined ? parentId : parentIdOf(layer))
+        if (to === start && parent === parentIdOf(layer)) return
+        if (block.length === 1 && parent === parentIdOf(layer)) {
+          record({ kind: 'move', layerId: id, from, to })
+          return
+        }
+        tx.arrangeLayers([...rest.slice(0, to), ...block.map((entry) => (entry === layer ? { ...entry, parentId: parent } : entry)), ...rest.slice(to)])
+      },
+      arrangeLayers(next: readonly Pick<Layer, 'id' | 'parentId'>[]): void {
+        check()
+        const s = ctx.state
+        const known = new Map(s.layers.map((layer) => [layer.id, layer]))
+        const slots = next.map((entry) => ({ id: entry.id, parentId: entry.parentId ?? null }))
+        if (slots.length !== known.size || new Set(slots.map((slot) => slot.id)).size !== known.size || !slots.every((slot) => known.has(slot.id))) {
+          throw new Error('Arranging layers needs every layer of the document once.')
+        }
+        const layers = slots.map((slot) => ({ ...known.get(slot.id), parentId: slot.parentId }) as Layer)
+        const problem = groupProblem(layers)
+        if (problem) throw new Error(`The layers cannot go there: ${problem}.`)
+        if (isBackgroundLayer(s.layers[0]) && (slots[0].id !== s.layers[0].id || slots[0].parentId !== null)) {
+          throw new Error('The Background stays at the bottom. Convert it to a normal layer to move it.')
+        }
+        const before = s.layers.map((layer) => ({ id: layer.id, parentId: parentIdOf(layer) }))
+        if (before.every((slot, index) => slot.id === slots[index].id && slot.parentId === slots[index].parentId)) return
+        record({ kind: 'arrange', before, after: slots })
       },
       updateLayer(id: LayerId, patch: LayerPatch): void {
         check()
@@ -999,7 +1054,7 @@ export function createDocumentStore(init: DocumentStoreInit): AdvancedDocumentSt
           record({ kind: 'layer', before: layer, after: { ...layer, raster } })
           return
         }
-        throw new Error(`"${layer.name}" is an adjustment layer; it has no pixels.`)
+        throw new Error(`"${layer.name}" has no pixels of its own.`)
       },
       setCanvas(width: number, height: number, ppiValue?: number): void {
         check()
@@ -1102,6 +1157,11 @@ export function createDocumentStore(init: DocumentStoreInit): AdvancedDocumentSt
       }
       ctx.open = false
       active = null
+      const problem = ctx.structure ? groupProblem(ctx.state.layers) : null
+      if (problem) {
+        revert(ctx as TxContext)
+        throw new Error(`The layers could not be changed: ${problem}.`)
+      }
       if (ctx.ops.length) finish(ctx as TxContext, label, icon, options)
       return result
     },
@@ -1178,6 +1238,15 @@ export function createDocumentStore(init: DocumentStoreInit): AdvancedDocumentSt
       stroke = session
       return session
     },
+    setGroupExpanded(id: LayerId, expanded: boolean): void {
+      assertUsable()
+      if (active || navigation) return
+      const index = indexOfLayer(state, id)
+      const group = state.layers[index]
+      if (!isGroup(group) || group.expanded === expanded) return
+      state = withLayerAt(state, index, { ...group, expanded })
+      emit({ structure: true, selection: false, history: false, dirty: [] })
+    },
     memoryUsage(): MemoryUsage {
       const bytes = documentBytes(state)
       return usageOf({ layers: bytes.layers, masks: bytes.masks, history: history.getState().totalBytes })
@@ -1228,6 +1297,7 @@ function commonFields(name: string, init: Partial<Omit<LayerCommon, 'id'>> = {})
     locks: init.locks ? normalizeLocks(init.locks) : DEFAULT_LOCKS,
     mask: init.mask ?? null,
     clipped: Boolean(init.clipped),
+    ...(init.parentId !== undefined ? { parentId: init.parentId } : {}),
   }
 }
 
@@ -1251,6 +1321,11 @@ export function createRasterLayer(init: { name: string; surface?: TiledSurface; 
 export function createAdjustmentLayer(name: string, spec: AdjustmentSpec, mask: LayerMask | null = null): AdjustmentLayer {
   if (!spec || typeof spec.type !== 'string') throw new TypeError('An adjustment layer needs an adjustment.')
   return { kind: 'adjustment', ...commonFields(name, { mask }), adjustment: spec }
+}
+
+/** An empty layer group (pass through and open unless told otherwise). */
+export function createGroupLayer(name: string, init: Partial<Omit<LayerCommon, 'id'>> & { readonly passThrough?: boolean; readonly expanded?: boolean } = {}): GroupLayer {
+  return { kind: 'group', ...commonFields(name || 'Group', init), passThrough: init.passThrough ?? true, expanded: init.expanded ?? true }
 }
 
 /** A text layer; rasterizes the text (after its font loads) unless a raster cache is given (PSD import). */
@@ -1289,7 +1364,7 @@ export function maskFromSelection(selection: Selection | null): LayerMask {
 
 /** Deep copy with a new id (Ctrl+J without a selection). A copy of the Background is a normal layer. */
 export function duplicateLayer(layer: Layer, name = `${layer.name} copy`): Layer {
-  const common = { ...commonFields(name), visible: layer.visible, opacity: layer.opacity, blendMode: layer.blendMode, clipped: layer.clipped }
+  const common = { ...commonFields(name, { parentId: layer.parentId }), visible: layer.visible, opacity: layer.opacity, blendMode: layer.blendMode, clipped: layer.clipped }
   const mask = layer.mask ? { ...layer.mask, surface: layer.mask.surface.clone() } : null
   if (layer.kind === 'raster') {
     return {
@@ -1305,14 +1380,26 @@ export function duplicateLayer(layer: Layer, name = `${layer.name} copy`): Layer
   }
   if (layer.kind === 'text') return { ...common, kind: 'text', locks: layer.locks, mask, text: layer.text, raster: { ...layer.raster, surface: layer.raster.surface.clone() } }
   if (layer.kind === 'shape') return { ...common, kind: 'shape', locks: layer.locks, mask, shape: layer.shape, raster: { ...layer.raster, surface: layer.raster.surface.clone() } }
+  if (layer.kind === 'group') return { ...common, kind: 'group', locks: layer.locks, mask, passThrough: layer.passThrough, expanded: layer.expanded }
   return { ...common, kind: 'adjustment', locks: layer.locks, mask, adjustment: layer.adjustment }
+}
+
+/** Copies of a layer and everything in it (bottom to top, the layer itself last), the copies inside the copied groups. */
+export function duplicateBlock(state: Pick<DocumentState, 'layers'>, id: LayerId, name: string): Layer[] {
+  const block = blockOf(state.layers, id)
+  const copies = block.map((layer) => duplicateLayer(layer, layer.id === id ? name : layer.name))
+  const copyOf = new Map(block.map((layer, index) => [layer.id, copies[index].id]))
+  return copies.map((copy) => {
+    const parent = parentIdOf(copy)
+    return parent !== null && copyOf.has(parent) ? { ...copy, parentId: copyOf.get(parent) } : copy
+  })
 }
 
 /** Layer > Rasterize: a pixel layer showing exactly the text/shape raster (new id; insert it in its place). */
 export function rasterizeVectorLayer(layer: TextLayer | ShapeLayer): RasterLayer {
   return {
     kind: 'raster',
-    ...commonFields(layer.name),
+    ...commonFields(layer.name, { parentId: layer.parentId }),
     visible: layer.visible,
     opacity: layer.opacity,
     blendMode: layer.blendMode,
@@ -1334,7 +1421,7 @@ function escapeRegExp(text: string): string {
  * Photoshop-style names: "Layer 3" (one more than the highest "Layer n"), "Levels 1", and for copies
  * "Layer 1 copy", then "Layer 1 copy 2", "Layer 1 copy 3".
  */
-export function nextLayerName(state: Pick<DocumentState, 'layers'>, base: string): string {
+export function nextLayerName(state: { readonly layers: readonly { readonly name: string }[] }, base: string): string {
   const stem = String(base ?? '').trim() || 'Layer'
   const names = new Set(state.layers.map((layer) => layer.name))
   if (/ copy$/i.test(stem)) {

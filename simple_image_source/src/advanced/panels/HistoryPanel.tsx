@@ -219,12 +219,15 @@ export function revertToSnapshot(store: DocumentStore, snapshot: HistorySnapshot
     return false
   }
   try {
-    const fresh = snapshot.layers.map((layer) => ({ ...cloneLayer(layer), id: newLayerId() }) as Layer)
+    const ids = new Map(snapshot.layers.map((layer) => [layer.id, newLayerId()]))
+    const fresh = snapshot.layers.map((layer) => ({ ...cloneLayer(layer), id: ids.get(layer.id), parentId: ids.get(layer.parentId ?? '') ?? null }) as Layer)
     const active = snapshot.activeIndex >= 0 ? fresh[snapshot.activeIndex] ?? null : null
     store.transact(`Revert to ${snapshot.name}`, 'open', (tx) => {
-      for (const layer of [...tx.state.layers].reverse()) tx.removeLayer(layer.id)
+      while (tx.state.layers.length) tx.removeLayer(tx.state.layers[tx.state.layers.length - 1].id)
       tx.setCanvas(snapshot.width, snapshot.height, snapshot.ppi)
-      fresh.forEach((layer, index) => tx.insertLayer(layer, index))
+      // Groups come after what is in them: first the layers, then who belongs where.
+      fresh.forEach((layer, index) => tx.insertLayer(layer, index, null))
+      tx.arrangeLayers(fresh)
       tx.setActiveLayer(active ? active.id : null, active ? snapshot.editTarget : 'pixels')
       tx.setSelection(restoreSelection(snapshot.selection, snapshot.width, snapshot.height, nextSelectionVersion(tx.state)))
     })

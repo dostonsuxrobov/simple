@@ -738,7 +738,7 @@ test('guides: undoable, never an edit of the picture, snapped to, moved and remo
   assert.deepEqual(h.store.getState().guides, { xs: [8, 40], ys: [20] })
   assert.equal(h.host.revision, 0)
   h.editor.updateOptions('move', { snap: true })
-  assert.ok(shared.snapTargets(h.ctx, null).xs.includes(40))
+  assert.ok(shared.snapTargets(h.ctx, []).xs.includes(40))
   const move = activate(h, 'move')
   drag(move, { x: 40, y: 45 }, { x: 50, y: 45 })
   assert.deepEqual(h.store.getState().guides.xs, [8, 50])

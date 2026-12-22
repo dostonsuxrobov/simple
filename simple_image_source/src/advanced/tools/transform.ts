@@ -17,12 +17,16 @@
 // It is not a ToolId: the editor creates it with createFreeTransform() and routes input to it while
 // hasSession() is true; onEnd tells the editor when the session closed.
 import type { Affine, Homography, IntRect, PixelBuffer, Point } from '../../imaging/types.ts'
-import type { Layer, LayerId, LayerMask, Selection, TiledMask, TiledSurface, ToolContext, ToolPointerEvent, ViewTransform } from '../types.ts'
+import type { Layer, LayerId, LayerMask, Selection, TiledMask, TiledSurface, ToolContext, ToolPointerEvent, Transaction, ViewTransform } from '../types.ts'
 import { LIMITS } from '../types.ts'
 import { applyHomography } from '../../imaging/transform.ts'
 import { createMaskBuffer } from '../../imaging/mask.ts'
 import { createSurface, maskFromBuffer, createMaskSurface, surfaceFromBuffer } from '../tiles.ts'
 import { pixelEditBlocker } from '../document.ts'
+import { compositeRect } from '../composite.ts'
+import { blockOf, positionLock, treeBounds } from '../groups.ts'
+import { ensureMemory } from '../memory.ts'
+import { levelOffset } from '../pyramid.ts'
 import { selectionFromMask, translateSelection } from '../selection.ts'
 import type { ClickStamp, FrameInfo, SnapLines, TransformFrame, TransformHandle } from '../toolGeometry.ts'
 import {
@@ -88,6 +92,7 @@ import {
   ROTATE_CURSOR,
   roundOut,
   screenToDocDistance,
+  shiftLayers,
   snapTargets,
   strokeFramePath,
   toScreen,
@@ -301,7 +306,11 @@ export interface FreeTransformController extends AdvancedToolController {
 type DragMode = 'move' | 'scale' | 'rotate' | 'skew' | 'distort' | 'perspective' | 'pivot'
 
 interface Session {
-  readonly kind: 'raster' | 'floating' | 'vector'
+  readonly kind: 'raster' | 'floating' | 'vector' | 'group'
+  /** Layers that must stay as they are while a group is transformed, with the versions of their pixels. */
+  readonly members: readonly { readonly layer: Layer; readonly version: number }[]
+  /** Text or shapes are among them: no distortion. */
+  readonly vectors: boolean
   readonly layerId: LayerId
   readonly layer: Layer
   frame: TransformFrame
@@ -319,6 +328,26 @@ interface Session {
   /** What the dragged frame snaps to (read once per drag) and the smart guides met now. */
   lines: SnapLines | null
   guides: SnapLines | null
+}
+
+const versionOf = (layer: Layer): number => (layer.kind === 'raster' ? layer.surface.version : 0)
+
+function sameGroup(session: Session, layers: readonly Layer[]): boolean {
+  const block = blockOf(layers, session.layerId)
+  return block.length === session.members.length && block.every((layer, index) => {
+    const { layer: known, version } = session.members[index]
+    return versionOf(layer) === version && (layer === known || (layer.kind === 'group' && known.kind === 'group' && layer.id === known.id && layer.mask === known.mask))
+  })
+}
+
+/** What a group looks like by itself, as an overlay picture of at most about 2048 px a side. */
+function groupSnapshot(layers: readonly Layer[], group: Layer, bounds: IntRect, canvas: { readonly width: number; readonly height: number }): SnapshotImage | null {
+  let level = 0
+  while (Math.max(bounds.width, bounds.height) / 2 ** level > 2048 && level < 6) level += 1
+  const step = 2 ** level
+  const plain = blockOf(layers, group.id).map((layer) => (layer === group ? { ...layer, parentId: null, visible: true, opacity: 1, blendMode: 'normal', passThrough: false, clipped: false } as Layer : layer))
+  const rect = { x: levelOffset(bounds.x, level), y: levelOffset(bounds.y, level), width: Math.max(1, Math.round(bounds.width / step)), height: Math.max(1, Math.round(bounds.height / step)) }
+  return createSnapshot(compositeRect({ ...canvas, layers: plain }, rect, { level }))
 }
 
 function sameLayerContent(session: Session, layer: Layer | null): boolean {
@@ -378,7 +407,9 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
       return false
     }
     if (options.mode === 'perspective' && layer.kind !== 'raster') {
-      context.host.notify(`Perspective needs a pixel layer. Rasterize "${layer.name}" first (Layer > Rasterize).`, 'error')
+      context.host.notify(layer.kind === 'group'
+        ? 'Perspective works on one pixel layer at a time. Merge the group first (Layer > Merge Group).'
+        : `Perspective needs a pixel layer. Rasterize "${layer.name}" first (Layer > Rasterize).`, 'error')
       return false
     }
     const selection = state.selection
@@ -386,8 +417,10 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
     let floating: FloatingPixels | null = null
     let sourcePixels: PixelBuffer | null = null
     let bounds: IntRect | null = null
+    const members = layer.kind === 'group' ? blockOf(state.layers, layer.id).map((entry) => ({ layer: entry, version: versionOf(entry) })) : []
+    const vectors = layer.kind === 'text' || layer.kind === 'shape' || members.some((member) => member.layer.kind === 'text' || member.layer.kind === 'shape')
     if (selection && layer.kind === 'raster') {
-      const blocker = pixelEditBlocker(layer, 'pixels')
+      const blocker = pixelEditBlocker(layer, 'pixels', state)
       if (blocker) {
         context.host.notify(blocker, 'error')
         return false
@@ -401,8 +434,9 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
       bounds = floating.rect
       sourcePixels = floating.lifted
     } else {
-      if (isBackgroundLayer(layer) || layer.locks.position) {
-        context.host.notify(`"${layer.name}" is locked in place. ${isBackgroundLayer(layer) ? 'Convert it to a normal layer (Layer > Layer from Background) or select an area' : 'Unlock its position'} to transform it.`, 'error')
+      const lock = positionLock(state.layers, layer)
+      if (isBackgroundLayer(layer) || lock) {
+        context.host.notify(`"${(lock ?? layer).name}" is locked in place. ${isBackgroundLayer(layer) ? 'Convert it to a normal layer (Layer > Layer from Background) or select an area' : 'Unlock its position'} to transform it.`, 'error')
         return false
       }
       if (layer.kind === 'raster') {
@@ -411,19 +445,28 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
           return false
         }
         kind = 'raster'
+      } else if (layer.kind === 'group') {
+        const locked = members.find((member) => member.layer.locks.pixels)
+        if (locked) {
+          context.host.notify(`"${locked.layer.name}" is locked. Unlock its pixels in the Layers panel first.`, 'error')
+          return false
+        }
+        kind = 'group'
       } else {
         kind = 'vector'
       }
-      bounds = layerPixelBounds(layer)
+      bounds = treeBounds(state.layers, layer, layer.kind === 'group')
       if (!bounds) {
         context.host.notify(`"${layer.name}" is empty; there is nothing to transform.`, 'error')
         return false
       }
-      sourcePixels = readLayerRect(layer, bounds)
+      if (kind !== 'group') sourcePixels = readLayerRect(layer, bounds)
     }
     const frame = createTransformFrame(bounds)
     session = {
       kind,
+      members,
+      vectors,
       layerId: layer.id,
       layer,
       frame,
@@ -434,7 +477,7 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
       surface: layer.kind === 'raster' ? layer.surface : null,
       surfaceVersion: layer.kind === 'raster' ? layer.surface.version : 0,
       selection,
-      snapshot: sourcePixels ? createSnapshot(maskedForDisplay(sourcePixels, bounds, layer.mask)) : null,
+      snapshot: kind === 'group' ? groupSnapshot(state.layers, layer, bounds, state) : sourcePixels ? createSnapshot(maskedForDisplay(sourcePixels, bounds, layer.mask)) : null,
       drag: null,
       committing: false,
       previewLevel: context.compositor.level,
@@ -453,7 +496,7 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
         queueMicrotask(commit)
         return
       }
-      const valid = current.floating ? floatingIsCurrent(current.floating, now) : sameLayerContent(current, live)
+      const valid = current.kind === 'group' ? sameGroup(current, now.layers) : current.floating ? floatingIsCurrent(current.floating, now) : sameLayerContent(current, live)
       if (!valid) end(false)
     })
     context.setCursor('default')
@@ -468,10 +511,53 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
 
   const modified = () => Boolean(session && !isIdentityFrame(session.frame, 1e-6))
 
+  /** Everything in the group, one undo step: pixels are warped, text and shapes keep their outlines. */
+  const applyToGroup = async (context: ToolContext, current: Session) => {
+    const { frame } = current
+    const stale = 'The group changed while the transformation was being applied, so it was not applied.'
+    if (!sameGroup(current, context.store.getState().layers)) throw new Error(stale)
+    const shift = frameIntegerTranslation(frame)
+    if (shift) {
+      context.store.transact(label, 'transform', (tx) => shiftLayers(tx, current.members.map((member) => member.layer.id), shift.x, shift.y))
+      return true
+    }
+    const affine = frameAffine(frame, 1e-6)
+    if (current.vectors && !affine) throw new RangeError('Distort needs pixel layers. Rasterize the text and shapes in the group first.')
+    const forward = frameHomography(frame)
+    const sizeOf = (rect: IntRect | null) => (rect ? rect.width * rect.height * 4 : 0)
+    const before = quadBounds(current.start.quad)
+    const after = quadBounds(frame.quad)
+    const growth = Math.max(1, (after.width * after.height) / Math.max(1, before.width * before.height))
+    const pixels = current.members.reduce((sum, { layer }) => sum + (layer.kind === 'raster' ? sizeOf(layerPixelBounds(layer)) : 0), 0)
+    const room = ensureMemory(context.store, Math.round(pixels * growth), 'transform this group')
+    if (!room.ok) throw new Error(room.message)
+    const steps: ((tx: Transaction) => void)[] = []
+    for (const { layer } of current.members) {
+      if (layer.kind === 'raster') {
+        const bounds = layerPixelBounds(layer)
+        const warped = bounds ? await warpPixels(context, readLayerRect(layer, bounds), bounds.x, bounds.y, forward) : null
+        if (bounds) {
+          const surface = warped ? surfaceFromBuffer(warped.pixels) : createSurface()
+          steps.push((tx) => tx.replaceSurface(layer.id, 'pixels', surface, warped ? { x: warped.rect.x, y: warped.rect.y } : undefined))
+        }
+      } else if (affine && layer.kind === 'text') {
+        steps.push((tx) => tx.updateLayer(layer.id, { text: { ...layer.text, transform: composeAffine(affine, layer.text.transform) } }))
+      } else if (affine && layer.kind === 'shape') {
+        steps.push((tx) => tx.updateLayer(layer.id, { shape: { ...layer.shape, transform: composeAffine(affine, layer.shape.transform) } }))
+      }
+      const mask = layer.mask && layer.mask.linked ? await warpMask(context, layer.mask, forward) : null
+      if (mask) steps.push((tx) => tx.replaceSurface(layer.id, 'mask', mask.surface, mask.offset))
+    }
+    if (!sameGroup(current, context.store.getState().layers)) throw new Error(stale)
+    context.store.transact(label, 'transform', (tx) => steps.forEach((step) => step(tx)))
+    return true
+  }
+
   const apply = async (context: ToolContext, current: Session) => {
     const frame = current.frame
     const state = context.store.getState()
     const live = findLayer(state, current.layerId)
+    if (current.kind === 'group') return applyToGroup(context, current)
     if (current.kind === 'vector') {
       if (!live || (live.kind !== 'text' && live.kind !== 'shape')) return false
       const affine = frameAffine(frame, 1e-6)
@@ -638,13 +724,13 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
         handle = hit.handle
         if (options.mode === 'perspective') mode = isCornerHandle(handle) ? (event.shift ? 'perspective' : 'distort') : 'skew'
         else if (options.mode === 'shear' && !isCornerHandle(handle)) mode = 'skew'
-        else if (event.ctrl && current.kind !== 'vector') {
+        else if (event.ctrl && !current.vectors) {
           if (isCornerHandle(handle)) mode = event.alt && event.shift ? 'perspective' : 'distort'
           else mode = 'skew'
-        } else if (event.ctrl && current.kind === 'vector' && !isCornerHandle(handle)) {
+        } else if (event.ctrl && current.vectors && !isCornerHandle(handle)) {
           mode = 'skew'
         } else {
-          if (event.ctrl && current.kind === 'vector' && !warnedVector) {
+          if (event.ctrl && current.vectors && !warnedVector) {
             warnedVector = true
             ctx.host.notify('Distort and Perspective need a pixel layer. Rasterize the layer to use them.')
           }
@@ -676,7 +762,7 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
       let quad = start.quad
       let pivot = start.pivot
       const snapping = !event.ctrl && (drag.mode === 'move' || drag.mode === 'scale') && isUprightQuad(start.quad)
-      if (snapping && !current.lines) current.lines = snapTargets(ctx, current.layerId)
+      if (snapping && !current.lines) current.lines = snapTargets(ctx, current.kind === 'group' ? current.members.map((member) => member.layer.id) : [current.layerId])
       const lines = snapping ? current.lines : null
       const reach = screenToDocDistance(ctx, SNAP_PX)
       current.guides = null
@@ -835,7 +921,7 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
     },
     label,
     changed: () => modified(),
-    canDistort: () => Boolean(session && session.kind !== 'vector'),
+    canDistort: () => Boolean(session && !session.vectors),
     hitAt: (point) => (session ? hitAt(session, point).kind : 'outside'),
   }
   return controller

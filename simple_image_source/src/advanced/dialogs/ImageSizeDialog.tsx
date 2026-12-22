@@ -99,7 +99,7 @@ function ImageSizeDialog({ context, close }: DialogProps): ReactNode {
   const digits = unitDigits(unit)
   // Without resampling the pixels cannot change; only a print size (inches, cm) can be typed.
   const pixelsFixed = !values.resample && (unit === 'px' || unit === 'percent')
-  const layersWithPixels = start.layers.filter((layer) => layer.kind !== 'adjustment').length || 1
+  const layersWithPixels = start.layers.filter((layer) => layer.kind !== 'adjustment' && layer.kind !== 'group').length || 1
 
   const apply = async () => {
     if (working) return

@@ -8,8 +8,10 @@
 //     intersect), the mask thumbnail when there is one (click targets the mask, Shift+click disables it,
 //     Alt+click shows it large, Ctrl+click loads it as a selection), the name (double-click or F2
 //     renames), lock badge, clipping arrow (clipped layers are indented and their base is underlined);
-//   - drag a row to change the stacking order (nothing goes below the Background), or onto the duplicate or
-//     delete button; pictures dropped on the list become layers at the insertion line;
+//   - groups: the arrow opens and closes one; Ctrl+click and Shift+click choose several rows, Ctrl+G groups them;
+//   - drag rows to change the stacking order (nothing goes below the Background), onto a group or between its
+//     layers to put them in; under its last layer the indented line shows whether they land in it or outside
+//     (move left or right to change that); onto the duplicate or delete button; pictures dropped on the list become layers at the insertion line;
 //   - right-click (or the ... button, or Shift+F10) for Duplicate, Delete, Merge Down / Visible, Flatten,
 //     Rasterize, Layer from Background, clipping and mask commands, Select Pixels;
 //   - footer: new adjustment layer, add mask, create / release clipping mask, more, duplicate, new, delete.
@@ -18,15 +20,19 @@
 // layers whose pixels changed. Keyboard: the list is a listbox (Up / Down / Home / End choose, F2 renames,
 // Delete removes the layer, Space toggles visibility).
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { DragEvent as ReactDragEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react'
+import type { CSSProperties, DragEvent as ReactDragEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
   Brush,
   Copy,
   CornerLeftDown,
   Ellipsis,
+  ChevronDown,
+  ChevronRight,
   Eye,
   EyeOff,
+  Folder,
+  FolderOpen,
   Grid3x3,
   Lock,
   LockOpen,
@@ -39,6 +45,23 @@ import {
   Type as TypeIcon,
 } from 'lucide-react'
 import type { AdjustmentType, BlendMode, PixelBuffer, SelectionOp } from '../../imaging/types.ts'
+import {
+  ancestorsOf,
+  blockOf,
+  depthIn,
+  depthOf,
+  dropPlace,
+  isGroup,
+  movedBlocks,
+  panelRows,
+  parentIdOf,
+  selectedIds,
+  shownInGroups,
+  siblingAbove,
+  topmostOf,
+  treeBounds,
+} from '../groups.ts'
+import type { LayerPlace } from '../groups.ts'
 import type { DocumentState, DocumentStore, Layer, LayerId, LayerLocks, LayerMask, Selection } from '../types.ts'
 import { BLEND_MODE_MENU, DEFAULT_LOCKS } from '../types.ts'
 import type { EditorCommandId } from '../commands.ts'
@@ -49,11 +72,10 @@ import { applySelectionOp, selectionFromAlpha, selectionFromMask } from '../sele
 import {
   canvasRect,
   isBackgroundLayer,
-  layerPixelBounds,
   nextSelectionVersion,
   pixelSourceOf,
-  readLayerRect,
   readMaskRect,
+  readShownRect,
   setInteractive,
 } from '../tools/shared.ts'
 import type { PanelContext, PanelDefinition, PanelProps } from './PanelHost.tsx'
@@ -76,6 +98,9 @@ function hidesEverythingBelow(state: DocumentState, layer: Layer): boolean {
 }
 
 const THUMB_CSS = 48
+/** Indentation per group level. */
+const INDENT_CSS = 14
+const PASS_THROUGH = 'pass-through'
 const MASK_CSS = 30
 const MASK_VIEW_CSS = 168
 
@@ -97,6 +122,7 @@ function kindLabel(layer: Layer): string {
   if (layer.kind === 'raster') return layer.isBackground ? 'Background' : 'Pixel layer'
   if (layer.kind === 'text') return 'Type layer'
   if (layer.kind === 'shape') return 'Shape layer'
+  if (layer.kind === 'group') return 'Group'
   return `${adjustmentLabel(layer.adjustment.type)} adjustment layer`
 }
 
@@ -234,9 +260,9 @@ function opFromModifiers(event: { readonly shiftKey: boolean; readonly altKey: b
 
 function selectionOfLayer(state: DocumentState, layer: Layer): Selection | null {
   if (layer.kind === 'adjustment') return layer.mask ? selectionOfMask(state, layer.mask) : null
-  const bounds = layerPixelBounds(layer)
+  const bounds = treeBounds(state.layers, layer, true)
   if (!bounds) return null
-  return selectionFromAlpha(readLayerRect(layer, bounds), bounds.x, bounds.y, state.width, state.height, nextSelectionVersion(state))
+  return selectionFromAlpha(readShownRect(state, layer, bounds), bounds.x, bounds.y, state.width, state.height, nextSelectionVersion(state))
 }
 
 function selectionOfMask(state: DocumentState, mask: LayerMask): Selection | null {
@@ -461,13 +487,20 @@ interface DragState {
 type DragAction = 'duplicate' | 'delete' | 'new'
 
 interface DropIndicator {
-  /** The dragged layer; null while files are dragged over the list. */
-  readonly id: LayerId | null
-  /** Gap in display order (0 = above the top row). */
-  readonly gap: number
-  readonly top: number
+  /** The dragged layers; none while files are dragged over the list. */
+  readonly ids: readonly LayerId[]
+  readonly target: DropTarget | null
   /** The row is held over a footer button instead of the list. */
   readonly action?: DragAction | null
+}
+
+interface DropTarget {
+  readonly place: LayerPlace
+  /** The insertion line: its distance from the top of the list and how far it is indented. */
+  readonly top: number
+  readonly depth: number
+  /** The group row held under the pointer; it is outlined instead. */
+  readonly into: LayerId | null
 }
 
 interface MenuState {
@@ -499,7 +532,15 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
 
   const active = layers.find((layer) => layer.id === activeId) ?? null
   const background = Boolean(active && isBackgroundLayer(active))
-  const display = [...layers].reverse()
+  const display = panelRows(layers)
+  const chosen = selectedIds({ layers, activeLayerId: activeId }, editor.chosenLayers)
+
+  // Whatever makes a layer active (the Move tool, undo) also opens the groups it is in.
+  useEffect(() => {
+    const { layers: now } = store.getState()
+    const layer = now.find((entry) => entry.id === activeId)
+    if (layer) for (const group of ancestorsOf(now, layer)) store.setGroupExpanded(group.id, true)
+  }, [activeId, store])
 
   useEffect(() => {
     if (!activeId) return
@@ -512,17 +553,52 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
 
   const select = useCallback((layer: Layer, target: 'pixels' | 'mask' | 'keep' = 'keep') => {
     const state = store.getState()
+    if (context.editor.getState().chosenLayers.length) context.editor.update({ chosenLayers: [] })
     const nextTarget = target === 'keep' ? (state.activeLayerId === layer.id ? state.editTarget : 'pixels') : target
     if (state.activeLayerId === layer.id && state.editTarget === nextTarget) return
     transact(context, 'Select Layer', (tx) => tx.setActiveLayer(layer.id, nextTarget), { affectsOutput: false })
   }, [context, store])
 
+  /** Ctrl+click adds or removes a row; Shift+click takes everything from the active one to it. */
+  const choose = (layer: Layer, range: boolean) => {
+    const state = store.getState()
+    const now = selectedIds(state, context.editor.getState().chosenLayers)
+    let next: LayerId[]
+    let nextActive = layer.id
+    if (range) {
+      const rows = panelRows(state.layers).map((entry) => entry.id)
+      const from = rows.indexOf(state.activeLayerId ?? '')
+      const to = rows.indexOf(layer.id)
+      next = from < 0 ? [layer.id] : rows.slice(Math.min(from, to), Math.max(from, to) + 1)
+      // The active layer stays the fixed end.
+      nextActive = from < 0 ? layer.id : state.activeLayerId as LayerId
+    } else if (now.includes(layer.id)) {
+      if (now.length === 1) return
+      next = now.filter((id) => id !== layer.id)
+      nextActive = layer.id === state.activeLayerId ? next[next.length - 1] : state.activeLayerId as LayerId
+    } else {
+      next = [...now, layer.id]
+    }
+    context.editor.update({ chosenLayers: next })
+    if (nextActive !== state.activeLayerId) transact(context, 'Select Layer', (tx) => tx.setActiveLayer(nextActive), { affectsOutput: false })
+  }
+
+  const toggleGroup = (group: Layer, open: boolean) => {
+    // The active layer never disappears into a closed group: the group is active then.
+    const state = store.getState()
+    if (!open && blockOf(state.layers, group.id).some((entry) => entry.id === state.activeLayerId)) select(group)
+    store.setGroupExpanded(group.id, open)
+  }
+
   const toggleVisible = (layer: Layer, solo: boolean) => {
     const state = store.getState()
     if (solo) {
       const remembered = soloMemory.get(store)
-      const others = state.layers.filter((entry) => entry.id !== layer.id)
-      const isSolo = layer.visible && others.every((entry) => !entry.visible)
+      // A layer needs the groups around it, and a group shows what is in it.
+      const around = ancestorsOf(state.layers, layer)
+      const own = new Set([...around, ...blockOf(state.layers, layer.id)].map((entry) => entry.id))
+      const others = state.layers.filter((entry) => !own.has(entry.id))
+      const isSolo = shownInGroups(state.layers, layer) && others.every((entry) => !entry.visible)
       if (isSolo) {
         // Bring back what was visible before (everything, when that is unknown).
         transact(context, 'Show Layers', (tx) => {
@@ -536,7 +612,7 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
         soloMemory.set(store, { layerId: layer.id, visible: new Map(state.layers.map((entry) => [entry.id, entry.visible])) })
         transact(context, 'Hide Layers', (tx) => {
           for (const entry of state.layers) {
-            const visible = entry.id === layer.id
+            const visible = entry.id === layer.id || around.some((group) => group.id === entry.id) || (own.has(entry.id) && entry.visible)
             if (entry.visible !== visible) tx.updateLayer(entry.id, { visible })
           }
         })
@@ -573,31 +649,53 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
 
   // ----- drag to reorder ---------------------------------------------------------------------
 
-  const gapAt = (clientY: number): { gap: number; top: number } => {
+  /**
+   * What a drop at the pointer means. `depth` is the indentation aimed at (a dragged row's own, plus how far
+   * it was moved sideways); null takes that of the row above.
+   */
+  const targetAt = (clientY: number, depth: number | null): DropTarget | null => {
     const list = listRef.current
-    if (!list) return { gap: 0, top: 0 }
-    const rows = Array.from(list.querySelectorAll<HTMLElement>('[data-layer-row]'))
-    const listBox = list.getBoundingClientRect()
-    for (let index = 0; index < rows.length; index += 1) {
-      const box = rows[index].getBoundingClientRect()
-      if (clientY < box.top + box.height / 2) return { gap: index, top: box.top - listBox.top + list.scrollTop }
+    if (!list) return null
+    const now = store.getState().layers
+    const rows = panelRows(now)
+    const elements = Array.from(list.querySelectorAll<HTMLElement>('[data-layer-row]'))
+    const offset = list.scrollTop - list.getBoundingClientRect().top
+    let gap = elements.length
+    let top = elements.length ? elements[elements.length - 1].getBoundingClientRect().bottom + offset : 0
+    for (let index = 0; index < elements.length; index += 1) {
+      const box = elements[index].getBoundingClientRect()
+      const row = rows[index]
+      if (isGroup(row) && clientY > box.top + box.height / 4 && clientY < box.bottom - box.height / 4) {
+        return { place: { index: now.indexOf(row), parentId: row.id }, top: box.bottom + offset, depth: depthOf(now, row) + 1, into: row.id }
+      }
+      if (clientY < box.top + box.height / 2) {
+        gap = index
+        top = box.top + offset
+        break
+      }
     }
-    const last = rows[rows.length - 1]
-    return { gap: rows.length, top: last ? last.getBoundingClientRect().bottom - listBox.top + list.scrollTop : 0 }
+    let above: Layer | null = rows[gap - 1] ?? null
+    if (above && isBackgroundLayer(above)) {
+      top -= elements[gap - 1]?.offsetHeight ?? 0
+      above = rows[gap - 2] ?? null
+    }
+    const place = dropPlace(now, above, depth ?? (above ? depthOf(now, above) : 0))
+    return { place, top, depth: depthIn(now, place.parentId), into: null }
   }
 
-  const finishDrag = (id: LayerId, gap: number) => {
+  /** The dragged row, or all chosen rows when it is one of them. */
+  const draggedWith = (id: LayerId): LayerId[] => {
     const state = store.getState()
-    const count = state.layers.length
-    const from = state.layers.findIndex((layer) => layer.id === id)
-    if (from < 0) return
-    const fromDisplay = count - 1 - from
-    const finalDisplay = fromDisplay < gap ? gap - 1 : gap
-    let to = count - 1 - finalDisplay
-    if (isBackgroundLayer(state.layers[0])) to = Math.max(1, to)
-    to = clampNumber(to, 0, count - 1)
-    if (to === from) return
-    transact(context, 'Layer Order', (tx) => tx.moveLayer(id, to))
+    const all = selectedIds(state, context.editor.getState().chosenLayers)
+    const ids = all.includes(id) ? all : [id]
+    return topmostOf(state.layers, ids).filter((layer) => !isBackgroundLayer(layer)).map((layer) => layer.id)
+  }
+
+  const finishDrag = (ids: readonly LayerId[], target: DropTarget | null) => {
+    const next = target && movedBlocks(store.getState().layers, ids, target.place)
+    if (!next) return
+    if (target.place.parentId !== null) store.setGroupExpanded(target.place.parentId, true)
+    transact(context, 'Layer Order', (tx) => tx.arrangeLayers(next))
   }
 
   /** The footer button under the pointer, when it can take the dragged layer. */
@@ -610,25 +708,27 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
 
   const runDragAction = (id: LayerId, action: DragAction) => {
     const layer = store.getState().layers.find((entry) => entry.id === id)
-    if (layer) runOn(layer, action === 'delete' ? 'layer.delete' : 'layer.duplicate')
+    const command = action === 'delete' ? 'layer.delete' : 'layer.duplicate'
+    if (layer && chosen.length > 1 && chosen.includes(id)) context.run(command)
+    else if (layer) runOn(layer, command)
   }
 
   // ----- pictures dropped on the list --------------------------------------------------------
 
   /** Where pictures dropped here go: never under an opaque picture that fills the canvas, where nobody would see them. */
-  const dropGapAt = (clientY: number): { gap: number; top: number } => {
+  const fileTargetAt = (clientY: number): DropTarget | null => {
     const state = store.getState()
-    const at = gapAt(clientY)
-    if (at.gap < state.layers.length || !state.layers[0] || !hidesEverythingBelow(state, state.layers[0])) return at
+    const target = targetAt(clientY, null)
+    if (!target || target.place.index > 0 || !state.layers[0] || !hidesEverythingBelow(state, state.layers[0]) || parentIdOf(state.layers[0]) !== null) return target
     const rows = listRef.current?.querySelectorAll<HTMLElement>('[data-layer-row]')
-    return { gap: at.gap - 1, top: at.top - (rows?.[rows.length - 1]?.offsetHeight ?? 0) }
+    return { place: { index: 1, parentId: null }, top: target.top - (rows?.[rows.length - 1]?.offsetHeight ?? 0), depth: 0, into: null }
   }
 
   const onListDragOver = (event: ReactDragEvent<HTMLDivElement>) => {
     if (!carriesImages(event.dataTransfer) || suspended) return
     event.preventDefault()
-    const { gap, top } = dropGapAt(event.clientY)
-    setDrop((current) => (current && current.id === null && current.gap === gap && current.top === top ? current : { id: null, gap, top }))
+    const target = fileTargetAt(event.clientY)
+    setDrop((current) => (current && !current.ids.length && JSON.stringify(current.target) === JSON.stringify(target) ? current : { ids: [], target }))
   }
 
   const onListDragLeave = (event: ReactDragEvent<HTMLDivElement>) => {
@@ -641,7 +741,7 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
     if (!carriesImages(event.dataTransfer) || suspended) return
     event.preventDefault()
     event.stopPropagation()
-    context.dropImages(readTransfer(event.dataTransfer), store.getState().layers.length - dropGapAt(event.clientY).gap)
+    context.dropImages(readTransfer(event.dataTransfer), fileTargetAt(event.clientY)?.place ?? { index: store.getState().layers.length, parentId: null })
   }
 
   const onRowPointerDown = (event: ReactPointerEvent<HTMLDivElement>, layer: Layer) => {
@@ -649,6 +749,12 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
     if (event.target instanceof Element && event.target.closest('button, input')) return
     if (isBackgroundLayer(layer)) return
     dragRef.current = { id: layer.id, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, active: false }
+    const depth = depthOf(store.getState().layers, layer)
+    const ids = draggedWith(layer.id)
+    const aim = (at: PointerEvent) => {
+      const target = targetAt(at.clientY, Math.max(0, depth + Math.round((at.clientX - event.clientX) / (INDENT_CSS * 2))))
+      return target && movedBlocks(store.getState().layers, ids, target.place) ? target : null
+    }
     const move = (moveEvent: PointerEvent) => {
       const drag = dragRef.current
       if (!drag || moveEvent.pointerId !== drag.pointerId) return
@@ -662,8 +768,7 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
         if (moveEvent.clientY < box.top + 18) list.scrollTop -= 10
         else if (moveEvent.clientY > box.bottom - 18) list.scrollTop += 10
       }
-      const { gap, top } = gapAt(moveEvent.clientY)
-      setDrop({ id: drag.id, gap, top, action: actionAt(moveEvent.clientX, moveEvent.clientY) })
+      setDrop({ ids, target: aim(moveEvent), action: actionAt(moveEvent.clientX, moveEvent.clientY) })
     }
     const end = (upEvent: PointerEvent) => {
       window.removeEventListener('pointermove', move)
@@ -677,7 +782,7 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
         setTimeout(() => { suppressClick.current = false }, 0)
         const action = actionAt(upEvent.clientX, upEvent.clientY)
         if (action) runDragAction(drag.id, action)
-        else finishDrag(drag.id, gapAt(upEvent.clientY).gap)
+        else finishDrag(ids, aim(upEvent))
         context.focusCanvas()
       }
     }
@@ -702,7 +807,16 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
     let handled = true
     if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
       const next = display[index < 0 ? 0 : index + (event.key === 'ArrowUp' ? -1 : 1)]
-      if (next) select(next, 'pixels')
+      if (next && event.shiftKey) {
+        const rows = selectedIds(store.getState(), context.editor.getState().chosenLayers)
+        context.editor.update({ chosenLayers: [...rows, next.id] })
+        transact(context, 'Select Layer', (tx) => tx.setActiveLayer(next.id), { affectsOutput: false })
+      } else if (next) select(next, 'pixels')
+    } else if (event.key === 'ArrowLeft' && active) {
+      const group = isGroup(active) && active.expanded ? active : ancestorsOf(layers, active)[0]
+      if (group) toggleGroup(group, false)
+    } else if (event.key === 'ArrowRight' && isGroup(active)) {
+      toggleGroup(active, true)
     } else if (event.key === 'Home' || event.key === 'End') {
       const next = display[event.key === 'Home' ? 0 : display.length - 1]
       if (next) select(next, 'pixels')
@@ -731,7 +845,9 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
     const entries: MenuEntry[] = [cmd('layer.duplicate'), cmd('layer.delete'), SEPARATOR]
     if (active && isBackgroundLayer(active)) entries.push(cmd('layer.from-background'))
     if (active && (active.kind === 'text' || active.kind === 'shape')) entries.push(cmd('layer.rasterize'))
-    entries.push(cmd('layer.toggle-clipping'), SEPARATOR)
+    entries.push(cmd('layer.toggle-clipping'), SEPARATOR, cmd('layer.group'))
+    if (isGroup(active)) entries.push(cmd('layer.ungroup'))
+    entries.push(SEPARATOR)
     if (active?.mask) entries.push(cmd('layer.toggle-mask'), cmd('layer.apply-mask'), cmd('layer.delete-mask'))
     else entries.push(cmd('layer.add-mask'))
     entries.push(cmd('select.load-layer-alpha', 'Select Pixels'), SEPARATOR)
@@ -759,9 +875,7 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
   // ----- rows --------------------------------------------------------------------------------
 
   const baseOfClip = new Set<LayerId>()
-  layers.forEach((layer, index) => {
-    if (!layer.clipped && layers[index + 1]?.clipped && !isBackgroundLayer(layers[index + 1])) baseOfClip.add(layer.id)
-  })
+  for (const layer of layers) if (!layer.clipped && siblingAbove(layers, layer.id)?.clipped) baseOfClip.add(layer.id)
 
   const locks = active?.locks ?? DEFAULT_LOCKS
   const lockDisabled = suspended || !active
@@ -824,16 +938,20 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
         <select
           aria-label="Blend mode"
           title={background ? 'The Background is always Normal. Use Layer from Background to change it.' : 'Blend mode'}
-          value={active?.blendMode ?? 'normal'}
+          value={isGroup(active) && active.passThrough ? PASS_THROUGH : active?.blendMode ?? 'normal'}
           disabled={!active || background || suspended}
           onKeyDown={() => { blendByKeyboard.current = true }}
           onPointerDown={() => { blendByKeyboard.current = false }}
           onChange={(event) => {
             const blendMode = event.currentTarget.value as BlendMode
-            if (active && active.blendMode !== blendMode) transact(context, 'Blending Change', (tx) => tx.updateLayer(active.id, { blendMode }))
+            if (isGroup(active)) {
+              const passThrough = event.currentTarget.value === PASS_THROUGH
+              transact(context, 'Blending Change', (tx) => tx.updateLayer(active.id, passThrough ? { passThrough } : { passThrough, blendMode }))
+            } else if (active && active.blendMode !== blendMode) transact(context, 'Blending Change', (tx) => tx.updateLayer(active.id, { blendMode }))
             if (!blendByKeyboard.current) context.focusCanvas()
           }}
         >
+          {isGroup(active) && <option value={PASS_THROUGH}>Pass Through</option>}
           {BLEND_OPTIONS.map((mode, index) => mode === '-'
             ? <option key={`sep-${index}`} disabled>──────────</option>
             : <option key={mode} value={mode}>{blendModeLabel(mode)}</option>)}
@@ -845,6 +963,7 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
         className="ae-layer-list"
         role="listbox"
         aria-label="Layers"
+        aria-multiselectable="true"
         onDragStart={(event) => event.preventDefault()}
         aria-activedescendant={activeId ? `ae-layer-${activeId}` : undefined}
         tabIndex={0}
@@ -854,7 +973,8 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
           const selected = layer.id === activeId
           const isBackground = isBackgroundLayer(layer)
           const locked = anyLock(layer.locks)
-          const dragging = drop?.id === layer.id
+          const dragging = drop?.ids.includes(layer.id)
+          const depth = depthOf(layers, layer)
           return (
             <div
               key={layer.id}
@@ -862,18 +982,22 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
               data-layer-row=""
               data-layer-id={layer.id}
               role="option"
-              aria-selected={selected}
-              className={`ae-layer-row ${selected ? 'is-active' : ''} ${layer.visible ? '' : 'is-hidden'} ${layer.clipped && !isBackground ? 'is-clipped' : ''} ${dragging ? 'is-dragging' : ''}`}
+              aria-selected={chosen.includes(layer.id)}
+              aria-expanded={isGroup(layer) ? layer.expanded : undefined}
+              aria-level={depth + 1}
+              style={depth ? { '--ae-indent': `${depth * INDENT_CSS}px` } as CSSProperties : undefined}
+              className={`ae-layer-row ${selected ? 'is-active' : chosen.includes(layer.id) ? 'is-chosen' : ''} ${isGroup(layer) ? 'is-group' : ''} ${drop?.target?.into === layer.id && !drop.action ? 'is-drop-into' : ''} ${shownInGroups(layers, layer) ? '' : 'is-hidden'} ${layer.clipped && !isBackground ? 'is-clipped' : ''} ${dragging ? 'is-dragging' : ''}`}
               title={kindLabel(layer)}
               onPointerDown={(event) => onRowPointerDown(event, layer)}
-              onClick={() => {
+              onClick={(event) => {
                 if (suppressClick.current) return
-                select(layer)
+                if (event.ctrlKey || event.metaKey || event.shiftKey) choose(layer, event.shiftKey)
+                else select(layer)
               }}
               onContextMenu={(event) => {
                 event.preventDefault()
                 if (suspended) return
-                select(layer)
+                if (!chosen.includes(layer.id)) select(layer)
                 setMenu({ x: event.clientX, y: event.clientY, kind: 'layer' })
               }}
             >
@@ -891,6 +1015,19 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
                 }}
               >{layer.visible ? <Eye aria-hidden="true" /> : <EyeOff aria-hidden="true" />}</button>
               <span className="ae-layer-clip" aria-hidden="true">{layer.clipped && !isBackground ? <CornerLeftDown /> : null}</span>
+              {isGroup(layer) && (
+                <button
+                  type="button"
+                  className="ae-group-toggle"
+                  aria-label={layer.expanded ? `Close ${layer.name}` : `Open ${layer.name}`}
+                  title={layer.expanded ? 'Close the group' : 'Open the group'}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    toggleGroup(layer, !layer.expanded)
+                  }}
+                >{layer.expanded ? <ChevronDown aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}</button>
+              )}
               <span
                 className={`ae-thumb-wrap ${selected && editTarget === 'pixels' ? 'is-target' : ''}`}
                 title={layer.kind === 'adjustment' ? 'Adjustment layer: its settings are in Properties' : 'Ctrl+click: select the pixels of this layer'}
@@ -904,7 +1041,8 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
                   }
                   event.stopPropagation()
                   if (suppressClick.current) return
-                  select(layer, 'pixels')
+                  if (event.shiftKey) choose(layer, true)
+                  else select(layer, 'pixels')
                 }}
                 onDoubleClick={() => {
                   if (layer.kind === 'adjustment' && !editor.panels.properties) context.run('view.panel-properties')
@@ -912,6 +1050,8 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
               >
                 {layer.kind === 'adjustment'
                   ? <span className="ae-thumb is-icon" style={{ width: THUMB_CSS, height: THUMB_CSS }}><SlidersHorizontal aria-hidden="true" /></span>
+                  : isGroup(layer)
+                  ? <span className="ae-thumb is-icon is-folder">{layer.expanded ? <FolderOpen aria-hidden="true" /> : <Folder aria-hidden="true" />}</span>
                   : <LayerThumb layer={layer} width={docWidth} height={docHeight} version={version} />}
               </span>
               {layer.mask ? (
@@ -1004,7 +1144,7 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
             </div>
           )
         })}
-        {drop && !drop.action && <div className="ae-drop-line" style={{ top: drop.top }} aria-hidden="true" />}
+        {drop?.target && !drop.action && !drop.target.into && <div className="ae-drop-line" style={{ top: drop.target.top, left: 4 + drop.target.depth * INDENT_CSS }} aria-hidden="true" />}
       </div>
       <div className="ae-panel-footer ae-layers-footer">
         <button type="button" title="New fill or adjustment layer" aria-label="New adjustment layer" aria-haspopup="menu" aria-expanded={menu?.kind === 'adjustment'} disabled={suspended} onMouseDown={(event) => event.preventDefault()} onClick={(event) => openMenuAt(event, 'adjustment')}>
@@ -1019,6 +1159,9 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
         <span className="ae-footer-spacer" />
         <button type="button" title="More layer commands" aria-label="More layer commands" aria-haspopup="menu" aria-expanded={menu?.kind === 'layer'} disabled={suspended} onMouseDown={(event) => event.preventDefault()} onClick={(event) => openMenuAt(event, 'layer')}>
           <Ellipsis aria-hidden="true" />
+        </button>
+        <button type="button" title={`Group the selected layers (${context.shortcut('layer.group')}); Ctrl+click and Shift+click select several`} aria-label="Group layers" disabled={suspended || !context.isEnabled('layer.group')} onMouseDown={(event) => event.preventDefault()} onClick={() => context.run('layer.group')}>
+          <Folder aria-hidden="true" />
         </button>
         <button type="button" title={`Duplicate layer (${context.shortcut('layer.via-copy')} without a selection)`} aria-label="Duplicate layer" data-drag-action="duplicate" className={drop?.action === 'duplicate' ? 'is-drop' : undefined} disabled={suspended || !context.isEnabled('layer.duplicate')} onMouseDown={(event) => event.preventDefault()} onClick={() => context.run('layer.duplicate')}>
           <Copy aria-hidden="true" />

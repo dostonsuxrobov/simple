@@ -42,7 +42,7 @@ import { compositeInto, sampleDocument } from './composite.ts'
 import { clearPyramidCache, maxPyramidLevel } from './pyramid.ts'
 import { tileKey } from './tiles.ts'
 import { registerCache } from './memory.ts'
-import { layerContentBounds } from './document.ts'
+import { treeBounds, treeDirty } from './groups.ts'
 import type { LevelTileRange } from './viewport.ts'
 import { chooseLevel, dirtyLevelRect, isEmptyTileRange, levelTileRect, tilesByDistance, visibleTileRange } from './viewport.ts'
 
@@ -183,17 +183,29 @@ function previewArea(preview: CompositePreview | null, state: DocumentState): re
   if (!preview) return []
   const layer: Layer | undefined = state.layers.find((item) => item.id === preview.layerId)
   if (!layer) return 'all'
+  if (preview.kind === 'shift') {
+    const area: IntRect[] = []
+    for (const id of preview.ids) {
+      const moved = state.layers.find((item) => item.id === id)
+      const bounds = moved ? treeDirty(state.layers, moved) : null
+      if (bounds === 'all') return 'all'
+      // A group mask can uncover what does not move itself.
+      if (moved?.kind === 'group' && moved.mask) return 'all'
+      if (bounds) area.push(bounds, { ...bounds, x: bounds.x + preview.dx, y: bounds.y + preview.dy })
+    }
+    return area
+  }
   if (preview.kind === 'layer-pixels') {
     const scale = 2 ** Math.max(0, preview.level | 0)
     const rect = preview.rect
     const area: IntRect[] = [{ x: rect.x * scale, y: rect.y * scale, width: rect.width * scale, height: rect.height * scale }]
-    const bounds = layerContentBounds(layer)
+    const bounds = treeBounds(state.layers, layer)
     if (bounds) area.push(bounds)
     return area
   }
   // Adjustment layers change everything below them; a layer that is a clipping base shapes its group.
-  if (layer.kind === 'adjustment') return 'all'
-  const bounds = layerContentBounds(layer)
+  const bounds = treeDirty(state.layers, layer)
+  if (bounds === 'all') return 'all'
   return bounds ? [bounds] : []
 }
 

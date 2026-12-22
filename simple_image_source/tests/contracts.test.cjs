@@ -50,6 +50,7 @@ test('advanced contract constants', () => {
     maxDimension: 20_000,
     maxPixels: 50_000_000,
     maxLayers: 200,
+    maxGroupDepth: 10,
     historyMaxEntries: 50,
     historyBudgetBytes: 768 * 1024 * 1024,
     documentBudgetBytes: 3 * 1024 * 1024 * 1024,

@@ -567,7 +567,7 @@ function createEditorSession(host: AdvancedHost, initial: InitialDocument, isSus
     label: (command) => commandLabel(command, context),
     shortcut: (command) => shortcutLabel(command),
     openDialog: (request) => dialogs.open(request),
-    dropImages: (dropped, index) => { void dropOnDocument(dropped, { index }) },
+    dropImages: (dropped, place) => { void dropOnDocument(dropped, place) },
     focusCanvas: () => surface.focus(),
   }
 

@@ -6,13 +6,13 @@
 import type { Affine, Point, Rect } from '../../imaging/types.ts'
 import type { ShapeKind, ShapeSpec, ToolContext, ToolPointerEvent, ViewTransform } from '../types.ts'
 import { createShapeLayer, nextLayerName } from '../document.ts'
+import { placeForNew } from '../groups.ts'
 import { drawShape } from '../../shared/vector.ts'
 import { constrainedRect, lineFromDrag } from '../toolGeometry.ts'
 import type { AdvancedToolController } from './shared.ts'
 import {
   drawLabel,
   isToolContext,
-  layerIndexOf,
   optionsOf,
   reportError,
   toScreen,
@@ -95,8 +95,8 @@ export function createShapeTool(): AdvancedToolController {
     const state = context.store.getState()
     const layer = createShapeLayer(nextLayerName(state, labels.layer), spec)
     context.store.transact(labels.history, 'shape', (tx) => {
-      const active = layerIndexOf(tx.state, tx.state.activeLayerId)
-      tx.insertLayer(layer, active >= 0 ? active + 1 : tx.state.layers.length)
+      const place = placeForNew(tx.state)
+      tx.insertLayer(layer, place.index, place.parentId)
       tx.setActiveLayer(layer.id)
     })
   }

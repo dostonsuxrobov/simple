@@ -73,6 +73,7 @@ import { compositeRect } from '../composite.ts'
 import { maxPyramidLevel } from '../pyramid.ts'
 import { formatBytes } from '../memory.ts'
 import type { DroppedImages } from '../dropTransfer.ts'
+import type { LayerPlace } from '../groups.ts'
 import { MAX_SWATCHES, rememberColor, sameColor } from '../editorState.ts'
 
 // ---------------------------------------------------------------------------------------------
@@ -102,7 +103,7 @@ export interface PanelContext {
   /** Opens a parameter dialog; false when nothing can show the request. */
   openDialog(request: DialogRequest): boolean
   /** Adds dropped pictures as layers at a stack index (0 = bottom), as one step. */
-  dropImages(dropped: DroppedImages, index: number): void
+  dropImages(dropped: DroppedImages, place: LayerPlace): void
   /** Returns keyboard focus to the canvas (after a click in a panel, so shortcuts keep working). */
   focusCanvas(): void
 }
@@ -682,6 +683,7 @@ function layerKindLabel(layer: Layer): string {
   if (layer.kind === 'raster') return layer.isBackground ? 'Background' : 'Pixel layer'
   if (layer.kind === 'text') return 'Type layer'
   if (layer.kind === 'shape') return 'Shape layer'
+  if (layer.kind === 'group') return 'Group'
   return `${adjustmentLabel(layer.adjustment.type)} adjustment`
 }
 

@@ -177,7 +177,12 @@ function maskPixels(mask) {
   }
 }
 
-function summary(layer) {
+function depthOf(layers, layer) {
+  const parent = layer.parentId ? layers.find((entry) => entry.id === layer.parentId) : null
+  return parent ? depthOf(layers, parent) + 1 : 0
+}
+
+function summary(layer, layers) {
   return {
     kind: layer.kind,
     name: layer.name,
@@ -185,6 +190,9 @@ function summary(layer) {
     opacity: layer.opacity,
     blendMode: layer.blendMode,
     clipped: layer.clipped,
+    depth: depthOf(layers, layer),
+    passThrough: layer.passThrough,
+    expanded: layer.expanded,
     isBackground: layer.kind === 'raster' ? layer.isBackground : undefined,
     adjustment: layer.kind === 'adjustment' ? layer.adjustment : undefined,
     text: layer.kind === 'text' ? { text: layer.text.text, family: layer.text.style.fontFamily, size: layer.text.style.fontSize, color: layer.text.style.color, transform: layer.text.transform } : undefined,
@@ -199,11 +207,11 @@ function assertSameDocument(actual, expected) {
   for (let index = 0; index < expected.layers.length; index += 1) {
     const a = actual.layers[index]
     const e = expected.layers[index]
-    const sa = summary(a)
-    const se = summary(e)
+    const sa = summary(a, actual.layers)
+    const se = summary(e, expected.layers)
     assert.ok(Math.abs(sa.opacity - se.opacity) <= 1 / 255, `${e.name} opacity`)
     assert.deepEqual({ ...sa, opacity: 0 }, { ...se, opacity: 0 }, `${e.name} properties`)
-    if (e.kind !== 'adjustment') assert.deepEqual(surfacePixels(a), surfacePixels(e), `${e.name} pixels`)
+    if (e.kind !== 'adjustment' && e.kind !== 'group') assert.deepEqual(surfacePixels(a), surfacePixels(e), `${e.name} pixels`)
     assert.equal(Boolean(a.mask), Boolean(e.mask), `${e.name} mask presence`)
     if (e.mask) assert.deepEqual(maskPixels(a.mask), maskPixels(e.mask), `${e.name} mask`)
   }
@@ -234,10 +242,13 @@ test('a layered Photoshop document imports with every supported property', async
     ['adjustment', 'Levels 1'],
     ['adjustment', 'Curves 1'],
     ['adjustment', 'Hue/Saturation 1'],
-    ['raster', 'Group / Inner'],
-    ['raster', 'Mul group'],
+    ['raster', 'Inner'],
+    ['group', 'Group'],
+    ['raster', 'A'],
+    ['raster', 'B'],
+    ['group', 'Mul group'],
   ])
-  const [background, red, clipped, hidden, title, levels, curves, hue, inner, flattened] = doc.layers
+  const [background, red, clipped, hidden, title, levels, curves, hue, inner, group, a, b, isolated] = doc.layers
   assert.equal(background.isBackground, true)
   assert.deepEqual(background.locks, { pixels: false, position: true, transparency: true })
   assert.equal(red.blendMode, 'multiply')
@@ -264,9 +275,9 @@ test('a layered Photoshop document imports with every supported property', async
   assert.equal(hue.visible, false)
   assert.deepEqual(hue.adjustment.master, { hue: 20, saturation: -30, lightness: 5 })
   assert.equal(inner.blendMode, 'normal')
-  assert.equal(flattened.blendMode, 'multiply')
-  assert.equal(flattened.opacity, 191 / 255)
-  // The flattened group holds exactly what its children composite to.
+  assert.deepEqual([group.passThrough, inner.parentId, group.parentId ?? null], [true, group.id, null])
+  assert.deepEqual([isolated.passThrough, isolated.blendMode, isolated.opacity, a.parentId, b.parentId, b.blendMode], [false, 'multiply', 191 / 255, isolated.id, isolated.id, 'screen'])
+  // The group by itself is exactly what its children composite to.
   const children = await psd.importPsd(ag.writePsdUint8Array({
     width: W, height: H, children: [
       { name: 'A', left: 70, top: 10, imageData: solid(10, 10, [0, 255, 0, 255]) },
@@ -274,9 +285,9 @@ test('a layered Photoshop document imports with every supported property', async
     ],
   }, { noBackground: true }))
   const expected = compositeRect({ width: W, height: H, layers: children.layers }, { x: 70, y: 10, width: 15, height: 15 })
-  assert.deepEqual(surfacePixels(flattened), { x: 70, y: 10, pixels: Buffer.from(expected.data) })
+  assert.deepEqual(Buffer.from(compositeRect(doc, { x: 70, y: 10, width: 15, height: 15 }, { onlyLayerId: isolated.id }).data), Buffer.from(expected.data))
   const codes = doc.issues.map((issue) => `${issue.code}:${issue.layerName}`)
-  assert.deepEqual(codes, ['text-rerender:Title', 'group-flattened:Mul group'])
+  assert.deepEqual(codes, ['text-rerender:Title'])
   // The editor's document store accepts the imported layers as they are.
   const store = documentModule.createDocumentStore({ width: doc.width, height: doc.height, ppi: doc.ppi, layers: doc.layers, host: { nextRevision: () => 1, setRevision: () => {} }, baseLabel: 'Open' })
   assert.equal(store.getState().layers.length, doc.layers.length)
@@ -299,7 +310,10 @@ test('PSD round trip: export then import keeps layers, masks, adjustments and te
   assert.equal(raw.imageResources.resolutionInfo.horizontalResolution, 150)
   assert.equal(raw.imageResources.versionInfo.hasRealMergedData, true)
   assert.deepEqual(Buffer.from(raw.imageData.data), Buffer.from(composite.data), 'the merged image is the given composite')
-  assert.deepEqual(raw.children.map((layer) => layer.name), doc.layers.map((layer) => layer.name))
+  assert.deepEqual(raw.children.map((layer) => layer.name), doc.layers.filter((layer) => !layer.parentId).map((layer) => layer.name))
+  const [rawGroup, rawIsolated] = raw.children.slice(-2)
+  assert.deepEqual([rawGroup.blendMode, rawGroup.opened, rawGroup.children.map((layer) => layer.name)], ['pass through', true, ['Inner']])
+  assert.deepEqual([rawIsolated.blendMode, rawIsolated.opacity, rawIsolated.children.map((layer) => layer.name)], ['multiply', 191 / 255, ['A', 'B']])
   const byName = Object.fromEntries(raw.children.map((layer) => [layer.name, layer]))
   assert.equal(byName['Red half'].blendMode, 'multiply')
   assert.equal(byName['Red half'].opacity, 128 / 255)
@@ -445,7 +459,7 @@ test('grayscale documents open in color with their gray values', async () => {
   assert.deepEqual(layered.issues, [])
 })
 
-test('groups: pass-through groups dissolve (hidden ones hide their layers); others flatten with an issue', async () => {
+test('groups: every group stays a group with its own settings, and saves as one again', async () => {
   const bytes = ag.writePsdUint8Array({
     width: 40, height: 40,
     children: [
@@ -467,16 +481,49 @@ test('groups: pass-through groups dissolve (hidden ones hide their layers); othe
   const doc = await psd.importPsd(bytes)
   assert.deepEqual(doc.layers.map((layer) => [layer.name, layer.visible, layer.clipped]), [
     ['Base', true, false],
-    ['Outer / One', true, false],
-    ['Outer / Inner / Two', false, false],
-    ['Normal set / Plain', true, false],
+    ['One', true, false],
+    ['Two', true, false],
+    ['Inner', false, false],
+    ['Outer', true, false],
+    ['Plain', true, false],
+    ['Normal set', true, false],
+    ['Half', true, false],
     ['Faded', true, false],
+    ['Shape', true, false],
     ['Clip base', true, false],
     ['Clipped onto group', true, true],
+    ['Empty group', true, false],
   ])
-  assert.equal(doc.layers[4].opacity, 128 / 255)
-  assert.deepEqual(surfacePixels(doc.layers[4]), { x: 20, y: 20, pixels: Buffer.from(solid(5, 5, [4, 4, 4, 255]).data) })
-  assert.deepEqual(doc.issues.map((issue) => `${issue.code}:${issue.layerName}`), ['group-flattened:Faded', 'group-flattened:Clip base'])
+  assert.deepEqual(doc.layers.map((layer) => depthOf(doc.layers, layer)), [0, 1, 2, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0])
+  const named = (name) => doc.layers.find((layer) => layer.name === name)
+  assert.equal(named('Faded').opacity, 128 / 255)
+  assert.deepEqual([named('Outer').passThrough, named('Normal set').passThrough, named('Inner').expanded], [true, false, false])
+  assert.deepEqual(doc.issues, [])
+  // Hidden groups hide what is in them; the clipped layer shows only on the group below it.
+  const flat = flattenDocument(doc)
+  const at = (x, y) => Array.from(flat.data.subarray((y * 40 + x) * 4, (y * 40 + x) * 4 + 4))
+  assert.deepEqual([at(2, 2), at(7, 7), at(12, 12), at(32, 32), at(37, 37)], [[1, 1, 1, 255], [255, 255, 255, 255], [3, 3, 3, 255], [6, 6, 6, 255], [255, 255, 255, 255]])
+  assert.ok(Math.abs(at(22, 22)[0] - 129) <= 1, 'half of 4 over white')
+  const back = await psd.importPsd(await psd.exportPsd(doc, psd.flattenForExport(doc)))
+  assertSameDocument(back, doc)
+  assert.deepEqual(back.issues, [])
+  assert.equal(hashBuffer(flattenDocument(back)), hashBuffer(flat))
+})
+
+test('groups deeper than the editor allows are merged, and too many layers take plain groups apart first', async () => {
+  const nest = (level) => ({ name: `G${level}`, opened: true, blendMode: 'pass through', children: level === 12 ? [{ name: 'Deep', left: 1, top: 1, imageData: solid(4, 4, [9, 8, 7, 255]) }] : [nest(level + 1)] })
+  const deep = await psd.importPsd(ag.writePsdUint8Array({ width: 8, height: 8, children: [nest(1)] }, { noBackground: true }))
+  assert.equal(deep.layers.filter((layer) => layer.kind === 'group').length, 10)
+  assert.equal(Math.max(...deep.layers.map((layer) => depthOf(deep.layers, layer))), 10)
+  assert.deepEqual(deep.issues.map((issue) => issue.layerName), ['G12', 'G11'])
+  assert.deepEqual(Array.from(compositeRect(deep, { x: 2, y: 2, width: 1, height: 1 }).data), [9, 8, 7, 255])
+  const many = Array.from({ length: 70 }, (_, index) => ({ name: `S${index}`, opened: true, blendMode: 'pass through', children: [0, 1].map((n) => ({ name: `L${n}`, left: index % 30, top: n * 4, imageData: solid(3, 3, [index, n * 90, 50, 200]) })) }))
+  const full = await psd.importPsd(ag.writePsdUint8Array({ width: 32, height: 8, children: many }, { noBackground: true }))
+  assert.equal(full.layers.length, 200)
+  assert.equal(full.layers.filter((layer) => layer.kind === 'group').length, 60)
+  assert.deepEqual(full.layers.slice(0, 2).map((layer) => layer.name), ['S0 / L0', 'S0 / L1'])
+  const store = documentModule.createDocumentStore({ width: 32, height: 8, ppi: 72, layers: full.layers, host: { nextRevision: () => 1, setRevision() {} }, baseLabel: 'Open' })
+  store.dispose()
 })
 
 test('memory limits, refused colour modes and damaged files give friendly errors', async () => {

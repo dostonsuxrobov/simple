@@ -191,6 +191,8 @@ const COMMAND_SPECS: readonly Spec[] = [
   ['ctrl+e', 'layer.merge-down'],
   ['ctrl+shift+e', 'layer.merge-visible'],
   ['ctrl+alt+shift+e', 'layer.stamp-visible'],
+  ['ctrl+g', 'layer.group'],
+  ['ctrl+shift+g', 'layer.ungroup'],
   ['ctrl+alt+g', 'layer.toggle-clipping'],
   ['ctrl+[', 'layer.lower', true],
   ['ctrl+]', 'layer.raise', true],

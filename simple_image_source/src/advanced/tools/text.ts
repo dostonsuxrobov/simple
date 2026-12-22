@@ -12,6 +12,7 @@
 import type { Affine, Point } from '../../imaging/types.ts'
 import type { LayerId, TextLayer, TextSpec, TextStyle, ToolContext, ToolPointerEvent, ViewTransform } from '../types.ts'
 import { createTextLayer } from '../document.ts'
+import { placeForNew, shownInGroups } from '../groups.ts'
 import { cssFont, layoutText } from '../../shared/vector.ts'
 import { alignmentFactor, anchoredTranslation, rectFromPoints } from '../toolGeometry.ts'
 import type { TextEditOverlayHandle, TextEditState } from '../TextEditOverlay.tsx'
@@ -21,7 +22,6 @@ import {
   createSpacePan,
   findLayer,
   isToolContext,
-  layerIndexOf,
   optionsOf,
   reportError,
   screenToDocDistance,
@@ -170,8 +170,8 @@ export function createTextTool(): AdvancedToolController {
           }
           const layer = await createTextLayer(textLayerName(text), spec)
           context.store.transact('Type Tool', 'text', (tx) => {
-            const active = layerIndexOf(tx.state, tx.state.activeLayerId)
-            tx.insertLayer(layer, active >= 0 ? active + 1 : tx.state.layers.length)
+            const place = placeForNew(tx.state)
+            tx.insertLayer(layer, place.index, place.parentId)
             tx.setActiveLayer(layer.id)
           })
         } else {
@@ -279,7 +279,7 @@ export function createTextTool(): AdvancedToolController {
     const pad = screenToDocDistance(ctx, 4)
     for (let index = state.layers.length - 1; index >= 0; index -= 1) {
       const layer = state.layers[index]
-      if (layer.kind !== 'text' || !layer.visible) continue
+      if (layer.kind !== 'text' || !shownInGroups(state.layers, layer)) continue
       if (insideText(layer.text, null, point, pad)) return layer
     }
     return null

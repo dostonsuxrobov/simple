@@ -43,6 +43,12 @@ export interface ActiveRef {
   readonly target: EditTarget
 }
 
+/** Where a layer is: its place in the list is the slot's, its group the one named. */
+export interface LayerSlot {
+  readonly id: LayerId
+  readonly parentId: LayerId | null
+}
+
 export interface CanvasInfo {
   readonly width: number
   readonly height: number
@@ -75,6 +81,7 @@ export type HistoryOp =
   | SurfaceOp
   | { readonly kind: 'insert' | 'remove'; readonly layer: Layer; readonly index: number }
   | { readonly kind: 'move'; readonly layerId: LayerId; readonly from: number; readonly to: number }
+  | { readonly kind: 'arrange'; readonly before: readonly LayerSlot[]; readonly after: readonly LayerSlot[] }
   | { readonly kind: 'layer'; readonly before: Layer; readonly after: Layer }
   | { readonly kind: 'mask'; readonly layerId: LayerId; readonly before: LayerMask | null; readonly after: LayerMask | null }
   | { readonly kind: 'active'; readonly before: ActiveRef; readonly after: ActiveRef }

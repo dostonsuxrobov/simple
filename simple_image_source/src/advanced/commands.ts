@@ -48,8 +48,8 @@ import type {
 import { DEFAULT_LOCKS, LIMITS } from './types.ts'
 import {
   createAdjustmentLayer,
+  createGroupLayer,
   createRasterLayer,
-  duplicateLayer,
   layerContentBounds,
   maskFromSelection,
   nextLayerName,
@@ -69,6 +69,22 @@ import {
 } from './selection.ts'
 import { compositeRect } from './composite.ts'
 import { ensureMemory } from './memory.ts'
+import {
+  ancestorsOf,
+  blockOf,
+  isGroup,
+  movedBlocks,
+  parentIdOf,
+  placeForNew,
+  positionLock,
+  selectedIds,
+  shownInGroups,
+  siblingAbove,
+  siblingBelow,
+  topmostOf,
+  treeBounds,
+} from './groups.ts'
+import { copyLayers } from './tools/move.ts'
 import { stepZoom } from './viewport.ts'
 import { composeAffine, dropOrigin, mapGuides } from './toolGeometry.ts'
 import type { TransformMode } from './tools/transform.ts'
@@ -85,7 +101,8 @@ import {
   isAbortError,
   isBackgroundLayer,
   layerIndexOf,
-  layerOrigin,
+  shiftLayers,
+  readShownRect,
   layerPixelBounds,
   liftFloating,
   messageOf,
@@ -143,6 +160,7 @@ export type EditorOnlyCommandId =
   | 'edit.perspective' | 'edit.shear'
   | AlignCommandId | 'layer.distribute-horizontal' | 'layer.distribute-vertical'
   | 'image.crop-to-content'
+  | 'layer.group' | 'layer.new-group' | 'layer.ungroup'
   | 'tool.cycle-wand' | 'tool.cycle-retouch'
   | 'view.rulers' | 'view.clear-guides' | 'help.search'
 
@@ -176,6 +194,7 @@ const STATIC_COMMANDS = [
   'layer.align-left', 'layer.align-center', 'layer.align-right', 'layer.align-top', 'layer.align-middle', 'layer.align-bottom',
   'layer.distribute-horizontal', 'layer.distribute-vertical',
   'image.crop-to-content',
+  'layer.group', 'layer.new-group', 'layer.ungroup',
   'tool.cycle-wand', 'tool.cycle-retouch',
   'view.rulers', 'view.clear-guides', 'help.search',
 ] as const satisfies readonly EditorCommandId[]
@@ -351,13 +370,18 @@ function effectiveTool(ctx: ToolContext): ToolId {
 }
 
 function hasPixels(layer: Layer | null): layer is RasterLayer | TextLayer | ShapeLayer {
-  return Boolean(layer && layer.kind !== 'adjustment')
+  return Boolean(layer && layer.kind !== 'adjustment' && layer.kind !== 'group')
 }
 
-/** Index a new layer goes to: just above the active layer (top when nothing is active). */
-function indexAbove(state: DocumentState): number {
-  const index = layerIndexOf(state, state.activeLayerId)
-  return index >= 0 ? index + 1 : state.layers.length
+/** Puts a new layer above the active one, or into the active group. */
+function insertNew(tx: Transaction, layer: Layer): void {
+  const place = placeForNew(tx.state)
+  tx.insertLayer(layer, place.index, place.parentId)
+}
+
+/** The layers chosen in the panel, without those that are in a chosen group anyway. */
+function chosenOf(ctx: ToolContext, state: DocumentState): Layer[] {
+  return topmostOf(state.layers, selectedIds(state, ctx.editor.getState().chosenLayers))
 }
 
 function roomForLayers(ctx: ToolContext, count = 1): boolean {
@@ -426,18 +450,20 @@ function cropPixels(src: PixelBuffer, rect: IntRect): PixelBuffer {
   return out
 }
 
-/** Effective visibility: hidden layers, and layers clipped to a hidden base, are not shown. */
+/** Effective visibility: hidden layers, layers clipped to a hidden base and those in a hidden group are not shown. Groups are not listed. */
 function shownLayers(state: Pick<DocumentState, 'layers'>): Set<LayerId> {
   const shown = new Set<LayerId>()
-  let baseVisible = true
-  for (const layer of state.layers) {
-    if (!layer.clipped || isBackgroundLayer(layer)) {
-      baseVisible = layer.visible
-      if (layer.visible) shown.add(layer.id)
-    } else if (baseVisible && layer.visible) {
-      shown.add(layer.id)
+  const visit = (parentId: LayerId | null) => {
+    let baseVisible = true
+    for (const layer of state.layers) {
+      if (parentIdOf(layer) !== parentId) continue
+      if (!layer.clipped || isBackgroundLayer(layer)) baseVisible = layer.visible
+      if (!baseVisible || !layer.visible) continue
+      if (isGroup(layer)) visit(layer.id)
+      else shown.add(layer.id)
     }
   }
+  visit(null)
   return shown
 }
 
@@ -743,7 +769,7 @@ export function placePixelsAsLayer(ctx: ToolContext, pixels: PixelBuffer, name: 
   }
   const layer = createRasterLayer({ name: nextLayerName(state, String(name || '').trim() || 'Layer'), surface: surfaceFromBuffer(pixels), offsetX: x, offsetY: y })
   ctx.store.transact(label, 'paste', (tx) => {
-    tx.insertLayer(layer, indexAbove(tx.state))
+    insertNew(tx, layer)
     tx.setActiveLayer(layer.id)
   })
   return layer.id
@@ -761,7 +787,7 @@ export interface PlacedImage {
  * (several fan out a little so each can be seen); with an index they go into the stack there, centred on
  * the canvas; with neither they go above the active layer in the middle of the canvas. The last is active.
  */
-export function placeImages(ctx: ToolContext, images: readonly PlacedImage[], place: { readonly point: Point } | { readonly index: number } | null): LayerId[] {
+export function placeImages(ctx: ToolContext, images: readonly PlacedImage[], place: { readonly point: Point } | { readonly index: number; readonly parentId?: LayerId | null } | null): LayerId[] {
   const state = ctx.store.getState()
   const canvas = { width: state.width, height: state.height }
   const point = place && 'point' in place ? place.point : { x: state.width / 2, y: state.height / 2 }
@@ -775,10 +801,11 @@ export function placeImages(ctx: ToolContext, images: readonly PlacedImage[], pl
   })
   if (!layers.length) return []
   ctx.store.transact(layers.length > 1 ? 'Add Images' : 'Add Image', 'paste', (tx) => {
-    let index = place && 'index' in place ? place.index : indexAbove(tx.state)
+    const to: { readonly index: number; readonly parentId?: LayerId | null } = place && 'index' in place ? place : placeForNew(tx.state)
+    let { index } = to
     if (isBackgroundLayer(tx.state.layers[0])) index = Math.max(1, index)
     for (const layer of layers) {
-      tx.insertLayer(layer, index)
+      tx.insertLayer(layer, index, to.parentId)
       index += 1
     }
     tx.setActiveLayer(layers[layers.length - 1].id)
@@ -796,26 +823,29 @@ function newLayer(ctx: ToolContext): void {
   const state = ctx.store.getState()
   const layer = createRasterLayer({ name: nextLayerName(state, 'Layer') })
   ctx.store.transact('New Layer', 'layer', (tx) => {
-    tx.insertLayer(layer, indexAbove(tx.state))
+    insertNew(tx, layer)
     tx.setActiveLayer(layer.id)
   })
 }
 
 function duplicate(ctx: ToolContext, label = 'Duplicate Layer'): void {
   const state = ctx.store.getState()
-  const active = activeLayerOf(state)
-  if (!active) {
+  const chosen = chosenOf(ctx, state)
+  if (!chosen.length) {
     fail(ctx, 'Select a layer to duplicate.')
     return
   }
-  if (!roomForLayers(ctx)) return
-  const bytes = active.kind === 'raster' ? active.surface.byteSize : active.kind === 'adjustment' ? 0 : active.raster.surface.byteSize
-  if (!roomForBytes(ctx, bytes + (active.mask ? active.mask.surface.byteSize : 0), 'duplicate this layer')) return
-  const copy = duplicateLayer(active, nextLayerName(state, `${active.name} copy`))
-  ctx.store.transact(label, 'layer', (tx) => {
-    tx.insertLayer(copy, layerIndexOf(tx.state, active.id) + 1)
-    tx.setActiveLayer(copy.id)
-  })
+  const copies = copyLayers(ctx, chosen.map((layer) => layer.id))
+  if (!copies) return
+  ctx.store.transact(chosen.length > 1 ? 'Duplicate Layers' : isGroup(chosen[0]) ? 'Duplicate Group' : label, 'layer', copies.insert)
+  ctx.editor.update({ chosenLayers: copies.tops })
+}
+
+/** What Delete takes away, or nothing when no layer would be left. */
+function deletable(ctx: ToolContext, state: DocumentState): Layer[] {
+  const chosen = chosenOf(ctx, state)
+  const count = chosen.reduce((sum, layer) => sum + blockOf(state.layers, layer.id).length, 0)
+  return count < state.layers.length ? chosen : []
 }
 
 function deleteLayer(ctx: ToolContext): void {
@@ -825,11 +855,72 @@ function deleteLayer(ctx: ToolContext): void {
     fail(ctx, 'Select a layer to delete.')
     return
   }
-  if (state.layers.length <= 1) {
+  const gone = deletable(ctx, state)
+  if (!gone.length) {
     fail(ctx, 'A document needs at least one layer.')
     return
   }
-  ctx.store.transact('Delete Layer', 'layer', (tx) => tx.removeLayer(active.id))
+  ctx.store.transact(gone.length > 1 ? 'Delete Layers' : isGroup(gone[0]) ? 'Delete Group' : 'Delete Layer', 'layer', (tx) => {
+    // From the top down the layer below the last one becomes active.
+    for (const layer of [...gone].reverse()) tx.removeLayer(layer.id)
+  })
+}
+
+/** Ctrl+G (GIMP: New Group from Selected Layers): the chosen layers go into a new group where the topmost one is. */
+export function groupLayers(ctx: ToolContext): LayerId | null {
+  const state = ctx.store.getState()
+  const chosen = chosenOf(ctx, state).filter((layer) => !isBackgroundLayer(layer))
+  const top = chosen[chosen.length - 1]
+  if (!top) {
+    fail(ctx, state.activeLayerId === null ? 'Select the layers to group.' : 'The Background stays outside groups. Use Layer from Background first.')
+    return null
+  }
+  if (!roomForLayers(ctx)) return null
+  const group = createGroupLayer(nextLayerName(state, 'Group'))
+  const index = layerIndexOf(state, top.id) + 1
+  const withGroup = [...state.layers.slice(0, index), { ...group, parentId: parentIdOf(top) }, ...state.layers.slice(index)]
+  const arranged = movedBlocks(withGroup, chosen.map((layer) => layer.id), { index, parentId: group.id })
+  if (!arranged) {
+    fail(ctx, `Groups can be at most ${LIMITS.maxGroupDepth} deep.`)
+    return null
+  }
+  ctx.store.transact('Group Layers', 'layer', (tx) => {
+    tx.insertLayer(group, index, parentIdOf(top))
+    tx.arrangeLayers(arranged)
+    tx.setActiveLayer(group.id)
+  })
+  return group.id
+}
+
+function newGroup(ctx: ToolContext): void {
+  if (!roomForLayers(ctx)) return
+  const group = createGroupLayer(nextLayerName(ctx.store.getState(), 'Group'))
+  ctx.store.transact('New Group', 'layer', (tx) => {
+    insertNew(tx, group)
+    tx.setActiveLayer(group.id)
+  })
+}
+
+/** Takes the chosen groups apart; their layers stay where they are (hidden when the group was). */
+export function ungroupLayers(ctx: ToolContext): boolean {
+  const state = ctx.store.getState()
+  const groups = chosenOf(ctx, state).filter(isGroup)
+  if (!groups.length) return fail(ctx, 'Select a group to take apart.')
+  if (groups.length >= state.layers.length) return fail(ctx, 'A document needs at least one layer.')
+  const freed = state.layers.filter((layer) => groups.some((group) => group.id === parentIdOf(layer)))
+  ctx.store.transact('Ungroup Layers', 'layer', (tx) => {
+    for (const group of groups) {
+      if (!group.visible) for (const layer of freed) if (layer.visible && parentIdOf(layer) === group.id) tx.updateLayer(layer.id, { visible: false })
+      // Clipping never reached out of the group, and does not start to now.
+      const lowest = freed.find((layer) => parentIdOf(layer) === group.id)
+      if (lowest && lowest.clipped !== group.clipped) tx.updateLayer(lowest.id, { clipped: group.clipped })
+      tx.arrangeLayers(tx.state.layers.map((layer) => (parentIdOf(layer) === group.id ? { id: layer.id, parentId: parentIdOf(group) } : layer)))
+    }
+    if (freed.length) tx.setActiveLayer(freed[freed.length - 1].id)
+    for (const group of groups) tx.removeLayer(group.id)
+  })
+  ctx.editor.update({ chosenLayers: freed.map((layer) => layer.id) })
+  return true
 }
 
 /** Ctrl+J / Ctrl+Shift+J: the selected pixels of the active layer on a new layer (cut leaves a hole). */
@@ -856,7 +947,7 @@ function layerVia(ctx: ToolContext, cut: boolean): void {
     return
   }
   if (cut) {
-    const blocker = pixelEditBlocker(active, 'pixels')
+    const blocker = pixelEditBlocker(active, 'pixels', state)
     if (blocker) {
       fail(ctx, blocker)
       return
@@ -893,19 +984,48 @@ function rasterLike(like: Layer, pixels: PixelBuffer, rect: IntRect, name = like
     blendMode: like.blendMode,
     locks: isBackgroundLayer(like) ? DEFAULT_LOCKS : like.locks,
     clipped: like.clipped,
+    mask: isGroup(like) ? like.mask : null,
+    parentId: like.parentId,
+  })
+}
+
+/** Layer > Merge Group: one pixel layer that looks like the group's contents and keeps its opacity, mode and mask. */
+function mergeGroup(ctx: ToolContext, group: Layer): void {
+  const state = ctx.store.getState()
+  if (!shownInGroups(state.layers, group)) {
+    fail(ctx, 'Show the group before merging it.')
+    return
+  }
+  const area = treeBounds(state.layers, group, true)
+  if (area && !roomForBytes(ctx, rectBytes(area), 'merge this group')) return
+  const inside = blockOf(state.layers, group.id).slice(0, -1)
+  const merged = area
+    ? rasterLike(group, compositeArea(inside, area), area)
+    : rasterLike(group, emptyPixels(0, 0), { x: 0, y: 0, width: 0, height: 0 })
+  ctx.store.transact('Merge Group', 'merge', (tx) => {
+    tx.insertLayer(merged, layerIndexOf(tx.state, group.id) + 1, parentIdOf(group))
+    tx.setActiveLayer(merged.id)
+    tx.removeLayer(group.id)
   })
 }
 
 function mergeDown(ctx: ToolContext): void {
   const state = ctx.store.getState()
   const upper = activeLayerOf(state)
-  const index = layerIndexOf(state, state.activeLayerId)
-  if (!upper || index <= 0) {
+  if (upper && isGroup(upper)) {
+    mergeGroup(ctx, upper)
+    return
+  }
+  const lower = upper ? siblingBelow(state.layers, upper.id) : null
+  if (!upper || !lower) {
     fail(ctx, 'There is no layer below to merge into.')
     return
   }
-  const lower = state.layers[index - 1]
-  if (!upper.visible || !lower.visible) {
+  if (isGroup(lower)) {
+    fail(ctx, `"${lower.name}" is a group. Merge the group first (Layer > Merge Group).`)
+    return
+  }
+  if (!shownInGroups(state.layers, upper) || !lower.visible) {
     fail(ctx, 'Show both layers before merging them.')
     return
   }
@@ -961,6 +1081,18 @@ function visibleComposite(ctx: ToolContext, state: DocumentState, label: string)
   return { area, pixels: compositeArea(state.layers, area), shown }
 }
 
+/** Removes the visible layers and the groups that leaves empty. */
+function removeShown(tx: Transaction, shown: ReadonlySet<LayerId>, keep: LayerId | null): void {
+  const parents = new Set<LayerId>()
+  for (const layer of [...tx.state.layers].reverse()) {
+    if (!shown.has(layer.id) || layer.id === keep) continue
+    for (let id = parentIdOf(layer); id !== null; id = parentIdOf(findLayer(tx.state, id) as Layer)) parents.add(id)
+    tx.removeLayer(layer.id)
+  }
+  // Inner groups lie below the groups around them.
+  for (const layer of [...tx.state.layers]) if (parents.has(layer.id) && blockOf(tx.state.layers, layer.id).length === 1) tx.removeLayer(layer.id)
+}
+
 function mergeVisible(ctx: ToolContext): void {
   const state = ctx.store.getState()
   const shown = shownLayers(state)
@@ -977,16 +1109,17 @@ function mergeVisible(ctx: ToolContext): void {
   ctx.store.transact('Merge Visible', 'merge', (tx) => {
     if (keepBackground) {
       const pixels = cropPixels(composite.pixels, { x: -composite.area.x, y: -composite.area.y, width: state.width, height: state.height })
-      for (const layer of state.layers) if (layer.id !== bottom.id && shown.has(layer.id)) tx.removeLayer(layer.id)
+      removeShown(tx, shown, bottom.id)
       tx.replaceSurface(bottom.id, 'pixels', surfaceFromBuffer(pixels), { x: 0, y: 0 })
       tx.setActiveLayer(bottom.id)
       return
     }
-    const lowest = state.layers.findIndex((layer) => shown.has(layer.id))
-    const below = state.layers.slice(0, lowest).length
-    for (const layer of state.layers) if (shown.has(layer.id)) tx.removeLayer(layer.id)
+    // Below the lowest visible layer, outside the group that one may be in.
+    let below = state.layers.findIndex((layer) => shown.has(layer.id))
+    while (below > 0 && parentIdOf(state.layers[below]) !== null && parentIdOf(state.layers[below - 1]) !== null) below -= 1
+    removeShown(tx, shown, null)
     const merged = createRasterLayer({ name: nameFrom.name, surface: surfaceFromBuffer(composite.pixels), offsetX: composite.area.x, offsetY: composite.area.y })
-    tx.insertLayer(merged, below)
+    tx.insertLayer(merged, below, null)
     tx.setActiveLayer(merged.id)
   })
 }
@@ -998,7 +1131,7 @@ function stampVisible(ctx: ToolContext): void {
   if (!composite) return
   const layer = createRasterLayer({ name: nextLayerName(state, 'Layer'), surface: surfaceFromBuffer(composite.pixels), offsetX: composite.area.x, offsetY: composite.area.y })
   ctx.store.transact('Stamp Visible', 'merge', (tx) => {
-    tx.insertLayer(layer, indexAbove(tx.state))
+    insertNew(tx, layer)
     tx.setActiveLayer(layer.id)
   })
 }
@@ -1012,7 +1145,7 @@ function flatten(ctx: ToolContext): void {
   blitOver(out, canvas, compositeRect(state, canvas), canvas)
   const background = createRasterLayer({ name: 'Background', isBackground: true, surface: surfaceFromBuffer(out) })
   ctx.store.transact('Flatten Image', 'merge', (tx) => {
-    for (const layer of [...tx.state.layers].reverse()) tx.removeLayer(layer.id)
+    while (tx.state.layers.length) tx.removeLayer(tx.state.layers[tx.state.layers.length - 1].id)
     tx.insertLayer(background, 0)
     tx.setActiveLayer(background.id)
     tx.setSelection(null)
@@ -1052,8 +1185,8 @@ function applyMask(ctx: ToolContext): void {
     return
   }
   if (active.kind !== 'raster') {
-    fail(ctx, active.kind === 'adjustment'
-      ? 'An adjustment layer\'s mask cannot be applied; it is how the adjustment is limited.'
+    fail(ctx, active.kind === 'adjustment' || active.kind === 'group'
+      ? `The mask of ${active.kind === 'group' ? 'a group' : 'an adjustment layer'} cannot be applied; it stays editable.`
       : `Rasterize "${active.name}" first to apply its mask.`)
     return
   }
@@ -1106,19 +1239,37 @@ function moveActive(ctx: ToolContext, where: 'raise' | 'lower' | 'front' | 'back
     fail(ctx, 'The Background is locked at the bottom. Use Layer from Background to move it.')
     return
   }
-  const index = layerIndexOf(state, active.id)
-  const floor = isBackgroundLayer(state.layers[0]) ? 1 : 0
-  const top = state.layers.length - 1
-  const to = where === 'raise' ? index + 1 : where === 'lower' ? index - 1 : where === 'front' ? top : floor
-  if (to < floor || to > top || to === index) return
+  const to = moveTarget(state, active, where)
+  if (to === null) return
   const label = where === 'raise' ? 'Bring Forward' : where === 'lower' ? 'Send Backward' : where === 'front' ? 'Bring to Front' : 'Send to Back'
-  ctx.store.transact(label, 'layer', (tx) => tx.moveLayer(active.id, to))
+  ctx.store.transact(label, 'layer', (tx) => tx.moveLayer(active.id, to, parentIdOf(active)))
+}
+
+/** Where Bring Forward and the like put a layer (it stays in its group), as moveLayer counts; null when it is there already. */
+function moveTarget(state: DocumentState, layer: Layer, where: 'raise' | 'lower' | 'front' | 'back'): number | null {
+  if (isBackgroundLayer(layer)) return null
+  const { layers } = state
+  const up = where === 'raise' || where === 'front'
+  let next = up ? siblingAbove(layers, layer.id) : siblingBelow(layers, layer.id)
+  if (!next || isBackgroundLayer(next)) return null
+  if (where === 'front' || where === 'back') {
+    for (let further: Layer | null = next; further && !isBackgroundLayer(further); further = up ? siblingAbove(layers, further.id) : siblingBelow(layers, further.id)) next = further
+  }
+  const moved = blockOf(layers, layer.id)
+  const rest = layers.filter((entry) => !moved.includes(entry))
+  return up ? rest.indexOf(next) + 1 : rest.indexOf(blockOf(layers, next.id)[0])
+}
+
+/** The next row of the Layers panel; layers in a closed group have none. */
+function neighbourOf(state: DocumentState, direction: 1 | -1): Layer | null {
+  const rows = state.layers.filter((layer) => layer.id === state.activeLayerId || ancestorsOf(state.layers, layer).every((group) => group.expanded))
+  const index = rows.findIndex((layer) => layer.id === state.activeLayerId)
+  return rows[index < 0 ? (direction > 0 ? 0 : rows.length - 1) : index + direction] ?? null
 }
 
 function selectNeighbour(ctx: ToolContext, direction: 1 | -1): void {
   const state = ctx.store.getState()
-  const index = layerIndexOf(state, state.activeLayerId)
-  const next = state.layers[index < 0 ? (direction > 0 ? 0 : state.layers.length - 1) : index + direction]
+  const next = neighbourOf(state, direction)
   if (!next) return
   ctx.store.transact('Select Layer', 'layer', (tx) => tx.setActiveLayer(next.id), { affectsOutput: false })
 }
@@ -1134,21 +1285,19 @@ function setLayerOpacity(ctx: ToolContext, opacity: number): void {
   ctx.store.transact('Opacity Change', 'layer', (tx) => tx.updateLayer(active.id, { opacity }), { coalesceKey: `layer-opacity:${active.id}` })
 }
 
-/** Visible layers with content that may move, for Distribute. */
+/** Visible layers with content that may move, for Distribute (a group outside other groups counts as one). */
 function placeableLayers(state: DocumentState): { readonly layer: Layer; readonly bounds: IntRect }[] {
   const out: { layer: Layer; bounds: IntRect }[] = []
   for (const layer of state.layers) {
-    if (!layer.visible || layer.kind === 'adjustment' || layer.locks.position || isBackgroundLayer(layer)) continue
-    const bounds = layerPixelBounds(layer)
+    if (parentIdOf(layer) !== null || !layer.visible || layer.kind === 'adjustment' || positionLock(state.layers, layer) || isBackgroundLayer(layer)) continue
+    const bounds = treeBounds(state.layers, layer, true)
     if (bounds) out.push({ layer, bounds })
   }
   return out
 }
 
 function shiftLayer(tx: Transaction, layer: Layer, dx: number, dy: number): void {
-  if (!dx && !dy) return
-  const origin = layerOrigin(layer)
-  tx.updateLayer(layer.id, { offset: { x: origin.x + dx, y: origin.y + dy } })
+  shiftLayers(tx, blockOf(tx.state.layers, layer.id).map((entry) => entry.id), dx, dy)
 }
 
 /** Lines the active layer up with the selection, or with the canvas without one. */
@@ -1156,8 +1305,9 @@ export function alignLayer(ctx: ToolContext, edge: AlignEdge): boolean {
   const state = ctx.store.getState()
   const layer = activeLayerOf(state)
   if (!layer || layer.kind === 'adjustment') return fail(ctx, 'Select a layer to align.')
-  if (layer.locks.position || isBackgroundLayer(layer)) return fail(ctx, `"${layer.name}" is locked in place.`)
-  const bounds = layerPixelBounds(layer)
+  const lock = positionLock(state.layers, layer)
+  if (lock || isBackgroundLayer(layer)) return fail(ctx, `"${(lock ?? layer).name}" is locked in place.`)
+  const bounds = treeBounds(state.layers, layer, true)
   if (!bounds) return fail(ctx, `"${layer.name}" is empty; there is nothing to align.`)
   const to = state.selection ? state.selection.bounds : canvasRect(state)
   const factor = edge === 'left' || edge === 'top' ? 0 : edge === 'right' || edge === 'bottom' ? 1 : 0.5
@@ -1194,7 +1344,7 @@ function newAdjustmentLayer(ctx: ToolContext, type: AdjustmentType): void {
   // Photoshop: the active selection becomes the adjustment layer's mask (and is then deselected).
   const layer = createAdjustmentLayer(nextLayerName(state, label), defaultAdjustment(type), maskFromSelection(state.selection))
   ctx.store.transact(`${label} Layer`, 'adjustment', (tx) => {
-    tx.insertLayer(layer, indexAbove(tx.state))
+    insertNew(tx, layer)
     tx.setActiveLayer(layer.id)
     if (tx.state.selection) tx.setSelection(null)
   })
@@ -1659,11 +1809,11 @@ export function copyPixels(state: DocumentState, merged: boolean): ClipboardEntr
   let rect: IntRect | null
   if (selection) rect = selection.bounds
   else if (merged || !active) rect = canvasRect(state)
-  else rect = intersect(layerArea(state, active) ?? canvasRect(state), canvasRect(state))
+  else rect = intersect((isGroup(active) ? treeBounds(state.layers, active, true) : layerArea(state, active)) ?? canvasRect(state), canvasRect(state))
   if (!rect) return null
   let pixels: PixelBuffer
   if (merged) pixels = compositeRect(state, rect)
-  else if (active && active.kind !== 'adjustment') pixels = readLayerRect(active, rect)
+  else if (active && active.kind !== 'adjustment') pixels = readShownRect(state, active, rect)
   else return null
   if (selection) {
     const coverage = selectionCoverage(selection, rect)
@@ -1701,9 +1851,9 @@ async function cut(ctx: ToolContext): Promise<boolean> {
   const state = ctx.store.getState()
   const active = activeLayerOf(state)
   if (!active || active.kind !== 'raster') {
-    return fail(ctx, active && active.kind !== 'adjustment' ? `Rasterize "${active.name}" first to cut from it.` : 'Select a pixel layer to cut from.')
+    return fail(ctx, active && hasPixels(active) ? `Rasterize "${active.name}" first to cut from it.` : 'Select a pixel layer to cut from.')
   }
-  const blocker = pixelEditBlocker(active, 'pixels')
+  const blocker = pixelEditBlocker(active, 'pixels', state)
   if (blocker) return fail(ctx, blocker)
   if (!state.selection) {
     // Photoshop: Cut without a selection takes the whole layer.
@@ -1902,7 +2052,7 @@ function editablePixels(state: DocumentState): boolean {
   const layer = activeLayerOf(state)
   if (!layer) return false
   if (state.editTarget === 'mask' && layer.mask) return true
-  return !pixelEditBlocker(layer, 'pixels')
+  return !pixelEditBlocker(layer, 'pixels', state)
 }
 
 /** The pixel layer a filter changes while an adjustment layer (without a targeted mask) is active: the next one below. */
@@ -1910,7 +2060,7 @@ function pixelLayerBelow(state: DocumentState): Layer | null {
   const active = activeLayerOf(state)
   if (!active || active.kind !== 'adjustment' || (state.editTarget === 'mask' && active.mask)) return null
   for (let index = layerIndexOf(state, active.id) - 1; index >= 0; index -= 1) {
-    if (!pixelEditBlocker(state.layers[index], 'pixels')) return state.layers[index]
+    if (!pixelEditBlocker(state.layers[index], 'pixels', state)) return state.layers[index]
   }
   return null
 }
@@ -1932,10 +2082,11 @@ const pixels = (run: Run, enabled?: CommandSpec['enabled']): CommandSpec => doc(
 }, (ctx, state) => filterable(state) && (enabled?.(ctx, state) ?? true))
 
 function canMergeDown(state: DocumentState): boolean {
-  const index = layerIndexOf(state, state.activeLayerId)
-  if (index <= 0) return false
-  const lower = state.layers[index - 1]
-  return lower.kind !== 'adjustment' && lower.visible && state.layers[index].visible
+  const active = activeLayerOf(state)
+  if (!active || !shownInGroups(state.layers, active)) return false
+  if (isGroup(active)) return true
+  const lower = siblingBelow(state.layers, active.id)
+  return Boolean(lower && hasPixels(lower) && lower.visible)
 }
 
 function hasSessionNow(ctx: CommandContext): boolean {
@@ -1946,7 +2097,7 @@ const doc = (run: Run, enabled?: CommandSpec['enabled']): CommandSpec => ({ run,
 const ui = (run: Run, enabled?: CommandSpec['enabled']): CommandSpec => ({ run, enabled })
 
 const alignCommand = (edge: AlignEdge): CommandSpec => doc((ctx) => alignLayer(ctx, edge),
-  (_ctx, state) => activeIs(state, (layer) => layer.kind !== 'adjustment' && !layer.locks.position && !isBackgroundLayer(layer)))
+  (_ctx, state) => activeIs(state, (layer) => layer.kind !== 'adjustment' && !positionLock(state.layers, layer) && !isBackgroundLayer(layer)))
 
 const SPECS: Readonly<Record<(typeof STATIC_COMMANDS)[number], CommandSpec>> = {
   'edit.undo': ui((ctx) => {
@@ -1963,12 +2114,12 @@ const SPECS: Readonly<Record<(typeof STATIC_COMMANDS)[number], CommandSpec>> = {
     if (ctx.store.history.canRedo()) ctx.store.history.redo()
   }, (ctx) => ctx.store.history.canRedo()),
   'edit.toggle-last': ui((ctx) => ctx.store.history.toggleLast(), (ctx) => ctx.store.history.canUndo() || ctx.store.history.canRedo()),
-  'edit.cut': doc((ctx) => cut(ctx), (_ctx, state) => activeIs(state, (layer) => layer.kind === 'raster' && !pixelEditBlocker(layer, 'pixels'))),
-  'edit.copy': ui((ctx) => copy(ctx, false), (_ctx, state) => activeIs(state, hasPixels)),
+  'edit.cut': doc((ctx) => cut(ctx), (_ctx, state) => activeIs(state, (layer) => layer.kind === 'raster' && !pixelEditBlocker(layer, 'pixels', state))),
+  'edit.copy': ui((ctx) => copy(ctx, false), (_ctx, state) => activeIs(state, (layer) => layer.kind !== 'adjustment')),
   'edit.copy-merged': ui((ctx) => copy(ctx, true)),
   'edit.paste': doc((ctx) => paste(ctx, false)),
   'edit.paste-in-place': doc((ctx) => paste(ctx, true)),
-  'edit.clear': doc((ctx) => clear(ctx), (_ctx, state) => state.selection ? editablePixels(state) : state.layers.length > 1 && Boolean(activeLayerOf(state))),
+  'edit.clear': doc((ctx) => clear(ctx), (ctx, state) => state.selection ? editablePixels(state) : deletable(ctx, state).length > 0),
   'edit.fill-foreground': doc((ctx) => fillWithColor(ctx, ctx.editor.getState().foreground, false, 'Fill'), (_ctx, state) => fillable(state)),
   'edit.fill-background': doc((ctx) => fillWithColor(ctx, ctx.editor.getState().background, false, 'Fill'), (_ctx, state) => fillable(state)),
   'edit.fill-foreground-preserve': doc((ctx) => fillWithColor(ctx, ctx.editor.getState().foreground, true, 'Fill'), (_ctx, state) => fillable(state)),
@@ -2030,20 +2181,23 @@ const SPECS: Readonly<Record<(typeof STATIC_COMMANDS)[number], CommandSpec>> = {
       fail(ctx, 'Select a layer with pixels to load its transparency.')
       return
     }
-    const bounds = layerPixelBounds(active)
-    const next = bounds ? selectionFromAlpha(readLayerRect(active, bounds), bounds.x, bounds.y, state.width, state.height, nextSelectionVersion(state)) : null
+    const bounds = treeBounds(state.layers, active, true)
+    const next = bounds ? selectionFromAlpha(readShownRect(state, active, bounds), bounds.x, bounds.y, state.width, state.height, nextSelectionVersion(state)) : null
     if (!next) {
       fail(ctx, `"${active.name}" has no visible pixels on the canvas.`)
       return
     }
     setSelection(ctx, 'Load Selection', next)
-  }, (_ctx, state) => activeIs(state, hasPixels)),
+  }, (_ctx, state) => activeIs(state, (layer) => layer.kind !== 'adjustment')),
+  'layer.group': doc((ctx) => { groupLayers(ctx) }, (ctx, state) => state.layers.length < LIMITS.maxLayers && chosenOf(ctx, state).some((layer) => !isBackgroundLayer(layer))),
+  'layer.new-group': doc((ctx) => newGroup(ctx), (_ctx, state) => state.layers.length < LIMITS.maxLayers),
+  'layer.ungroup': doc((ctx) => ungroupLayers(ctx), (ctx, state) => chosenOf(ctx, state).some(isGroup)),
 
   'layer.new': doc((ctx) => newLayer(ctx), (_ctx, state) => state.layers.length < LIMITS.maxLayers),
   'layer.duplicate': doc((ctx) => duplicate(ctx), (_ctx, state) => Boolean(activeLayerOf(state)) && state.layers.length < LIMITS.maxLayers),
-  'layer.delete': doc((ctx) => deleteLayer(ctx), (_ctx, state) => Boolean(activeLayerOf(state)) && state.layers.length > 1),
+  'layer.delete': doc((ctx) => deleteLayer(ctx), (ctx, state) => deletable(ctx, state).length > 0),
   'layer.via-copy': doc((ctx) => layerVia(ctx, false), (_ctx, state) => state.selection ? activeIs(state, (layer) => layer.kind === 'raster') : Boolean(activeLayerOf(state))),
-  'layer.via-cut': doc((ctx) => layerVia(ctx, true), (_ctx, state) => Boolean(state.selection) && activeIs(state, (layer) => layer.kind === 'raster' && !pixelEditBlocker(layer, 'pixels'))),
+  'layer.via-cut': doc((ctx) => layerVia(ctx, true), (_ctx, state) => Boolean(state.selection) && activeIs(state, (layer) => layer.kind === 'raster' && !pixelEditBlocker(layer, 'pixels', state))),
   'layer.merge-down': doc((ctx) => mergeDown(ctx), (_ctx, state) => canMergeDown(state)),
   'layer.merge-visible': doc((ctx) => mergeVisible(ctx), (_ctx, state) => shownLayers(state).size >= 2),
   'layer.stamp-visible': doc((ctx) => stampVisible(ctx), (_ctx, state) => shownLayers(state).size >= 1 && state.layers.length < LIMITS.maxLayers),
@@ -2069,19 +2223,19 @@ const SPECS: Readonly<Record<(typeof STATIC_COMMANDS)[number], CommandSpec>> = {
     const state = ctx.store.getState()
     const active = activeLayerOf(state)
     if (!active) return
-    if (isBackgroundLayer(active) || layerIndexOf(state, active.id) === 0) {
+    if (isBackgroundLayer(active) || !siblingBelow(state.layers, active.id)) {
       fail(ctx, 'A clipping mask needs a layer below to clip to.')
       return
     }
     const clipped = !active.clipped
     ctx.store.transact(clipped ? 'Create Clipping Mask' : 'Release Clipping Mask', 'layer', (tx) => tx.updateLayer(active.id, { clipped }))
-  }, (_ctx, state) => activeIs(state, (layer) => !isBackgroundLayer(layer) && layerIndexOf(state, layer.id) > 0)),
-  'layer.raise': doc((ctx) => moveActive(ctx, 'raise'), (_ctx, state) => activeIs(state, (layer) => !isBackgroundLayer(layer) && layerIndexOf(state, layer.id) < state.layers.length - 1)),
-  'layer.lower': doc((ctx) => moveActive(ctx, 'lower'), (_ctx, state) => activeIs(state, (layer) => !isBackgroundLayer(layer) && layerIndexOf(state, layer.id) > (isBackgroundLayer(state.layers[0]) ? 1 : 0))),
-  'layer.to-front': doc((ctx) => moveActive(ctx, 'front'), (_ctx, state) => activeIs(state, (layer) => !isBackgroundLayer(layer) && layerIndexOf(state, layer.id) < state.layers.length - 1)),
-  'layer.to-back': doc((ctx) => moveActive(ctx, 'back'), (_ctx, state) => activeIs(state, (layer) => !isBackgroundLayer(layer) && layerIndexOf(state, layer.id) > (isBackgroundLayer(state.layers[0]) ? 1 : 0))),
-  'layer.select-above': ui((ctx) => selectNeighbour(ctx, 1), (_ctx, state) => layerIndexOf(state, state.activeLayerId) < state.layers.length - 1),
-  'layer.select-below': ui((ctx) => selectNeighbour(ctx, -1), (_ctx, state) => layerIndexOf(state, state.activeLayerId) !== 0 && state.layers.length > 0),
+  }, (_ctx, state) => activeIs(state, (layer) => !isBackgroundLayer(layer) && siblingBelow(state.layers, layer.id) !== null)),
+  'layer.raise': doc((ctx) => moveActive(ctx, 'raise'), (_ctx, state) => activeIs(state, (layer) => moveTarget(state, layer, 'raise') !== null)),
+  'layer.lower': doc((ctx) => moveActive(ctx, 'lower'), (_ctx, state) => activeIs(state, (layer) => moveTarget(state, layer, 'lower') !== null)),
+  'layer.to-front': doc((ctx) => moveActive(ctx, 'front'), (_ctx, state) => activeIs(state, (layer) => moveTarget(state, layer, 'front') !== null)),
+  'layer.to-back': doc((ctx) => moveActive(ctx, 'back'), (_ctx, state) => activeIs(state, (layer) => moveTarget(state, layer, 'back') !== null)),
+  'layer.select-above': ui((ctx) => selectNeighbour(ctx, 1), (_ctx, state) => neighbourOf(state, 1) !== null),
+  'layer.select-below': ui((ctx) => selectNeighbour(ctx, -1), (_ctx, state) => neighbourOf(state, -1) !== null),
 
   'image.size': doc((ctx) => openDialog(ctx, { kind: 'image-size' }, 'Image Size'), (ctx) => dialogAvailable(ctx, { kind: 'image-size' })),
   'image.canvas-size': doc((ctx) => openDialog(ctx, { kind: 'canvas-size' }, 'Canvas Size'), (ctx) => dialogAvailable(ctx, { kind: 'canvas-size' })),
@@ -2280,6 +2434,9 @@ const LABELS: Readonly<Partial<Record<EditorCommandId, string>>> = Object.freeze
   'layer.toggle-mask': 'Disable Layer Mask',
   'layer.rasterize': 'Rasterize Layer',
   'layer.from-background': 'Layer from Background',
+  'layer.group': 'Group Layers',
+  'layer.new-group': 'New Group',
+  'layer.ungroup': 'Ungroup Layers',
   'layer.toggle-clipping': 'Create Clipping Mask',
   'layer.raise': 'Bring Forward',
   'layer.lower': 'Send Backward',
@@ -2335,6 +2492,11 @@ export function commandLabel(id: EditorCommandId, context?: CommandContext): str
   if (context) {
     const state = context.store.getState()
     const active = activeLayerOf(state)
+    if (id === 'layer.merge-down' && isGroup(active)) return 'Merge Group'
+    if (isGroup(active) && context.editor.getState().chosenLayers.length < 2) {
+      if (id === 'layer.duplicate') return 'Duplicate Group'
+      if (id === 'layer.delete') return 'Delete Group'
+    }
     if (id === 'layer.toggle-clipping' && active?.clipped) return 'Release Clipping Mask'
     if (id === 'layer.toggle-mask' && active?.mask && !active.mask.enabled) return 'Enable Layer Mask'
     if (id === 'filter.repeat') {

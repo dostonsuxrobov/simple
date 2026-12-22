@@ -652,6 +652,15 @@ button.ae-chip:disabled { cursor: default; opacity: .6; }
 .ae-layer-list { position: relative; }
 .ae-layers .ae-layer-row { position: relative; display: flex; align-items: center; gap: 6px; min-height: 60px; padding: 4px 6px 4px 4px; }
 .ae-layers .ae-layer-row.is-clipped { padding-left: 3px; }
+.ae-layers .ae-layer-row.is-group { min-height: 38px; }
+.ae-layers .ae-layer-row.is-chosen { background: color-mix(in oklab, var(--ae-active) 60%, var(--background)); }
+.ae-layers .ae-layer-row.is-drop-into { box-shadow: inset 0 0 0 2px var(--primary); }
+/* The eyes stay in one column; what is in a group starts further right. */
+.ae-layers .ae-layer-row > .ae-eye { margin-right: var(--ae-indent, 0px); }
+.ae-group-toggle { width: 20px; height: 28px; flex: none; display: grid; place-items: center; margin: 0 -4px; padding: 0; border: 0; border-radius: var(--radius-md); background: transparent; color: var(--muted-foreground); }
+.ae-group-toggle:hover { background: var(--accent); color: var(--foreground); }
+.ae-group-toggle svg { width: 14px; height: 14px; }
+.ae-layers .ae-thumb.is-folder { width: 28px; height: 28px; border-color: transparent; background: transparent; }
 .ae-layer-row.is-dragging { opacity: .45; }
 .ae-layer-clip { width: 11px; flex: none; display: grid; place-items: center; color: var(--muted-foreground); }
 .ae-layer-clip svg { width: 11px; height: 11px; }

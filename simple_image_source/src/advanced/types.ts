@@ -105,6 +105,8 @@ export interface LayerCommon {
   readonly mask: LayerMask | null
   /** Clipping mask onto the nearest non-clipped layer below. v1 renders it; UI exposes Alt+click / Ctrl+Alt+G. */
   readonly clipped: boolean
+  /** The group the layer is in (null or absent: none). */
+  readonly parentId?: LayerId | null
 }
 
 export interface RasterLayer extends LayerCommon {
@@ -186,7 +188,19 @@ export interface AdjustmentLayer extends LayerCommon {
   readonly adjustment: AdjustmentSpec
 }
 
-export type Layer = RasterLayer | TextLayer | ShapeLayer | AdjustmentLayer
+/**
+ * A layer group. Its layers lie directly below it in DocumentState.layers and name it in parentId
+ * (see groups.ts). Opacity, mask, visibility and locks apply to everything in it.
+ */
+export interface GroupLayer extends LayerCommon {
+  readonly kind: 'group'
+  /** Its layers blend with what is below the group, as if there were no group; blendMode is not used then. */
+  readonly passThrough: boolean
+  /** Open in the Layers panel. Not part of the picture and never an undo step. */
+  readonly expanded: boolean
+}
+
+export type Layer = RasterLayer | TextLayer | ShapeLayer | AdjustmentLayer | GroupLayer
 export type LayerKind = Layer['kind']
 
 /** Dense, document-sized selection. bounds = tight bounds of non-zero coverage. */
@@ -239,6 +253,7 @@ export type LayerPatch = {
   readonly maskEnabled?: boolean
   readonly maskLinked?: boolean
   readonly isBackground?: boolean
+  readonly passThrough?: boolean
   readonly text?: TextSpec
   readonly shape?: ShapeSpec
   readonly adjustment?: AdjustmentSpec
@@ -263,9 +278,14 @@ export interface PixelEditor {
 export interface Transaction {
   /** Live state inside the transaction (already reflects earlier calls in this transaction). */
   readonly state: DocumentState
-  insertLayer(layer: Layer, index?: number): void
+  /** The group is parentId, else the layer's own, when a layer at that index can be in it; else that of the layer below. */
+  insertLayer(layer: Layer, index?: number, parentId?: LayerId | null): void
+  /** Removes a layer; a group goes with everything in it. */
   removeLayer(id: LayerId): void
-  moveLayer(id: LayerId, toIndex: number): void
+  /** toIndex counts the layers without the moved one (a group moves with everything in it). */
+  moveLayer(id: LayerId, toIndex: number, parentId?: LayerId | null): void
+  /** Puts the same layers in another order and into other groups (parentId of each entry). */
+  arrangeLayers(layers: readonly Pick<Layer, 'id' | 'parentId'>[]): void
   updateLayer(id: LayerId, patch: LayerPatch): void
   setMask(id: LayerId, mask: LayerMask | null): void
   setActiveLayer(id: LayerId | null, target?: EditTarget): void
@@ -308,6 +328,8 @@ export interface DocumentStore {
   transact<T>(label: string, icon: HistoryIcon, run: (tx: Transaction) => T, options?: TransactOptions): T
   beginStroke(layerId: LayerId, target: EditTarget, label: string, icon: HistoryIcon): StrokeSession
   readonly history: History
+  /** Opens or closes a group in the Layers panel (no undo step, nothing to save). */
+  setGroupExpanded(id: LayerId, expanded: boolean): void
   /** Estimated bytes held by layer surfaces, masks, caches and history. */
   memoryUsage(): MemoryUsage
   dispose(): void
@@ -378,6 +400,8 @@ export type SampleSource = 'current' | 'current-below' | 'all'
 export type CompositePreview =
   | { readonly kind: 'adjustment'; readonly layerId: LayerId; readonly spec: AdjustmentSpec; readonly selection: Selection | null }
   | { readonly kind: 'layer-props'; readonly layerId: LayerId; readonly opacity?: number; readonly blendMode?: BlendMode; readonly visible?: boolean }
+  /** The named layers moved by whole pixels, with their masks as a real move would do it. */
+  | { readonly kind: 'shift'; readonly layerId: LayerId; readonly ids: readonly LayerId[]; readonly dx: number; readonly dy: number }
   | { readonly kind: 'layer-pixels'; readonly layerId: LayerId; readonly level: number; readonly rect: IntRect; readonly pixels: PixelBuffer }
 
 export interface CompositeOptions {
@@ -578,6 +602,8 @@ export interface EditorState {
   readonly panels: PanelVisibility
   /** Rulers along the top and left edge of the canvas; guides are dragged out of them. */
   readonly rulers: boolean
+  /** Layers chosen together in the Layers panel (counts only while the active layer is one of them; see groups.ts). */
+  readonly chosenLayers: readonly LayerId[]
   readonly lastFilter: FilterSpec | null
 }
 
@@ -770,6 +796,7 @@ export const LIMITS = Object.freeze({
   maxDimension: 20_000,
   maxPixels: 50_000_000,
   maxLayers: 200,
+  maxGroupDepth: 10,
   historyMaxEntries: 50,
   historyBudgetBytes: 768 * 1024 * 1024,
   documentBudgetBytes: 3 * 1024 * 1024 * 1024,
