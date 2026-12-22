@@ -417,6 +417,18 @@ assert.ok(incremental < 400, `incremental recalculation took ${incremental} ms`)
 }
 
 {
+  // Saved as arrays that spill: also a blocked one and one that has a single value for now. An
+  // array entered with Ctrl+Shift+Enter in Excel stays one.
+  const book = workbook(sheet('s1', 'Dyn', {
+    A1: v(3), A2: v(1), A3: v(1), B1: f('SEQUENCE(3)'), B2: v('in the way'), C1: f('UNIQUE(A2:A3)'), D1: f('SORT(A1:A3)'),
+    E1: { formula: 'A1:A3*2', formulaType: 'array', formulaRange: 'E1:E3' } as CellData, F1: f('SUM(A1:A3)'), G1: f('SUM(D1#)'),
+  }))
+  const { cells } = new CalculationEngine(book).withResults().sheets[0]
+  assert.deepEqual(['B1', 'C1', 'D1', 'E1', 'F1', 'G1'].map((address) => [cells[address].formulaRange, cells[address].dynamicFormula]),
+    [['B1', true], ['C1', true], ['D1:D3', true], ['E1:E3', undefined], [undefined, undefined], [undefined, undefined]])
+}
+
+{
   // B1 reads A3:A4: A3 is calculated while D1 is still blank, then A4 makes C1 spill into D1.
   // The half-calculated sum starts again instead of keeping the old A3.
   const book = workbook(sheet('s1', 'Sum', { A1: f('INDEX(B1:B2,1)'), B1: f('SUM(A3:A4)'), C1: f('SEQUENCE(1,3)'), A3: f('SUM(D1:D1)*2'), A4: f('SUM(C1)') }))

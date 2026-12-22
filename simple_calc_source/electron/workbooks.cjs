@@ -38,7 +38,7 @@ const { installValidationPatches, normalizeValidationModel } = require('./valida
 const { installOutlinePatches, applyOutlineToWorksheet } = require('./outline-xlsx.cjs')
 const { imagesFromWorksheet, applyImagesToWorksheet, compactWorkbookMedia } = require('./image-xlsx.cjs')
 const { installProtectionPatches } = require('./protection.cjs')
-const { installSheetPartPatches, importSheetParts, normalizeSheetPartNames, copyExternalLinks } = require('./sheet-parts-xlsx.cjs')
+const { installSheetPartPatches, importSheetParts, normalizeSheetPartNames, copyExternalLinks, copyPackageExtras, writeDynamicArrays } = require('./sheet-parts-xlsx.cjs')
 installTablePatches()
 installValidationPatches()
 installOutlinePatches()
@@ -799,6 +799,7 @@ async function extractOoxmlWorkbookMetadata(buffer, warnings) {
       [/^xl\/model\//i, 'data models'],
       [/^xl\/(ctrlProps|activeX|embeddings)\//i, 'embedded controls or objects'],
       [/^xl\/threadedComments\//i, 'threaded comments'],
+      [/^xl\/xmlMaps\.xml$/i, 'XML maps'],
       [/^_xmlsignatures\//i, 'digital signatures'],
     ]
     for (const [pattern, label] of advancedPartMatchers) {
@@ -2551,7 +2552,7 @@ function setExcelJSCell(cell, modelCell, pendingLinks) {
     const isArray = modelCell.formulaType === 'array' || (!modelCell.formulaType && Boolean(arrayRange))
     if (isArray && arrayRange && arrayRange.split(':')[0] === normalizeAddress(cell.address)) {
       formulaValue.shareType = 'array'
-      formulaValue.ref = arrayRange
+      formulaValue.ref = arrayRange.replace(/^(\w+):\1$/, '$1')
     }
     cell.value = formulaValue
     if (hyperlink && Array.isArray(pendingLinks)) pendingLinks.push({ address: cell.address, target: hyperlink.target, ...(tooltip ? { tooltip } : {}) })
@@ -3292,9 +3293,11 @@ async function patchXlsxWorkbookMetadata(buffer, model, baseBuffer, context = {}
   // rels, content types) into the package it produced; unmodified imported charts
   // are copied byte-for-byte from the source package.
   await writeChartsToPackage(zip, model, baseBuffer, context.warnings)
+  await copyPackageExtras(zip, model, baseBuffer)
   await writePivotPackage(zip, model)
   await writeSparklinesToPackage(zip, model)
   await copyExternalLinks(zip, baseBuffer)
+  await writeDynamicArrays(zip, model)
   return Buffer.from(
     await zip.generateAsync({
       type: 'nodebuffer',

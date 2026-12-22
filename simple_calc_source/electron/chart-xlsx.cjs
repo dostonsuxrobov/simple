@@ -1724,6 +1724,9 @@ module.exports = {
   readRelationships,
   relsPathFor,
   renderRelationships,
+  contentTypesOf,
+  contentTypeFor,
+  escapeXml,
   // exposed for QA
   _internal: { insertDrawingElement, absoluteRef, parseRefAreas, drawingObjects, documentElement },
 }

@@ -87,6 +87,13 @@ function isLegacyFormula(cell: CellData | undefined) {
   return Boolean(cell?.formula) && (cell as EngineCell).implicitIntersection === true && cell!.formulaType !== 'array'
 }
 
+/** Functions whose result has as many cells as the data asks for, also when that is one today. */
+const RESIZING = /(?:^|[^A-Z0-9_.])(?:FILTER|SORT|SORTBY|UNIQUE|SEQUENCE|RANDARRAY|TOCOL|TOROW|CHOOSECOLS|CHOOSEROWS|TAKE|DROP|VSTACK|HSTACK|WRAPROWS|WRAPCOLS|EXPAND|TEXTSPLIT|MAKEARRAY|MAP|SCAN|BYROW|BYCOL|GROUPBY|PIVOTBY|TRIMRANGE)\s*\(|[A-Z0-9]#/i
+
+function mayGrow(formula: string) {
+  return RESIZING.test(formula) && formulaMayReturnArray(formula)
+}
+
 function iterationChange(before: CellScalar | undefined, after: CellScalar | undefined) {
   if (Object.is(before, after)) return 0
   if (typeof before === 'number' && typeof after === 'number') return Math.abs(after - before)
@@ -1492,15 +1499,19 @@ export class CalculationEngine {
           next.result = value
           if (isFormulaError(value) || value === '#ERROR!') next.resultType = 'error'
           else delete next.resultType
+          // An array formula entered with Ctrl+Shift+Enter in Excel stays one; the others spill.
+          const fixed = cell.formulaType === 'array' && !cell.dynamicFormula
           if (spill) {
             const range = `${cellAddress(spill.top, spill.left)}:${cellAddress(spill.bottom, spill.right)}`
-            if (next.formulaRange !== range || next.formulaType !== 'array' || !next.dynamicFormula) dirty = true
+            if (next.formulaRange !== range || next.formulaType !== 'array' || !(fixed || next.dynamicFormula)) dirty = true
             next.formulaType = 'array'
             next.formulaRange = range
-            next.dynamicFormula = true
-          } else if (this.arrayEvaluated.has(key) && !isLegacyFormula(cell) && cell.formulaType !== 'shared' && (cell.formulaType !== 'array' || cell.dynamicFormula)) {
+            if (!fixed) next.dynamicFormula = true
+          } else if (!isLegacyFormula(cell) && cell.formulaType !== 'shared' && !fixed && (this.arrayEvaluated.has(key) || this.spillAttempts.has(key) || mayGrow(cell.formula))) {
             // =SUM(A1:A3*2) relies on array evaluation; saved as a plain formula Excel would
-            // implicitly intersect A1:A3, so it is saved as a one-cell array formula.
+            // implicitly intersect A1:A3, so it is saved as a one-cell array formula. An array that
+            // is blocked (#SPILL!) or has one value for now is one too: read back as a plain
+            // formula it would never spill again.
             if (next.formulaRange !== address || next.formulaType !== 'array' || !next.dynamicFormula) dirty = true
             next.formulaType = 'array'
             next.formulaRange = address

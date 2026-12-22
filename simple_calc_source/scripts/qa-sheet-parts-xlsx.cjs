@@ -5,6 +5,7 @@
 const assert = require('node:assert/strict')
 const ExcelJS = require('exceljs')
 const JSZip = require('jszip')
+const { readRelationships, workbookSheetParts } = require('../electron/chart-xlsx.cjs')
 const { importWorkbookBytes, serializeWorkbook } = require('../electron/workbooks.cjs')
 
 const X14 = 'http://schemas.microsoft.com/office/spreadsheetml/2009/9/main'
@@ -138,7 +139,89 @@ async function largeLinkRange() {
   assert.equal(again.payload.workbook.sheets[0].cells.A1.hyperlink, '#Main!D1')
 }
 
+// Custom XML data, the sensitivity label and printer settings are carried over with the parts they
+// refer to, beside the pivot definitions the app keeps in custom XML itself.
+async function packageExtras() {
+  const book = new ExcelJS.Workbook()
+  for (const name of ['One', 'Two', 'Gone']) book.addWorksheet(name).getCell('A1').value = name
+  const zip = await JSZip.loadAsync(Buffer.from(await book.xlsx.writeBuffer()))
+  const devmode = Buffer.from([1, 0, 255, 254, 7, 60, 38])
+  const pkg = 'http://schemas.openxmlformats.org/package/2006/relationships'
+  const label = 'http://schemas.microsoft.com/office/2020/02/relationships/classificationlabels'
+  zip.file('customXml/item1.xml', '<data xmlns="urn:test">contract 7 &amp; 8</data>')
+  zip.file('customXml/itemProps1.xml', '<ds:datastoreItem ds:itemID="{1}" xmlns:ds="http://schemas.openxmlformats.org/officeDocument/2006/customXml"/>')
+  zip.file('customXml/_rels/item1.xml.rels', `<Relationships xmlns="${pkg}"><Relationship Id="rId1" Type="${REL}/customXmlProps" Target="itemProps1.xml"/></Relationships>`)
+  zip.file('docMetadata/LabelInfo.xml', '<clbl:labelList xmlns:clbl="http://schemas.microsoft.com/office/2020/mipLabelMetadata"/>')
+  for (const number of [1, 2, 3]) {
+    zip.file(`xl/printerSettings/printerSettings${number}.bin`, Buffer.concat([devmode, Buffer.from([number])]))
+    zip.file(`xl/worksheets/_rels/sheet${number}.xml.rels`, `<Relationships xmlns="${pkg}"><Relationship Id="rId1" Type="${REL}/printerSettings" Target="../printerSettings/printerSettings${number}.bin"/></Relationships>`)
+    await rewrite(zip, `xl/worksheets/sheet${number}.xml`, (xml) => xml.replace(/<pageSetup\b/, '<pageSetup r:id="rId1"'))
+  }
+  await rewrite(zip, 'xl/_rels/workbook.xml.rels', (xml) => xml.replace('</Relationships>', `<Relationship Id="rXml" Type="${REL}/customXml" Target="../customXml/item1.xml"/></Relationships>`))
+  await rewrite(zip, '_rels/.rels', (xml) => xml.replace('</Relationships>', `<Relationship Id="rLabel" Type="${label}" Target="docMetadata/LabelInfo.xml"/></Relationships>`))
+  await rewrite(zip, '[Content_Types].xml', (xml) => xml.replace('</Types>', '<Default Extension="bin" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.printerSettings"/><Override PartName="/customXml/itemProps1.xml" ContentType="application/vnd.openxmlformats-officedocument.customXmlProperties+xml"/><Override PartName="/docMetadata/LabelInfo.xml" ContentType="application/vnd.ms-office.classificationlabels+xml"/></Types>'))
+
+  let bytes = await zip.generateAsync({ type: 'nodebuffer' })
+  for (let round = 0; round < 3; round += 1) {
+    const { payload, mergeBase } = await importWorkbookBytes('extras.xlsx', bytes)
+    const { workbook } = payload
+    if (!round) {
+      workbook.sheets = [workbook.sheets[1], workbook.sheets[0]]
+      workbook.sheets[0].name = 'Renamed'
+    }
+    // A pivot table comes, stays and goes; the file's own data stays through all of it.
+    workbook.sheets[0].pivots = round === 1 ? [{ id: 'p', name: 'P', source: 'One!A1:B2', anchor: { row: 9, col: 1 }, rows: [], columns: [], values: [], filters: [] }] : []
+    bytes = await serializeWorkbook(workbook, 'xlsx', { baseBytes: mergeBase, sourceFormat: 'xlsx' })
+    const saved = await JSZip.loadAsync(bytes)
+    const text = (name) => saved.file(name).async('string')
+    const types = await text('[Content_Types].xml')
+    for (const name of ['customXml/item1.xml', 'customXml/itemProps1.xml', 'customXml/_rels/item1.xml.rels', 'docMetadata/LabelInfo.xml']) assert.equal(await text(name), await zip.file(name).async('string'), name)
+    assert.match(types, /PartName="\/customXml\/itemProps1\.xml"/)
+    assert.match(types, /PartName="\/docMetadata\/LabelInfo\.xml"/)
+    assert.match(await text('_rels/.rels'), /classificationlabels/)
+    assert.equal((await text('xl/_rels/workbook.xml.rels')).match(/relationships\/customXml"/g).length, round === 1 ? 2 : 1)
+    // Each sheet keeps its own settings, also when it is renamed or moved.
+    const parts = await workbookSheetParts(saved)
+    assert.deepEqual(parts.map((part) => part.name), ['Renamed', 'One'])
+    for (const [index, number] of [[0, 2], [1, 1]]) {
+      const id = /<pageSetup\b[^>]*\br:id="([^"]+)"/.exec(await text(parts[index].part))[1]
+      const target = (await readRelationships(saved, parts[index].part)).find((rel) => rel.id === id).resolved
+      assert.equal((await saved.file(target).async('nodebuffer')).at(-1), number)
+      assert.ok(types.includes(`<Override PartName="/${target}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.printerSettings"/>`))
+    }
+    assert.equal(Object.keys(saved.files).filter((name) => name.endsWith('.bin')).length, 2, 'a deleted sheet takes its settings along')
+  }
+}
+
+// Arrays that spill carry the metadata Excel needs to resize them; fixed array formulas do not.
+async function dynamicArrays() {
+  const cells = {
+    A1: { formula: '_xlfn.SEQUENCE(3)', formulaType: 'array', formulaRange: 'A1:A3', dynamicFormula: true, result: 1 }, A2: { value: 2, arrayMember: 'A1' }, A3: { value: 3, arrayMember: 'A1' },
+    B1: { formula: 'A1:A3*2', formulaType: 'array', formulaRange: 'B1:B3', result: 2 }, B2: { value: 4 }, B3: { value: 6 },
+    C1: { formula: '_xlfn.UNIQUE(A1:A1)', formulaType: 'array', formulaRange: 'C1', dynamicFormula: true, result: 1, numFmt: '0.00' }, D1: { formula: 'SUM(A1:A3)', result: 6 },
+  }
+  let workbook = { version: 1, name: 'dynamic.xlsx', activeSheetId: 's', metadata: {}, sheets: [{ id: 's', name: 'S', state: 'visible', rowCount: 100, colCount: 20, cells, merges: [], colWidths: {}, rowHeights: {} }] }
+  let baseBytes = null
+  for (let round = 0; round < 2; round += 1) {
+    const bytes = await serializeWorkbook(workbook, 'xlsx', { baseBytes, sourceFormat: 'xlsx' })
+    const saved = await JSZip.loadAsync(bytes)
+    const xml = await saved.file('xl/worksheets/sheet1.xml').async('string')
+    assert.deepEqual([...xml.matchAll(/<c r="(\w+)"[^>]*\bcm="1"[^>]*><f t="array" ref="([\w:]+)"/g)].map((match) => [match[1], match[2]]), [['A1', 'A1:A3'], ['C1', 'C1']])
+    assert.match(await saved.file('xl/metadata.xml').async('string'), /name="XLDAPR"[\s\S]*fDynamic="1"[\s\S]*<cellMetadata count="1"><bk><rc t="1" v="0"\/>/)
+    assert.equal((await saved.file('xl/_rels/workbook.xml.rels').async('string')).match(/relationships\/sheetMetadata"/g).length, 1)
+    assert.equal((await saved.file('[Content_Types].xml').async('string')).match(/PartName="\/xl\/metadata\.xml"/g).length, 1)
+    const { payload, mergeBase } = await importWorkbookBytes('dynamic.xlsx', bytes)
+    workbook = payload.workbook
+    baseBytes = mergeBase
+    const read = workbook.sheets[0].cells
+    assert.deepEqual(['A1', 'B1', 'C1', 'D1'].map((address) => read[address].dynamicFormula), [true, undefined, true, undefined])
+    assert.deepEqual([read.A1.formulaRange, read.B1.formulaRange], ['A1:A3', 'B1:B3'])
+  }
+}
+
 async function main() {
+  await dynamicArrays()
+  await packageExtras()
   await largeLinkRange()
   await largeMerges()
   await largeNames()
@@ -161,7 +244,7 @@ async function main() {
   assert.ok(zip.file('xl/externalLinks/_rels/externalLink1.xml.rels'), 'the linked workbook is still known')
   const table = Object.keys(zip.files).find((name) => /^xl\/tables\//.test(name) && name.endsWith('.xml'))
   assert.match(await zip.file(table).async('string'), /<calculatedColumnFormula>Tbl\[\[#This Row\],\[N\]\]\*2<\/calculatedColumnFormula>/)
-  process.stdout.write('Sheet parts XLSX QA passed: notes on empty cells, page breaks, linked values, ISO dates, extension rules, calculated columns, external links, literal escapes.\n')
+  process.stdout.write('Sheet parts XLSX QA passed: notes on empty cells, page breaks, linked values, ISO dates, extension rules, calculated columns, external links, literal escapes, custom XML, printer settings, dynamic arrays.\n')
 }
 
 main().catch((error) => { console.error(error); process.exitCode = 1 })

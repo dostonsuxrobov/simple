@@ -17,7 +17,7 @@ const TextXform = require('exceljs/lib/xlsx/xform/strings/text-xform')
 const Worksheet = require('exceljs/lib/doc/worksheet')
 const DefinedNames = require('exceljs/lib/doc/defined-names')
 const Enums = require('exceljs/lib/doc/enums')
-const { parseXml, workbookSheetParts, readRelationships, relsPathFor, renderRelationships } = require('./chart-xlsx.cjs')
+const { contentTypeFor, contentTypesOf, escapeXml, parseXml, workbookSheetParts, readRelationships, relsPathFor, renderRelationships } = require('./chart-xlsx.cjs')
 const { normalizeValidationKey } = require('./validation-xlsx.cjs')
 
 const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
@@ -199,11 +199,16 @@ function readExtensionValidations(tail) {
 /** Read what ExcelJS leaves out of every sheet into the model, and warn about what is not kept. */
 async function importSheetParts(zipOrBuffer, sheets, warnings) {
   const zip = typeof zipOrBuffer.file === 'function' ? zipOrBuffer : await require('jszip').loadAsync(zipOrBuffer)
+  const spilling = await dynamicArrayMetadata(zip)
   for (const part of await workbookSheetParts(zip)) {
     const sheet = sheets.find((item) => item.sourceSheetName === part.name)
     const entry = zip.file(part.part)
     if (!sheet || !entry) continue
     const xml = await entry.async('string')
+    if (spilling.size) for (const match of xml.matchAll(/<(?:\w+:)?c\b(?=[^>]*\bcm="(\d+)")[^>]*\br="([A-Z]+\d+)"/g)) {
+      const cell = spilling.has(match[1]) && sheet.cells[match[2]]
+      if (cell && cell.formulaType === 'array') cell.dynamicFormula = true
+    }
     const dataEnd = Math.max(0, xml.search(/<\/(?:\w+:)?sheetData>/))
     const tail = xml.slice(dataEnd)
     const rowBreaks = readBreaks(tail, 'rowBreaks')
@@ -314,4 +319,120 @@ async function copyExternalLinks(zip, baseBuffer) {
   zip.file('[Content_Types].xml', types)
 }
 
-module.exports = { installSheetPartPatches, importSheetParts, normalizeSheetPartNames, copyExternalLinks }
+const SPREADSHEET = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+const DYNAMIC_ARRAY = 'http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray'
+/** The cell metadata Excel gives a formula that spills; every such cell refers to it with cm="1". */
+const DYNAMIC_METADATA = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+  + `<metadata xmlns="${SPREADSHEET}" xmlns:xda="${DYNAMIC_ARRAY}"><metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1" cellMeta="1"/></metadataTypes>`
+  + '<futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"><xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata>'
+  + '<cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>'
+
+/** The cm="…" numbers that mean "this array formula spills" in a package. */
+async function dynamicArrayMetadata(zip) {
+  const rel = (await readRelationships(zip, 'xl/workbook.xml')).find((item) => item.type === `${REL}/sheetMetadata` && item.resolved)
+  const entry = rel && zip.file(rel.resolved)
+  const numbers = new Set()
+  if (!entry) return numbers
+  const root = parseXml(await entry.async('string')).children.find((node) => localName(node.name) === 'metadata')
+  const childrenNamed = (node, name) => (node ? node.children.filter((item) => localName(item.name) === name) : [])
+  const types = childrenNamed(childrenNamed(root, 'metadataTypes')[0], 'metadataType')
+  childrenNamed(childrenNamed(root, 'cellMetadata')[0], 'bk').forEach((block, index) => {
+    for (const record of childrenNamed(block, 'rc')) {
+      const type = types[Number(record.attrs.t) - 1]
+      if (type && type.attrs.name === 'XLDAPR') numbers.add(String(index + 1))
+    }
+  })
+  return numbers
+}
+
+/** Mark the array formulas that spill, so Excel lets them grow and shrink again. */
+async function writeDynamicArrays(zip, model) {
+  let written = false
+  for (const part of await workbookSheetParts(zip)) {
+    const sheet = model.sheets.find((item) => item.name === part.name)
+    const spilling = new Set(Object.keys((sheet && sheet.cells) || {}).filter((address) => {
+      const cell = sheet.cells[address]
+      return cell && cell.formula && cell.dynamicFormula === true && cell.formulaType === 'array'
+    }))
+    if (!spilling.size) continue
+    const xml = await zip.file(part.part).async('string')
+    zip.file(part.part, xml.replace(/<c r="([A-Z]+\d+)"(?=[^>]*><f t="array")/g, (tag, address) => (spilling.has(address) ? `${tag} cm="1"` : tag)))
+    written = true
+  }
+  if (!written) return
+  zip.file('xl/metadata.xml', DYNAMIC_METADATA)
+  const rels = await readRelationships(zip, 'xl/workbook.xml')
+  rels.push({ id: 'rIdMetadata', type: `${REL}/sheetMetadata`, target: 'metadata.xml', external: false })
+  zip.file(relsPathFor('xl/workbook.xml'), renderRelationships(rels))
+  const types = await zip.file('[Content_Types].xml').async('string')
+  zip.file('[Content_Types].xml', types.replace('</Types>', '<Override PartName="/xl/metadata.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"/></Types>'))
+}
+
+const CUSTOM_XML = /\/relationships\/customXml$/
+const PRINTER_SETTINGS = /\/relationships\/printerSettings$/
+const SENSITIVITY_LABEL = /\/relationships\/classificationlabels$/
+
+/** Copy a part, and what it refers to, from the source package under the same name. */
+async function carryPart(base, zip, types, part) {
+  const entry = base.file(part)
+  if (!entry || zip.file(part)) return
+  zip.file(part, await entry.async('nodebuffer'), { createFolders: false })
+  const type = contentTypeFor(types.base, part)
+  const known = types.saved.overrides.get(part.toLowerCase()) || types.saved.defaults.get(part.slice(part.lastIndexOf('.') + 1).toLowerCase())
+  if (type && known !== type) types.added.push(`<Override PartName="/${escapeXml(part)}" ContentType="${escapeXml(type)}"/>`)
+  const rels = base.file(relsPathFor(part))
+  if (!rels) return
+  zip.file(relsPathFor(part), await rels.async('nodebuffer'), { createFolders: false })
+  for (const rel of await readRelationships(base, part)) if (rel.resolved) await carryPart(base, zip, types, rel.resolved)
+}
+
+/**
+ * Copy what the editor does not model and ExcelJS leaves out: custom XML data (document
+ * properties, add-in data), the sensitivity label, and each sheet's printer settings.
+ */
+async function copyPackageExtras(zip, model, baseBuffer) {
+  if (!baseBuffer) return
+  const base = await require('jszip').loadAsync(baseBuffer)
+  const types = { base: await contentTypesOf(base), saved: await contentTypesOf(zip), added: [] }
+  const addRelationship = (rels, rel, target) => {
+    let number = 1
+    while (rels.some((item) => item.id === `rIdKept${number}`)) number += 1
+    rels.push({ id: `rIdKept${number}`, type: rel.type, target, external: false })
+    return `rIdKept${number}`
+  }
+  for (const [owner, pattern] of [['xl/workbook.xml', CUSTOM_XML], ['', SENSITIVITY_LABEL]]) {
+    const kept = (await readRelationships(base, owner)).filter((rel) => pattern.test(rel.type) && rel.resolved && base.file(rel.resolved))
+    if (!kept.length) continue
+    const rels = await readRelationships(zip, owner)
+    for (const rel of kept) {
+      await carryPart(base, zip, types, rel.resolved)
+      // Relative, as Excel writes them and pivot-xlsx.cjs looks for them.
+      addRelationship(rels, rel, owner ? `../${rel.resolved}` : rel.resolved)
+    }
+    zip.file(relsPathFor(owner), renderRelationships(rels))
+  }
+
+  const sources = await workbookSheetParts(base)
+  for (const part of await workbookSheetParts(zip)) {
+    const sheet = model.sheets.find((item) => item.name === part.name)
+    const source = sheet && sheet.sourceSheetName && sources.find((item) => item.name === sheet.sourceSheetName)
+    if (!source) continue
+    const rel = (await readRelationships(base, source.part)).find((item) => PRINTER_SETTINGS.test(item.type) && item.resolved && base.file(item.resolved))
+    if (!rel) continue
+    const xml = await zip.file(part.part).async('string')
+    const setup = /<pageSetup\b(?![^>]*\br:id=)[^>]*?(?=\/?>)/.exec(xml)
+    if (!setup) continue
+    const rels = await readRelationships(zip, part.part)
+    await carryPart(base, zip, types, rel.resolved)
+    const id = addRelationship(rels, rel, `/${rel.resolved}`)
+    const namespace = /<worksheet\b[^>]*\sxmlns:r=/.test(xml) ? '' : ` xmlns:r="${REL}"`
+    zip.file(part.part, `${xml.slice(0, setup.index)}${setup[0]}${namespace} r:id="${id}"${xml.slice(setup.index + setup[0].length)}`)
+    zip.file(relsPathFor(part.part), renderRelationships(rels))
+  }
+  if (types.added.length) {
+    const xml = await zip.file('[Content_Types].xml').async('string')
+    zip.file('[Content_Types].xml', xml.replace('</Types>', () => `${types.added.join('')}</Types>`))
+  }
+}
+
+module.exports = { writeDynamicArrays, copyPackageExtras, installSheetPartPatches, importSheetParts, normalizeSheetPartNames, copyExternalLinks }
