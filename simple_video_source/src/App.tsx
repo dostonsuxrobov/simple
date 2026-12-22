@@ -27,6 +27,8 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type DragEvent } from 'react'
 import { PrintDialog } from './PrintDialog'
+import { Timeline } from './Timeline'
+import { formatTime } from './format'
 import { waitForPresentedFrame } from './frameCapture'
 
 const SUPPORTED_EXTENSIONS = ['mp4', 'm4v', 'webm', 'ogv', 'mov', 'mkv']
@@ -35,17 +37,8 @@ type FitMode = 'contain' | 'cover' | 'actual'
 type FrameFormat = 'png' | 'jpeg'
 type ExportOperation = FrameFormat | 'copy'
 type FrameContextMenu = { x: number; y: number }
-
-function formatTime(seconds: number) {
-  if (!Number.isFinite(seconds) || seconds < 0) return '0:00'
-  const total = Math.floor(seconds)
-  const hours = Math.floor(total / 3600)
-  const minutes = Math.floor((total % 3600) / 60)
-  const remaining = total % 60
-  return hours
-    ? `${hours}:${String(minutes).padStart(2, '0')}:${String(remaining).padStart(2, '0')}`
-    : `${minutes}:${String(remaining).padStart(2, '0')}`
-}
+/** The controls and the pointer disappear after this long without input while a video plays. */
+const CONTROLS_IDLE_MS = 2600
 
 function formatBytes(bytes: number) {
   if (!Number.isFinite(bytes) || bytes < 1) return '0 B'
@@ -96,12 +89,13 @@ function App() {
   const printOpeningRef = useRef(false)
   const openRequestRef = useRef(0)
   const ratePickedByPointer = useRef(false)
+  const lastActivity = useRef(0)
+  const lastPointer = useRef({ x: -1, y: -1 })
   const [file, setFile] = useState<VideoFilePayload | null>(null)
   const [openGeneration, setOpenGeneration] = useState(0)
   const [recents, setRecents] = useState<RecentVideo[]>([])
   const [loading, setLoading] = useState(false)
   const [playing, setPlaying] = useState(false)
-  const [currentTime, setCurrentTime] = useState(0)
   const [duration, setDuration] = useState(0)
   const [volume, setVolume] = useState(0.8)
   const [muted, setMuted] = useState(false)
@@ -142,7 +136,6 @@ function App() {
   const adoptFile = useCallback((payload: VideoFilePayload) => {
     setLoading(true)
     setPlaying(false)
-    setCurrentTime(0)
     setDuration(0)
     setResolution({ width: 0, height: 0 })
     setMediaError(null)
@@ -379,14 +372,38 @@ function App() {
     setFit((value) => value === 'contain' ? 'cover' : value === 'cover' ? 'actual' : 'contain')
   }, [])
 
-  const revealControls = useCallback(() => {
-    setControlsVisible(true)
-    if (hideControlsTimer.current) clearTimeout(hideControlsTimer.current)
-    // An open menu or panel belongs to the controls: they stay until it is closed.
-    if (playing && file && !moreOpen && !infoOpen) {
-      hideControlsTimer.current = setTimeout(() => setControlsVisible(false), 2600)
+  // An open menu or panel belongs to the controls: they stay until it is closed.
+  const controlsMayHide = playing && Boolean(file) && !moreOpen && !infoOpen && !frameContextMenu
+
+  const hideControlsWhenIdle = useCallback(() => {
+    if (hideControlsTimer.current) return
+    const check = () => {
+      hideControlsTimer.current = null
+      const remaining = lastActivity.current + CONTROLS_IDLE_MS - performance.now()
+      // Holding the seek bar still, or an open speed list, is not idleness.
+      const inUse = Boolean(document.querySelector('.controls-panel:active, .rate-control select:focus'))
+      if (remaining <= 0 && !inUse) setControlsVisible(false)
+      else hideControlsTimer.current = setTimeout(check, Math.max(remaining, 400))
     }
-  }, [file, infoOpen, moreOpen, playing])
+    hideControlsTimer.current = setTimeout(check, CONTROLS_IDLE_MS)
+  }, [])
+
+  const revealControls = useCallback(() => {
+    lastActivity.current = performance.now()
+    setControlsVisible(true)
+    if (controlsMayHide) hideControlsWhenIdle()
+  }, [controlsMayHide, hideControlsWhenIdle])
+
+  const handlePointerMove = (event: React.MouseEvent) => {
+    // Chromium repeats the last position when the page changes under a resting pointer.
+    if (event.clientX === lastPointer.current.x && event.clientY === lastPointer.current.y) return
+    lastPointer.current = { x: event.clientX, y: event.clientY }
+    if (ratePickedByPointer.current && event.target instanceof Element && !event.target.closest('.rate-control')) {
+      ratePickedByPointer.current = false
+      if (document.activeElement instanceof HTMLSelectElement) document.activeElement.blur()
+    }
+    revealControls()
+  }
 
   useEffect(() => {
     void refreshRecents()
@@ -412,8 +429,9 @@ function App() {
     revealControls()
     return () => {
       if (hideControlsTimer.current) clearTimeout(hideControlsTimer.current)
+      hideControlsTimer.current = null
     }
-  }, [playing, revealControls])
+  }, [revealControls])
 
   useEffect(() => {
     if (!toast) return
@@ -534,6 +552,7 @@ function App() {
         return
       }
       if (!file) return
+      if (key === 'tab') revealControls()
       if (event.code === 'Space' || key === 'k') {
         event.preventDefault()
         togglePlay()
@@ -631,7 +650,6 @@ function App() {
     if (fullscreen) window.simpleVideo.exitFullscreen()
     setFile(null)
     setPlaying(false)
-    setCurrentTime(0)
     setDuration(0)
     setMediaError(null)
     setMoreOpen(false)
@@ -644,7 +662,6 @@ function App() {
 
   const fitLabel = fit === 'contain' ? 'Fit' : fit === 'cover' ? 'Fill' : 'Actual size'
   const volumeIcon = muted || volume === 0 ? <VolumeX /> : volume < 0.55 ? <Volume1 /> : <Volume2 />
-  const progress = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0
   const volumeProgress = muted ? 0 : volume * 100
 
   return (
@@ -691,7 +708,7 @@ function App() {
             onShowShortcuts={() => setShortcutsOpen(true)}
           />
         ) : (
-          <div className={`player-shell${controlsVisible ? '' : ' controls-hidden'}`} onMouseDown={keepKeyboardOnPlayer} onMouseMove={revealControls} onMouseLeave={() => playing && !moreOpen && !infoOpen && setControlsVisible(false)}>
+          <div className={`player-shell${controlsVisible ? '' : ' controls-hidden'}`} onMouseDown={keepKeyboardOnPlayer} onMouseMove={handlePointerMove} onMouseLeave={() => controlsMayHide && setControlsVisible(false)}>
             <div
               className="video-stage"
               onDoubleClick={() => window.simpleVideo.toggleFullscreen()}
@@ -723,7 +740,6 @@ function App() {
                   setLoading(false)
                 }}
                 onCanPlay={() => setLoading(false)}
-                onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime)}
                 onDurationChange={(event) => setDuration(Number.isFinite(event.currentTarget.duration) ? event.currentTarget.duration : 0)}
                 onPlay={() => setPlaying(true)}
                 onPause={() => setPlaying(false)}
@@ -815,22 +831,8 @@ function App() {
               </aside>
             )}
 
-            <div className="controls-panel" onMouseEnter={revealControls}>
-              <input
-                className="seek-range"
-                style={{ '--progress': `${progress}%` } as CSSProperties}
-                type="range"
-                min="0"
-                max={duration || 1}
-                step="0.01"
-                value={Math.min(currentTime, duration || 0)}
-                aria-label="Video position"
-                onChange={(event) => {
-                  const value = Number(event.target.value)
-                  if (videoRef.current) videoRef.current.currentTime = value
-                  setCurrentTime(value)
-                }}
-              />
+            <div className="controls-panel">
+              <Timeline key={openGeneration} videoRef={videoRef} active={controlsVisible} />
               <div className="control-row">
                 <button className="play-button" type="button" onClick={togglePlay} aria-label={playing ? 'Pause' : 'Play'}>{playing ? <Pause /> : <Play />}</button>
                 <button type="button" onClick={() => setMuted((value) => !value)} aria-label={muted ? 'Unmute' : 'Mute'}>{volumeIcon}</button>
@@ -845,7 +847,6 @@ function App() {
                   aria-label="Volume"
                   onChange={(event) => changeVolume(Number(event.target.value))}
                 />
-                <span className="time-readout">{formatTime(currentTime)} <i>/</i> {formatTime(duration)}</span>
                 <span className="control-spacer" />
                 <label className="rate-control" title="Playback speed"><Gauge /><select
                   value={rate}
@@ -873,7 +874,7 @@ function App() {
       {file && exportOpen && (
         <ExportDialog
           file={file}
-          seconds={videoRef.current?.currentTime || currentTime}
+          seconds={videoRef.current?.currentTime ?? 0}
           resolution={resolution}
           frameReady={!loading && !mediaError && resolution.width > 0 && resolution.height > 0}
           busy={exportBusy}
