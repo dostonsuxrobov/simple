@@ -22,6 +22,7 @@ import {
 } from 'lucide-react'
 import type { ActiveSearchMatch, Bookmark, SearchResult } from '../types'
 import { bookmarkTargetLabel, type BookmarkMove } from '../lib/bookmarks'
+import { emptyCanvas, holdPage } from '../lib/pageMemory'
 import { getPageTextContent } from '../lib/pdf'
 import { isImportableTransferFile, pageIndicesForTransfer } from '../lib/pageTransfer'
 import { normalizeSearchValue } from '../lib/search'
@@ -104,7 +105,11 @@ function PageThumbnail({
   pdf, index, selected, current, bookmarked, rotation, canDelete, exportPageCount, onClick,
   onDragStart, onExportDragStart, onDragEnd, onDrop, onRotateLeft, onRotateRight, onDelete,
 }: PageThumbnailProps) {
-  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const attachCanvas = useCallback((canvas: HTMLCanvasElement | null) => {
+    if (!canvas) emptyCanvas(canvasRef.current)
+    canvasRef.current = canvas
+  }, [])
   const paperRef = useRef<HTMLDivElement>(null)
   const [error, setError] = useState(false)
   const [dropEdge, setDropEdge] = useState<'before' | 'after' | null>(null)
@@ -113,6 +118,7 @@ function PageThumbnail({
     let cancelled = false
     let renderTask: { cancel: () => void; promise: Promise<void> } | null = null
     let renderTimer = 0
+    let release: (() => void) | null = null
     setError(false)
     if (canvasRef.current) {
       canvasRef.current.width = 1
@@ -138,6 +144,7 @@ function PageThumbnail({
         }
         const context = canvas.getContext('2d', { alpha: false })
         if (!context) return
+        release = holdPage(pdf, index)
         renderTask = page.render({
           canvasContext: context,
           viewport,
@@ -146,6 +153,8 @@ function PageThumbnail({
         await renderTask.promise
       } catch (renderError) {
         if (!cancelled && (renderError as Error)?.name !== 'RenderingCancelledException') setError(true)
+      } finally {
+        release?.()
       }
     }
     // Give the full-size page first access to pdf.js' worker during document open.
@@ -188,7 +197,7 @@ function PageThumbnail({
       data-drop-edge={dropEdge || undefined}
     >
       <div className="thumbnail-paper" ref={paperRef}>
-        {error ? <span className="thumbnail-error">Preview unavailable</span> : <canvas ref={canvasRef} />}
+        {error ? <span className="thumbnail-error">Preview unavailable</span> : <canvas ref={attachCanvas} />}
         {bookmarked && <span className="thumbnail-bookmark" title="Bookmarked"><BookmarkIcon size={11} fill="currentColor" /></span>}
         {selected && (
           <div className="thumbnail-actions" role="group" aria-label={`Actions for page ${index + 1}`}>

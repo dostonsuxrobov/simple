@@ -14,9 +14,10 @@ export function normalizeBytes(data: DocumentPayload['data'] | Uint8Array): Uint
   throw new Error('The document data could not be read.')
 }
 
-export async function loadPdf(bytes: Uint8Array, onPassword?: (update: (password: string) => void, reason: number) => void): Promise<PDFDocumentProxy> {
+/** `handOver`: the caller does not need `bytes` any more, so they are given to the worker instead of a copy. */
+export async function loadPdf(bytes: Uint8Array, onPassword?: (update: (password: string) => void, reason: number) => void, handOver = false): Promise<PDFDocumentProxy> {
   const task = pdfjs.getDocument({
-    data: bytes.slice(),
+    data: handOver ? bytes : bytes.slice(),
     // Keep dynamic evaluation disabled for untrusted PDFs. The largest opening
     // wins come from avoiding duplicate work rather than weakening this guard.
     isEvalSupported: false,
@@ -209,6 +210,23 @@ export function getPageTextContent(page: PDFPageProxy): ReturnType<PDFPageProxy[
     request.catch(() => textContentCache.delete(page))
   }
   return request
+}
+
+type OperatorList = Awaited<ReturnType<PDFPageProxy['getOperatorList']>>
+
+/**
+ * The instructions of a page that was just drawn. pdf.js has them already but
+ * offers no way to read them; asking for them reads the page, with all its
+ * pictures, a second time.
+ */
+export async function drawnOperatorList(page: PDFPageProxy): Promise<OperatorList> {
+  const states = (page as unknown as { _intentStates?: Map<string, { displayReadyCapability?: unknown; operatorList?: OperatorList & { lastChunk?: boolean } }> })._intentStates
+  if (states instanceof Map) {
+    for (const { displayReadyCapability, operatorList } of states.values()) {
+      if (displayReadyCapability && operatorList?.lastChunk && Array.isArray(operatorList.fnArray)) return operatorList
+    }
+  }
+  return page.getOperatorList()
 }
 
 export function viewportRectToPdf(

@@ -32,7 +32,6 @@ export interface DocumentPayload {
 }
 
 export interface OpenDocument {
-  bytes: Uint8Array
   name: string
   path: string | null
   sourcePath: string | null

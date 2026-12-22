@@ -1,4 +1,5 @@
 import type { Bookmark, PdfFormValue, PdfOverlay } from '../types'
+import type { DocumentBytes } from './documentBytes'
 import { recoveredPart, recoveredParts, type RecoveryEntry, type RecoveryPart, type RecoveryPayload, type SimpleIO } from '../simple-io/io-client'
 
 /** The edits that are kept next to the base PDF; the same ones Save writes. */
@@ -13,7 +14,7 @@ export interface RecoverableEdits {
 
 export interface RecoverableDocument {
   title: string
-  base: Uint8Array
+  base: DocumentBytes
   /** The base is byte for byte the file on disk. */
   baseIsFile: boolean
   edits: RecoverableEdits
@@ -83,7 +84,7 @@ export class RecoveryJournal {
       if (!document) return
       const base: RecoveryPart = document.baseIsFile && document.base.byteLength > COPY_LIMIT
         ? { name: BASE_PART, ref: 'source', required: true }
-        : { name: BASE_PART, data: document.base }
+        : { name: BASE_PART, data: await document.base.read() }
       this.revision += 1
       this.stored = true
       const result = await this.io.recovery.write({

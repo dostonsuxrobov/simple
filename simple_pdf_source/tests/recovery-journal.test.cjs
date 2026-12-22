@@ -34,11 +34,14 @@ function setup() {
   return { ...exports, io, calls, advance }
 }
 
+/** The document's bytes as the app holds them. */
+const held = (data) => ({ byteLength: data.byteLength, read: async () => data })
+
 const edits = { overlays: [{ id: 'a', type: 'note' }], formValues: { name: 'x' }, bookmarks: [], bookmarksDirty: false, pageRotations: { 0: 90 }, pageIndex: 2 }
 
 test('unsaved work is copied after a pause, or after half a minute of steady editing', async () => {
   const { RecoveryJournal, io, calls, advance } = setup()
-  const journal = new RecoveryJournal(io, 'pdf-1', () => ({ title: 'A.pdf', base: new Uint8Array([1, 2]), baseIsFile: true, edits }))
+  const journal = new RecoveryJournal(io, 'pdf-1', () => ({ title: 'A.pdf', base: held(new Uint8Array([1, 2])), baseIsFile: true, edits }))
   journal.changed()
   await advance(2000)
   journal.changed()
@@ -55,7 +58,7 @@ test('unsaved work is copied after a pause, or after half a minute of steady edi
 
 test('a copy is removed after a save, and its revision keeps late writes out', async () => {
   const { RecoveryJournal, io, calls } = setup()
-  const journal = new RecoveryJournal(io, 'pdf-1', () => ({ title: 'A.pdf', base: new Uint8Array([1]), baseIsFile: false, edits }))
+  const journal = new RecoveryJournal(io, 'pdf-1', () => ({ title: 'A.pdf', base: held(new Uint8Array([1])), baseIsFile: false, edits }))
   await journal.clear()
   assert.equal(calls.length, 0, 'an unchanged document has no copy to remove')
   journal.changed()
@@ -73,7 +76,7 @@ test('a large unchanged file is referred to instead of copied, a changed one is 
   const { RecoveryJournal, io, calls } = setup()
   const base = new Uint8Array(21 * 1024 * 1024)
   let baseIsFile = true
-  const journal = new RecoveryJournal(io, 'pdf-1', () => ({ title: 'A.pdf', base, baseIsFile, edits }))
+  const journal = new RecoveryJournal(io, 'pdf-1', () => ({ title: 'A.pdf', base: held(base), baseIsFile, edits }))
   journal.changed(); await journal.flush()
   assert.equal(calls[0][1].parts[0].ref, 'source')
   assert.equal(calls[0][1].parts[0].data, undefined)

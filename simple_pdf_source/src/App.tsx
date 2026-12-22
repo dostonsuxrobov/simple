@@ -36,6 +36,7 @@ import { ToolOptions } from './components/ToolOptions'
 import { GROUP_TOOLS, ToolRail, groupForTool, type RailAction, type ToolGroup } from './components/ToolRail'
 import { BusyOverlay, Button, Toast } from './components/ui'
 import { Welcome } from './components/Welcome'
+import { DocumentBytes, closePdf } from './lib/documentBytes'
 import { getPdfOutlineBookmarks, loadPdf, makeId, normalizeBytes, pdfRectToViewport, viewportRectToPdf } from './lib/pdf'
 import {
   chooseEditPasteSource,
@@ -101,7 +102,7 @@ import type {
 } from './types'
 
 interface Snapshot {
-  bytes: Uint8Array
+  bytes: DocumentBytes
   overlays: PdfOverlay[]
   formValues: Record<string, PdfFormValue>
   bookmarks: Bookmark[]
@@ -125,6 +126,8 @@ interface PendingEditState {
 /** What a save would write, and what it could not write as asked. */
 interface PreparedOutput {
   data: Uint8Array
+  /** The document has no edits: data is the open PDF as it is. */
+  unchanged?: boolean
   warnings: PdfSaveProblem[]
   failures: PdfSaveProblem[]
   signatureDetected: boolean
@@ -166,7 +169,7 @@ function fittedZoom(viewer: HTMLElement, viewport: { width: number; height: numb
 }
 
 function boundHistoryStack(next: Snapshot[]) {
-  const uniqueDocuments = new Set<Uint8Array>()
+  const uniqueDocuments = new Set<DocumentBytes>()
   let total = 0
   for (const item of next) {
     if (uniqueDocuments.has(item.bytes)) continue
@@ -473,7 +476,7 @@ function readMarkStyles(): MarkStyles {
 
 export default function App() {
   const [documentFile, setDocumentFile] = useState<OpenDocument | null>(null)
-  const [bytes, setBytes] = useState<Uint8Array | null>(null)
+  const [bytes, setBytes] = useState<DocumentBytes | null>(null)
   const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null)
   const [documentLoading, setDocumentLoading] = useState(false)
   const [documentUpdating, setDocumentUpdating] = useState(false)
@@ -602,7 +605,7 @@ export default function App() {
   const documentOperationRef = useRef(false)
   const awaitingDocumentSwapRef = useRef(false)
   const pendingDocumentSwapRef = useRef<{ commit: () => void; rollback: () => void } | null>(null)
-  const skipPdfLoadForBytesRef = useRef<Uint8Array | null>(null)
+  const skipPdfLoadForBytesRef = useRef<DocumentBytes | null>(null)
   const liveStateRef = useRef({ bytes, overlays, formValues, bookmarks, bookmarksDirty, pageRotations, pageIndex, dirty })
   // Document revisions: every change gets a new number (see Snapshot.revision).
   const revisionRef = useRef(0)
@@ -661,7 +664,7 @@ export default function App() {
     let passwordCancelled = false
     setDocumentLoading(true)
     setDocumentError('')
-    loadPdf(bytes, (updatePassword, reason) => {
+    bytes.copy().then((data) => loadPdf(data, (updatePassword, reason) => {
       // Encrypted files are decrypted to a copy when they are opened, so this
       // runs only if that detection missed one. Answering '' again would make
       // pdf.js ask forever: ask the user instead. The file then opens for
@@ -676,7 +679,7 @@ export default function App() {
         setPasswordProtected(true)
         respond(password)
       })
-    }).then(async (nextPdf) => {
+    }, true)).then(async (nextPdf) => {
       candidatePdf = nextPdf
       if (cancelled) {
         void nextPdf.destroy()
@@ -699,6 +702,7 @@ export default function App() {
       pendingDocumentSwapRef.current = null
       pendingSwap?.commit()
       adopted = true
+      bytes.lendTo(nextPdf)
       setPdf(nextPdf)
       if (!pendingSwap) {
         setPageIndex(nextPageIndex)
@@ -746,7 +750,7 @@ export default function App() {
   // React runs this cleanup only after a replacement (or the empty state) has
   // committed, so canvases never render against an already-destroyed proxy.
   useEffect(() => () => {
-    if (pdf) void pdf.destroy()
+    if (pdf) void closePdf(pdf).catch(() => {})
   }, [pdf])
 
   useEffect(() => () => {
@@ -859,7 +863,7 @@ export default function App() {
     setSelectingObjectRegion(false)
   }
 
-  function rollbackDocumentBytes(previousBytes: Uint8Array) {
+  function rollbackDocumentBytes(previousBytes: DocumentBytes) {
     skipPdfLoadForBytesRef.current = previousBytes
     setBytes(previousBytes)
   }
@@ -1070,10 +1074,10 @@ export default function App() {
   // a crash. The copy goes when everything is saved or the changes are given up.
   const journalRef = useRef<RecoveryJournal | null>(null)
   /** The bytes that equal the file on disk: only until the first save, which writes something else. */
-  const fileBytesRef = useRef<Uint8Array | null>(null)
+  const fileBytesRef = useRef<DocumentBytes | null>(null)
   const [recoverable, setRecoverable] = useState<RecoveryEntry[]>([])
   const offeredRecoveryRef = useRef(false)
-  const recoverableDocumentRef = useRef<() => { title: string; base: Uint8Array; baseIsFile: boolean; edits: { overlays: PdfOverlay[]; formValues: Record<string, PdfFormValue>; bookmarks: Bookmark[]; bookmarksDirty: boolean; pageRotations: Record<number, number>; pageIndex: number } } | null>(() => null)
+  const recoverableDocumentRef = useRef<() => { title: string; base: DocumentBytes; baseIsFile: boolean; edits: { overlays: PdfOverlay[]; formValues: Record<string, PdfFormValue>; bookmarks: Bookmark[]; bookmarksDirty: boolean; pageRotations: Record<number, number>; pageIndex: number } } | null>(() => null)
   recoverableDocumentRef.current = () => (bytes && documentFile ? {
     title: documentFile.name,
     base: bytes,
@@ -1216,8 +1220,8 @@ export default function App() {
         unlocked = true
       }
     }
+    const base = new DocumentBytes(fileBytes)
     const file: OpenDocument = {
-      bytes: fileBytes,
       name: payload.name,
       // An unlocked copy must never silently overwrite the protected original.
       path: unlocked ? null : payload.path,
@@ -1250,7 +1254,7 @@ export default function App() {
     setSaveReport(null)
     setBookmarksReadOnly(false)
     startJournal(file, restored)
-    fileBytesRef.current = file.path && !file.converted && !restored ? file.bytes : null
+    fileBytesRef.current = file.path && !file.converted && !restored ? base : null
     reportedPathRef.current = null
     setDocumentFile(file)
     setExportDialogOpen(false)
@@ -1259,7 +1263,7 @@ export default function App() {
     awaitingDocumentSwapRef.current = false
     documentOperationRef.current = false
     setDocumentUpdating(false)
-    setBytes(file.bytes)
+    setBytes(base)
     setPasswordProtected(false)
     setDirty(file.converted || Boolean(restored))
     setPageIndex(0)
@@ -1383,12 +1387,16 @@ export default function App() {
     }
   }
 
-  async function preparedBytes() {
+  async function preparedDocument() {
     const output = await prepareOutput()
     const blocking = blockingProblems(output)
     // Print, export and page drags never hand out a file that silently lacks an edit.
     if (blocking.length) throw new Error(`Some changes cannot be written: ${summarizeProblems(blocking)}`)
-    return output.data
+    return output
+  }
+
+  async function preparedBytes() {
+    return (await preparedDocument()).data
   }
 
   /**
@@ -1410,9 +1418,9 @@ export default function App() {
     state = { ...state, overlays: await settleScanOverlays(state.overlays) }
     const hasRotations = Object.values(state.pageRotations).some((amount) => amount % 360 !== 0)
     if (!state.overlays.length && !Object.keys(state.formValues).length && !hasRotations && !state.bookmarksDirty) {
-      return { data: bytes, warnings: [], failures: [], signatureDetected: false }
+      return { data: await bytes.read(), unchanged: true, warnings: [], failures: [], signatureDetected: false }
     }
-    const report: FlattenReport = await window.simple.flattenOverlays(bytes, state.overlays, state.formValues, {
+    const report: FlattenReport = await window.simple.flattenOverlays(await bytes.read(), state.overlays, state.formValues, {
       ...(hasRotations ? { pageRotations: state.pageRotations } : {}),
       ...(state.bookmarksDirty ? { bookmarks: state.bookmarks } : {}),
       report: true,
@@ -1492,7 +1500,7 @@ export default function App() {
       // Keep the immutable editing base plus the logical overlays in memory.
       // Every later save is regenerated from that base, so a long edit session
       // never feeds already-flattened covers/replacements back into itself.
-      const nextFile: OpenDocument = { ...documentFile, bytes, path: result.path, name: result.name, converted: false, signatureDetected: false, unlocked: false }
+      const nextFile: OpenDocument = { ...documentFile, path: result.path, name: result.name, converted: false, signatureDetected: false, unlocked: false }
       const nextBookmarkKey = bookmarkStorageKey(result.path, pdf?.fingerprints?.[0] || `${result.name}:${output.data.byteLength}`)
       if (bookmarkKey && bookmarkKey !== nextBookmarkKey) localStorage.removeItem(bookmarkKey)
       setBookmarkKey(nextBookmarkKey)
@@ -1562,7 +1570,7 @@ export default function App() {
     let awaitingSwap = false
     setBusy(label)
     try {
-      const result = normalizeBytes(await window.simple.mutatePdf(input ? await input() : bytes, operation))
+      const result = normalizeBytes(await window.simple.mutatePdf(input ? await input() : await bytes.read(), operation))
       pendingDocumentSwapRef.current = {
         commit: () => {
           if (snapshot) addUndoSnapshot(snapshot)
@@ -1573,7 +1581,7 @@ export default function App() {
       }
       awaitingDocumentSwapRef.current = true
       awaitingSwap = true
-      setBytes(result)
+      setBytes(new DocumentBytes(result))
       return true
     } catch (error) {
       showToast(errorMessage(error))
@@ -1786,7 +1794,7 @@ export default function App() {
    * that add or remove fields: a value kept by name would lose its field.
    */
   async function bytesWithFormValues() {
-    const report: FlattenReport = await window.simple.flattenOverlays(bytes!, [], formValues, { report: true })
+    const report: FlattenReport = await window.simple.flattenOverlays(await bytes!.read(), [], formValues, { report: true })
     const blocking = blockingProblems({ warnings: report.warnings || [], failures: report.failures || [] })
     if (blocking.length) throw new Error(`The pages were not changed. Some form values cannot be written first: ${summarizeProblems(blocking)}`)
     return normalizeBytes(report.data)
@@ -1951,7 +1959,7 @@ export default function App() {
     let awaitingSwap = false
     setBusy('Adding pages…')
     try {
-      const result = await window.simple.insertFiles(bytes, insertIndex)
+      const result = await window.simple.insertFiles(await bytes.read(), insertIndex)
       if (!result) return
       pendingDocumentSwapRef.current = {
         commit: () => {
@@ -1976,7 +1984,7 @@ export default function App() {
       }
       awaitingDocumentSwapRef.current = true
       awaitingSwap = true
-      setBytes(normalizeBytes(result.data))
+      setBytes(new DocumentBytes(normalizeBytes(result.data)))
     } catch (error) {
       showToast(errorMessage(error))
     } finally {
@@ -2007,7 +2015,7 @@ export default function App() {
       const inputs = await Promise.all(files.map(async (file) => isConvertibleImage(file)
         ? convertImageToPng(file)
         : { name: file.name, data: await file.arrayBuffer() }))
-      const result = await window.simple.insertDroppedFiles(bytes, insertIndex, inputs)
+      const result = await window.simple.insertDroppedFiles(await bytes.read(), insertIndex, inputs)
       pendingDocumentSwapRef.current = {
         commit: () => {
           if (snapshot) addUndoSnapshot(snapshot)
@@ -2034,7 +2042,7 @@ export default function App() {
       }
       awaitingDocumentSwapRef.current = true
       awaitingSwap = true
-      setBytes(normalizeBytes(result.data))
+      setBytes(new DocumentBytes(normalizeBytes(result.data)))
     } catch (error) {
       showToast(errorMessage(error))
     } finally {
@@ -2064,8 +2072,13 @@ export default function App() {
         setSelectedPages(new Set([index]))
         lastSelectedPage.current = index
       }
-      const output = dragExportBytesRef.current ?? await preparedBytes()
-      dragExportBytesRef.current = output
+      let output = dragExportBytesRef.current
+      if (!output) {
+        const prepared = await preparedDocument()
+        output = prepared.data
+        // Kept for the next drag only when it took work to make.
+        if (!prepared.unchanged) dragExportBytesRef.current = output
+      }
       const suggested = `${withoutExtension(documentFile.name)} - ${indices.length === 1 ? `page ${indices[0] + 1}` : `${indices.length} pages`}.pdf`
       await window.simple.startPageDrag(output, indices, suggested)
     } catch (error) {
@@ -2138,7 +2151,7 @@ export default function App() {
     let exportPdf: PDFDocumentProxy | null = null
     let ownsExportPdf = false
     try {
-      const output = await preparedBytes()
+      const { data: output, unchanged } = await preparedDocument()
       const baseName = withoutExtension(documentFile.name)
       const scopeSuffix = fullDocument
         ? ''
@@ -2156,7 +2169,7 @@ export default function App() {
           suggestedName: `${baseName}${scopeSuffix}.pdf`,
         })
       } else {
-        if (output === bytes) {
+        if (unchanged) {
           exportPdf = pdf
         } else {
           setBusy('Preparing converted pages…')
@@ -2463,7 +2476,6 @@ export default function App() {
     const captured = capturePageMutation()
     const marks = captured.overlays.filter((overlay) => overlay.type === 'redact')
     const pages = new Set(marks.map((mark) => mark.pageIndex))
-    const base = bytes
     await mutate(
       { type: 'redact', areas: marks.map((mark) => ({ pageIndex: mark.pageIndex, rect: mark.type === 'redact' ? mark.rect : null })), drawings },
       'Removing content…',
@@ -2479,6 +2491,7 @@ export default function App() {
         // Edits on these pages and typed form values are written first, so
         // what they put under a mark is removed as well.
         const baked = await settleScanOverlays(captured.overlays.filter((overlay) => overlay.type !== 'redact' && pages.has(overlay.pageIndex)))
+        const base = await bytes.read()
         if (!baked.length && !Object.keys(formValues).length) return base
         const report: FlattenReport = await window.simple.flattenOverlays(base, baked, formValues, { report: true })
         const blocking = blockingProblems({ warnings: report.warnings || [], failures: report.failures || [] })

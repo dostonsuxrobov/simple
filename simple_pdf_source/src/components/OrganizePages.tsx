@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { DragEvent, MouseEvent } from 'react'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import { CopyPlus, FileOutput, FilePlus2, RotateCcw, RotateCw, Split, SquarePlus, Trash2 } from 'lucide-react'
+import { emptyCanvas, holdPage } from '../lib/pageMemory'
 import { isImportableTransferFile, pageIndicesForTransfer } from '../lib/pageTransfer'
 import { cx } from '../lib/utils'
 import { Separator } from './ui'
@@ -36,6 +37,7 @@ function PagePicture({ pdf, index, rotation, visible }: { pdf: PDFDocumentProxy;
     if (!canvas || !visible) return
     let cancelled = false
     let task: { cancel: () => void; promise: Promise<void> } | null = null
+    const release = holdPage(pdf, index)
     void (async () => {
       const page = await pdf.getPage(index + 1)
       const turn = (((page.rotate || 0) + rotation) % 360 + 360) % 360
@@ -51,12 +53,11 @@ function PagePicture({ pdf, index, rotation, visible }: { pdf: PDFDocumentProxy;
       if (!context) return
       task = page.render({ canvasContext: context, viewport })
       await task.promise
-    })().catch(() => { /* cancelled, or a page that cannot be drawn: its number still shows */ })
+    })().catch(() => { /* cancelled, or a page that cannot be drawn: its number still shows */ }).finally(release)
     return () => {
       cancelled = true
       task?.cancel()
-      canvas.width = 1
-      canvas.height = 1
+      emptyCanvas(canvas)
     }
   }, [pdf, index, rotation, visible])
   return <canvas ref={canvasRef} aria-hidden="true" />

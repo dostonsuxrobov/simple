@@ -21,7 +21,7 @@ import type {
 import { layoutText, resolveTextFit } from '../../electron/text-layout.mjs'
 import { textPaintResolver } from '../../electron/text-appearance.mjs'
 import { boundedCanvasSize } from '../../electron/canvas-size.mjs'
-import { getPageTextContent, pdfjs, pdfRectToViewport, viewportRectToPdf } from '../lib/pdf'
+import { drawnOperatorList, getPageTextContent, pdfjs, pdfRectToViewport, viewportRectToPdf } from '../lib/pdf'
 import { detectPageObjects } from '../lib/pageObjects'
 import { classifyPage, isPageCoveringImage, type PageScanState } from '../lib/ocr/pageClassifier'
 import { ocrResultForPage } from '../lib/ocr/ocrCache'
@@ -52,6 +52,7 @@ import {
   selectionClientRectsWithin,
   selectedTextSliceWithinSpan,
 } from '../lib/textSelection'
+import { emptyCanvas, holdPage } from '../lib/pageMemory'
 import { turnedBox } from '../lib/turnedBox'
 import { clamp, cx } from '../lib/utils'
 
@@ -488,7 +489,11 @@ export const PdfPage = memo(function PdfPage({
   selectedComment, onSelectComment, onCommentAction, onCommentGeometry,
   onInk, onRectangle, onRequestOcrOffer, pendingEditAt, onPendingEditAtHandled, onScanEditPrepared,
 }: PdfPageProps) {
-  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const attachCanvas = useCallback((canvas: HTMLCanvasElement | null) => {
+    if (!canvas) emptyCanvas(canvasRef.current)
+    canvasRef.current = canvas
+  }, [])
   const surfaceRef = useRef<HTMLDivElement>(null)
   const textLayerRef = useRef<HTMLDivElement>(null)
   const searchMatchLayerRef = useRef<HTMLDivElement>(null)
@@ -550,6 +555,8 @@ export const PdfPage = memo(function PdfPage({
   const activeSearchKey = activeSearchMatch?.pageIndex === pageIndex
     ? `${activeSearchMatch.query}\u0000${activeSearchMatch.occurrenceIndex}`
     : ''
+
+  useEffect(() => holdPage(pdf, pageIndex), [pdf, pageIndex])
 
   useEffect(() => {
     let active = true
@@ -700,7 +707,7 @@ export const PdfPage = memo(function PdfPage({
     }).finally(() => {
       // Release the staging bitmap after the renderer has finished or canceled.
       // The visible canvas owns the completed copy and stays crisp while zooming.
-      stagingCanvas.width = stagingCanvas.height = 1
+      emptyCanvas(stagingCanvas)
     })
     return () => {
       cancelled = true
@@ -784,7 +791,7 @@ export const PdfPage = memo(function PdfPage({
       const content = await getPageTextContent(currentPage)
       let originalTextPaint: (font: string, text: string) => { color?: number[]; invisible: boolean } = () => ({ invisible: false })
       try {
-        originalTextPaint = textPaintResolver(await currentPage.getOperatorList(), pdfjs.OPS as unknown as Record<string, number>)
+        originalTextPaint = textPaintResolver(await drawnOperatorList(currentPage), pdfjs.OPS as unknown as Record<string, number>)
       } catch {
         // A damaged/unsupported operator stream can still use canvas sampling.
       }
@@ -2378,7 +2385,7 @@ export const PdfPage = memo(function PdfPage({
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
       >
-        <canvas ref={canvasRef} className="page-canvas" />
+        <canvas ref={attachCanvas} className="page-canvas" />
         <div
           ref={textLayerRef}
           className="text-layer"

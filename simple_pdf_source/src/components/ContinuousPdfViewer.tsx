@@ -83,7 +83,6 @@ const MAX_PROTECTED_SELECTION_PAGES = 12
 // page handle) never scrolls a page that is already on screen.
 const QUIET_PAGE_CHANGE_MS = 1500
 const NAVIGATION_SUPPRESS_MS = 700
-const PAGE_RELEASE_MS = 4000
 
 interface PageScopedHandlers {
   slotRef: (element: HTMLElement | null) => void
@@ -968,30 +967,6 @@ export function ContinuousPdfViewer(props: ContinuousPdfViewerProps) {
       window.removeEventListener('keydown', cancelSettle, true)
     }
   }, [currentPage])
-
-  // Pages that have been out of view for a while give back their decoded
-  // pictures and operator lists; they are read again when they come back.
-  const cleanupTimersRef = useRef(new Map<number, number>())
-  useEffect(() => {
-    const timers = cleanupTimersRef.current
-    const release = (index: number) => {
-      timers.delete(index)
-      void pdf.getPage(index + 1).then((page) => {
-        if (!renderedPagesRef.current.has(index)) page.cleanup()
-      }).catch(() => {})
-    }
-    for (const index of mountedPages) {
-      window.clearTimeout(timers.get(index))
-      timers.set(index, 0)
-    }
-    for (const [index, timer] of timers) {
-      if (!timer && !mountedPages.has(index)) timers.set(index, window.setTimeout(release, PAGE_RELEASE_MS, index))
-    }
-  }, [pdf, mountedPages])
-  useEffect(() => () => {
-    for (const timer of cleanupTimersRef.current.values()) window.clearTimeout(timer)
-    cleanupTimersRef.current.clear()
-  }, [pdf])
 
   const pageIndices = useMemo(() => Array.from({ length: pdf.numPages }, (_, index) => index), [pdf])
 
