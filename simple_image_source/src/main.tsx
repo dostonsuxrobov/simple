@@ -78,6 +78,9 @@ import { NEUTRAL_ADJUST, hasLook, isNeutralAdjust, isNeutralQuick, quickSpec, us
 import { MarkupLayer, MarkupOptions, useMarkupSession } from './simple/Markup.tsx'
 import { createImageItem, markupBounds, nextMarkupId, paintableItems, textStyleOf, toShapeSpec, toTextSpec } from './simple/markupModel.ts'
 import { autoEnhance } from './imaging/autoEnhance.ts'
+import { albumIndexOf } from './simple/album.ts'
+import type { WorkTicket } from './simple/workGuard.ts'
+import { createWorkGuard } from './simple/workGuard.ts'
 import { getSimpleIO } from './simple-io/io-client.ts'
 
 type Tool = 'view' | 'crop' | 'brush' | 'eraser' | 'eyedropper' | 'markup'
@@ -240,6 +243,8 @@ function App() {
   const savedRevisionRef = useRef(0)
   const savingRef = useRef(false)
   const workingRef = useRef(false)
+  const workGuardRef = useRef<ReturnType<typeof createWorkGuard> | null>(null)
+  const workGuard = workGuardRef.current ??= createWorkGuard(() => documentIdRef.current)
   const docMetaRef = useRef<DocumentMeta>({ documentId: 0, pristine: true, sourceToken: null, animated: false, hints: NO_ENCODE_HINTS })
   const pastedImagesRef = useRef(new Map<string, HTMLImageElement>())
   const saveGroupRef = useRef<HTMLDivElement>(null)
@@ -355,6 +360,11 @@ function App() {
     workingRef.current = Boolean(value)
     setWorkingState(value)
   }, [])
+
+  /** Another document is about to take over the canvas: the running job must not write into it. */
+  const cancelWork = useCallback(() => {
+    if (workGuard.cancel()) setWorking(null)
+  }, [setWorking, workGuard])
 
   const notify = useCallback((message: string, tone: 'normal' | 'error' = 'normal') => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current)
@@ -487,6 +497,7 @@ function App() {
     const opened = await advanced.importPsdPayload(payload)
     if (!opened || request !== loadRequestRef.current) return
     const { document, issues } = opened
+    cancelWork()
     originalImageRef.current = { blob: new Blob([payload.data as BlobPart], { type: payload.mime }), format: 'psd', printable: false }
     documentIdRef.current += 1
     nextRevisionRef.current = 0
@@ -509,7 +520,7 @@ function App() {
       const loadedDocument = documentIdRef.current
       void window.simpleImage.listSiblings(currentPath).then((paths) => {
         if (loadedDocument !== documentIdRef.current || !paths.length) return
-        const index = paths.findIndex((entry) => entry.toLowerCase() === currentPath.toLowerCase())
+        const index = albumIndexOf(paths, currentPath)
         setAlbum(index >= 0 ? { paths, index } : { paths: [currentPath, ...paths], index: 0 })
       }).catch(() => {})
     }
@@ -524,7 +535,7 @@ function App() {
     window.simpleImage.setTitle(payload.name)
     advanced.enterWithDocument(document, payload.name)
     notify(`${payload.name} opened in Advanced mode.`)
-  }, [advanced.enterWithDocument, advanced.importPsdPayload, notify])
+  }, [advanced.enterWithDocument, advanced.importPsdPayload, cancelWork, notify])
   // #endregion advanced-integration
 
   // ---------------------------------------------------------------------------------------------
@@ -658,28 +669,32 @@ function App() {
     afterResize(canvas)
   }, [afterResize, currentState, markEdited, recordEntry])
 
-  const finishWork = useCallback(<T,>(label: string, work: (progress: (fraction: number) => void) => Promise<T>): Promise<T | null> => {
-    if (workingRef.current) return Promise.resolve(null)
-    const documentId = documentIdRef.current
+  const finishWork = useCallback(<T,>(label: string, work: (progress: (fraction: number) => void, ticket: WorkTicket) => Promise<T>): Promise<T | null> => {
+    const ticket = workingRef.current ? null : workGuard.begin()
+    if (!ticket) return Promise.resolve(null)
     setWorking({ label, progress: 0 })
     let last = 0
     const progress = (fraction: number) => {
       const now = performance.now()
-      if (now - last < 80 && fraction < 1) return
+      if (ticket.signal.aborted || (now - last < 80 && fraction < 1)) return
       last = now
       setWorkingState({ label, progress: clamp(fraction, 0, 1) })
     }
-    return work(progress)
-      .then((value) => (documentId === documentIdRef.current ? value : null))
+    return work(progress, ticket)
+      .then((value) => {
+        ticket.assertCurrent()
+        return value
+      })
       .catch((error: unknown) => {
         if ((error as Error)?.name !== 'AbortError') notify(messageOf(error, `${label} failed.`), 'error')
         return null
       })
-      .finally(() => setWorking(null))
-  }, [notify, setWorking])
+      .finally(() => { if (workGuard.end(ticket)) setWorking(null) })
+  }, [notify, setWorking, workGuard])
 
-  /** Whole-image pixel step: the before image is stored, the new pixels replace the canvas. */
-  const replaceWithResult = useCallback((label: string, before: PixelBuffer, beforeState: HistoryState, result: PixelBuffer, hasAlpha: boolean) => {
+  /** Whole-image pixel step: the before image is stored, the new pixels replace the canvas (of the same document only). */
+  const replaceWithResult = useCallback((ticket: WorkTicket, label: string, before: PixelBuffer, beforeState: HistoryState, result: PixelBuffer, hasAlpha: boolean) => {
+    ticket.assertCurrent()
     const canvas = canvasRef.current
     if (!canvas) return
     const sizeChanged = result.width !== canvas.width || result.height !== canvas.height
@@ -733,7 +748,7 @@ function App() {
       afterResize(canvas)
       return true
     }
-    const applied = await finishWork('Straightening', async (progress) => {
+    const applied = await finishWork('Straightening', async (progress, ticket) => {
       const beforeState = currentState()
       const before = readCanvasPixels(canvas)
       const turned = await getImagingClient().run('rotate', {
@@ -742,10 +757,10 @@ function App() {
         fit: 'expand',
         interpolation: 'bicubic',
         background: { r: 0, g: 0, b: 0, a: 0 },
-      }, { onProgress: progress })
+      }, { onProgress: progress, signal: ticket.signal })
       const rect = toIntegerRect(box, { width: turned.width, height: turned.height })
       const result = cropBuffer(turned, rect)
-      replaceWithResult('Straighten', before, beforeState, result, hasTransparency(result))
+      replaceWithResult(ticket, 'Straighten', before, beforeState, result, hasTransparency(result))
       return true
     })
     if (!applied) return false
@@ -806,7 +821,7 @@ function App() {
   const applyResize = useCallback(async (width: number, height: number, method: ResampleMethod) => {
     const canvas = canvasRef.current
     if (!canvas) return
-    const done = await finishWork('Resizing', async (progress) => {
+    const done = await finishWork('Resizing', async (progress, ticket) => {
       const beforeState = currentState()
       const before = readCanvasPixels(canvas)
       const result = await getImagingClient().run('resample', {
@@ -814,8 +829,8 @@ function App() {
         width,
         height,
         method,
-      }, { onProgress: progress })
-      replaceWithResult('Resize', before, beforeState, result, beforeState.hasAlpha ? hasTransparency(result) : false)
+      }, { onProgress: progress, signal: ticket.signal })
+      replaceWithResult(ticket, 'Resize', before, beforeState, result, beforeState.hasAlpha ? hasTransparency(result) : false)
       return true
     })
     if (done) {
@@ -841,7 +856,7 @@ function App() {
       closeAdjust()
       return true
     }
-    const done = await finishWork('Applying adjustments', async (progress) => {
+    const done = await finishWork('Applying adjustments', async (progress, ticket) => {
       const beforeState = currentState()
       const before = readCanvasPixels(canvas)
       const look = hasLook(pending)
@@ -849,12 +864,12 @@ function App() {
       let result: PixelBuffer = { width: before.width, height: before.height, data: new Uint8ClampedArray(before.data) }
       const client = getImagingClient()
       if (quick) {
-        result = await client.run('adjust', { src: result, specs: [quickSpec(pending.quick)], mask: null, opacity: 1 }, { onProgress: (fraction) => progress(look ? fraction / 2 : fraction) })
+        result = await client.run('adjust', { src: result, specs: [quickSpec(pending.quick)], mask: null, opacity: 1 }, { onProgress: (fraction) => progress(look ? fraction / 2 : fraction), signal: ticket.signal })
       }
       if (look) {
-        result = await client.run('look', { src: result, look: pending.look, intensity: pending.intensity }, { onProgress: (fraction) => progress(quick ? 0.5 + fraction / 2 : fraction) })
+        result = await client.run('look', { src: result, look: pending.look, intensity: pending.intensity }, { onProgress: (fraction) => progress(quick ? 0.5 + fraction / 2 : fraction), signal: ticket.signal })
       }
-      replaceWithResult(look && !quick ? 'Look' : 'Adjust', before, beforeState, result, beforeState.hasAlpha)
+      replaceWithResult(ticket, look && !quick ? 'Look' : 'Adjust', before, beforeState, result, beforeState.hasAlpha)
       return true
     })
     if (done) closeAdjust()
@@ -880,9 +895,12 @@ function App() {
       releasePastedImages()
       return true
     }
+    const documentId = documentIdRef.current
     await Promise.all(items.map((item) => item.kind === 'text'
       ? Promise.resolve(document.fonts?.load(cssFont(textStyleOf(item)), item.text)).catch(() => undefined)
       : Promise.resolve(undefined)))
+    // Another image opened while the fonts loaded: this markup does not belong to it.
+    if (documentId !== documentIdRef.current) return false
     const beforeState = currentState()
     const bounds = markupBounds(items)
     const area = bounds ? clipRect({ x: Math.floor(bounds.x), y: Math.floor(bounds.y), width: Math.ceil(bounds.width) + 2, height: Math.ceil(bounds.height) + 2 }, canvas.width, canvas.height) : null
@@ -1014,6 +1032,7 @@ function App() {
       }
       const canvas = canvasRef.current
       if (!canvas) throw new Error('The image canvas is unavailable.')
+      cancelWork()
       resetSimpleSessions()
       canvas.width = decoded.naturalWidth
       canvas.height = decoded.naturalHeight
@@ -1062,7 +1081,7 @@ function App() {
         const loadedDocument = documentIdRef.current
         void window.simpleImage.listSiblings(currentPath).then((paths) => {
           if (loadedDocument !== documentIdRef.current || !paths.length) return
-          const index = paths.findIndex((entry) => entry.toLowerCase() === currentPath.toLowerCase())
+          const index = albumIndexOf(paths, currentPath)
           setAlbum(index >= 0 ? { paths, index } : { paths: [currentPath, ...paths], index: 0 })
         }).catch(() => {})
       }
@@ -1094,7 +1113,7 @@ function App() {
     } finally {
       URL.revokeObjectURL(url)
     }
-  }, [advanced.discard, context2d, fitImage, notify, openLayeredPayload, resetSimpleSessions])
+  }, [advanced.discard, cancelWork, context2d, fitImage, notify, openLayeredPayload, resetSimpleSessions])
 
   const requestProceed = useCallback((title: string, detail: string, action: () => void | Promise<void>) => {
     if (printDialogOpenRef.current) return
