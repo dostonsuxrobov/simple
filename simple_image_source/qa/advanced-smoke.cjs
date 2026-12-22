@@ -1,7 +1,7 @@
 // qa/advanced-smoke.cjs (WP6): npm run smoke:advanced (after npm run build:web)
 // Drives the production renderer through the Advanced editor the way a user would, in a hidden window with
 // fake IPC (like qa/smoke.cjs: nothing is written outside the work folder, nothing is ever printed):
-//   1. open a PNG, press Advanced: the image is the Background layer, nothing is modified;
+//   1. open a PNG, press Edit layers: the image is the Background layer, nothing is modified;
 //   2. New layer, paint on it, set Multiply (Layers panel);
 //   3. a marquee selection, then a Levels adjustment layer: it takes the selection as its mask; its
 //      settings change in the Properties panel (Levels editor);
@@ -235,8 +235,8 @@ app.whenReady().then(async () => {
     select.dispatchEvent(new Event('change', { bubbles: true }))
     return true
   })()`).then((ok) => { if (!ok) throw new Error(`No select: ${selector}`) })
-  const historyLabels = () => js(`Array.from(document.querySelectorAll('.ae-history-row')).map((row) => row.textContent.trim())`)
-  const historyCurrent = () => js(`document.querySelector('.ae-history-row.is-current')?.textContent.trim() ?? null`)
+  const historyLabels = () => js(`window.__simpleAdvanced.store.history.getState().entries.map((entry) => entry.label)`)
+  const historyCurrent = () => js(`(() => { const history = window.__simpleAdvanced.store.history.getState(); return history.entries[history.cursor].label })()`)
   const layerNames = () => js(`Array.from(document.querySelectorAll('.ae-layer-row .ae-layer-name')).map((row) => row.textContent.trim())`)
   const saveState = () => js(`document.querySelector('.save-state')?.textContent ?? null`)
   const settle = () => js(`window.__simpleAdvanced.compositor.settle().then(() => true)`)
@@ -258,6 +258,11 @@ app.whenReady().then(async () => {
     }
   })()`)
   // Composite colour at a document point (what Save and Export flatten).
+  /** Opens one of the panels below the layers (Properties, History, Color). */
+  const openPanel = async (id) => {
+    await js(`(() => { const tab = document.getElementById('ae-tab-${id}'); if (tab.getAttribute('aria-selected') !== 'true') tab.click(); return true })()`)
+    await waitFor(`document.querySelector('.ae-panel.is-${id}') !== null`, 3000, `the ${id} panel`)
+  }
   const sample = (x, y) => js(`(() => { const c = window.__simpleAdvanced.compositor.sample(${x}, ${y}, 1, 'all'); return [c.r, c.g, c.b, c.a] })()`)
   // What the screen shows at a document point.
   const displayPixel = (x, y) => js(`(() => {
@@ -296,19 +301,23 @@ app.whenReady().then(async () => {
     window.webContents.send('file:open-external', fixturePath)
     await waitFor(`document.querySelector('canvas')?.width === ${W} && document.querySelector('.advanced-button:not(:disabled)') !== null`, 20_000, 'Simple shows the image')
 
-    // 1. Press Advanced.
+    // 1. Press Edit layers.
     await step('enterAdvanced', async () => {
       const original = await simplePixel(160, 100)
       check(near(original, fixtureColor(160, 100), 1), `Simple shows the fixture (${original})`)
       await click('.advanced-button')
       await waitFor(`document.querySelector('.ae-shell .ae-layer-row') !== null && Boolean(document.querySelector('.ae-stage')?.dataset.view) && Boolean(window.__simpleAdvanced)`, 20_000, 'the Advanced editor')
       await settle()
-      const opened = { layers: await layerNames(), history: await historyLabels(), saveState: await saveState(), panels: await js(`Array.from(document.querySelectorAll('.ae-panel h3')).map((h) => h.textContent.trim())`) }
+      const opened = { layers: await layerNames(), history: await historyLabels(), saveState: await saveState(), panels: await js(`Array.from(document.querySelectorAll('.ae-layers-head h3, .ae-tabs button')).map((h) => h.textContent.trim())`) }
       check(JSON.stringify(opened.layers) === JSON.stringify(['Background']), `one Background layer (${opened.layers})`)
       check(opened.saveState === 'Saved', `entering does not modify (${opened.saveState})`)
-      check(JSON.stringify(opened.history) === JSON.stringify(['Advanced editor']), `history base entry (${opened.history})`)
+      check(JSON.stringify(opened.history) === JSON.stringify(['Open']), `history base entry (${opened.history})`)
       check(JSON.stringify(opened.panels) === JSON.stringify(['Layers', 'Properties', 'History', 'Color']), `four panels (${opened.panels})`)
-      check(await js(`document.querySelector('.ae-lock-row') !== null && document.querySelector('.ae-cpanel') !== null && document.querySelector('.ae-history-panel') !== null`), 'the full panels are mounted (not the placeholders)')
+      check(await js(`document.querySelectorAll('.ae-tabs [aria-selected="true"]').length <= 1`), 'at most one panel is open below the layers')
+      for (const [tab, content] of [['properties', '.ae-properties-panel'], ['history', '.ae-history-panel'], ['color', '.ae-cpanel']]) {
+        await openPanel(tab)
+        check(await js(`document.querySelector('.ae-lock-row') !== null && document.querySelector(${JSON.stringify(content)}) !== null`), `the full ${tab} panel is mounted (not the placeholder)`)
+      }
       check(near(await displayPixel(160, 100), fixtureColor(160, 100), 3), 'the display shows the image')
       return opened
     })
@@ -319,12 +328,14 @@ app.whenReady().then(async () => {
       await waitFor(`document.querySelectorAll('.ae-layer-row').length === 2`, 5000, 'the new layer')
       check(JSON.stringify(await layerNames()) === JSON.stringify(['Layer 1', 'Background']), `Layer 1 above the Background (${await layerNames()})`)
       // Foreground colour through the Color panel's hex field.
+      await openPanel('color')
       await typeInto('.ae-cpanel-hex input', 'DC1E1E')
       await waitFor(`window.__simpleAdvanced.editor.getState().foreground.r === 220`, 3000, 'the foreground colour')
       await key({ key: 'b', code: 'KeyB' })
       await waitFor(`document.querySelector('.ae-tool.is-active')?.getAttribute('aria-label') === 'Brush Tool'`, 4000, 'the Brush tool')
+      await openPanel('history')
       await dragOnCanvas([40, 60], [280, 60], 14)
-      await waitFor(`Array.from(document.querySelectorAll('.ae-history-row')).some((row) => row.textContent.includes('Brush Tool'))`, 8000, 'the stroke step')
+      await waitFor(`window.__simpleAdvanced.store.history.getState().entries.some((entry) => entry.label.includes('Brush Tool'))`, 8000, 'the stroke step')
       let state = await docState()
       const painted = state.layers[1]
       check(painted.name === 'Layer 1' && painted.bounds && painted.bounds.width > 200, `the stroke is on Layer 1 (${JSON.stringify(painted.bounds)})`)
@@ -393,7 +404,7 @@ app.whenReady().then(async () => {
       await typeInto('.ae-options-group[aria-label="Free transform"] label:nth-of-type(3) .ae-opt-num', '120')
       await sleep(150)
       await key({ key: 'Enter', code: 'Enter' })
-      await waitFor(`document.querySelector('.ae-options-group[aria-label="Free transform"]') === null && Array.from(document.querySelectorAll('.ae-history-row')).some((row) => row.textContent.includes('Free Transform'))`, 15_000, 'the transform commits')
+      await waitFor(`document.querySelector('.ae-options-group[aria-label="Free transform"]') === null && window.__simpleAdvanced.store.history.getState().entries.some((entry) => entry.label.includes('Free Transform'))`, 15_000, 'the transform commits')
       state = await docState()
       const transformed = state.layers[1]
       check(transformed.bounds && transformed.bounds.width >= 110 && transformed.bounds.width <= 130, `the layer is about 120 px wide after the transform (${JSON.stringify(transformed.bounds)})`)
@@ -402,6 +413,7 @@ app.whenReady().then(async () => {
 
     // 5. Undo / redo, History jump, snapshot.
     await step('historyAndSnapshot', async () => {
+      await openPanel('history')
       const widthOf = async () => (await docState()).layers[1].bounds.width
       const transformedWidth = await widthOf()
       await key({ key: 'z', code: 'KeyZ', ctrlKey: true })
@@ -460,6 +472,7 @@ app.whenReady().then(async () => {
       const picked = await waitFor(`document.querySelector('.ae-toolbox .ae-chip.is-foreground').dataset.color === '#00ff00' && document.querySelector('.ae-toolbox .ae-chip.is-foreground').dataset.color`, 3000, 'the chip shows the colour')
       const recent = await js(`window.__simpleAdvanced.editor.getState().recentColors.map((c) => [c.r, c.g, c.b])`)
       check(recent.length > 0 && recent[0][1] === 255, `the picked colour is first in the recent colours (${JSON.stringify(recent)})`)
+      await openPanel('color')
       const eyeDropper = await js(`Boolean(window.EyeDropper) && document.querySelector('.ae-cpanel-pick') !== null`)
       check(eyeDropper, 'pick from screen (EyeDropper API) is offered in the Color panel')
       return { dragged, picked, eyeDropper }
@@ -478,7 +491,8 @@ app.whenReady().then(async () => {
       // Canvas Size opens with the anchor grid; Escape cancels.
       await key({ key: 'c', code: 'KeyC', ctrlKey: true, altKey: true })
       await waitFor(`document.querySelector('.ae-dframe h2')?.textContent === 'Canvas Size' && document.querySelectorAll('.ae-anchor button').length === 9`, 4000, 'the Canvas Size dialog')
-      await js(`document.querySelector('.ae-dframe').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); true`)
+      check(await js(`document.querySelector('.ae-dframe').contains(document.activeElement) && document.activeElement.tagName === 'INPUT'`), 'the first field of the dialog has the keyboard')
+      await js(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true })); true`)
       await waitFor(`document.querySelector('.ae-dframe') === null`, 3000, 'Escape closes Canvas Size')
       return { size }
     })
@@ -518,12 +532,12 @@ app.whenReady().then(async () => {
       await waitFor(`document.querySelector('.ae-dframe h2')?.textContent === 'Gaussian Blur'`, 4000, 'the Gaussian Blur dialog')
       await waitFor(`(() => { const c = document.querySelector('.ae-filter-preview canvas'); if (!c) return false; const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; for (let i = 3; i < d.length; i += 4) if (d[i]) return true; return false })()`, 8000, 'the 100% preview')
       await typeInto('.ae-dframe .ae-sf .ae-num', '4')
-      await waitFor(`document.querySelector('.ae-dframe') === null && Array.from(document.querySelectorAll('.ae-history-row')).some((row) => row.textContent.includes('Gaussian Blur'))`, 15_000, 'the blur applies')
+      await waitFor(`document.querySelector('.ae-dframe') === null && window.__simpleAdvanced.store.history.getState().entries.some((entry) => entry.label.includes('Gaussian Blur'))`, 15_000, 'the blur applies')
       const label = (await historyLabels()).at(-1)
       const last = await js(`window.__simpleAdvanced.editor.getState().lastFilter`)
       check(last && last.type === 'gaussian-blur' && last.radius === 4, `Last Filter remembers the radius (${JSON.stringify(last)})`)
       await key({ key: 'z', code: 'KeyZ', ctrlKey: true })
-      await waitFor(`!Array.from(document.querySelectorAll('.ae-history-row:not(.is-future)')).some((row) => row.textContent.includes('Gaussian Blur'))`, 4000, 'undo the blur')
+      await waitFor(`!window.__simpleAdvanced.store.history.getState().entries.slice(0, window.__simpleAdvanced.store.history.getState().cursor + 1).some((entry) => entry.label.includes('Gaussian Blur'))`, 4000, 'undo the blur')
       return { label }
     })
 
@@ -533,7 +547,7 @@ app.whenReady().then(async () => {
       await key({ key: 'F6', code: 'F6', shiftKey: true })
       await waitFor(`document.querySelector('.ae-dframe h2')?.textContent === 'Feather Selection'`, 4000, 'the Feather dialog')
       await typeInto('#ae-modify-amount', '5')
-      await waitFor(`document.querySelector('.ae-dframe') === null && Array.from(document.querySelectorAll('.ae-history-row')).some((row) => row.textContent.trim() === 'Feather')`, 10_000, 'Feather applies')
+      await waitFor(`document.querySelector('.ae-dframe') === null && window.__simpleAdvanced.store.history.getState().entries.some((entry) => entry.label === 'Feather')`, 10_000, 'Feather applies')
       await key({ key: 'd', code: 'KeyD', ctrlKey: true })
       await waitFor(`window.__simpleAdvanced.store.getState().selection === null`, 3000, 'Deselect')
       return {}
@@ -689,7 +703,7 @@ app.whenReady().then(async () => {
 
     // 9. Back to Simple with the flatten prompt; Simple holds the composite; Ctrl+Z restores the original.
     await step('flattenToSimple', async () => {
-      await click('.ae-simple', 'the Simple button')
+      await click('.ae-simple', 'the Done button')
       await waitFor(`document.querySelector('.advanced-dialog') !== null`, 5000, 'the flatten prompt')
       await js(`Array.from(document.querySelectorAll('.advanced-dialog button')).find((b) => b.textContent.trim() === 'Flatten').click(); true`)
       await waitFor(`document.querySelector('.advanced-root') === null && document.querySelector('.toolbar').hidden === false`, 15_000, 'back in Simple')

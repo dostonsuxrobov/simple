@@ -319,6 +319,8 @@ export function createHistory(options: HistoryOptions): HistoryController {
     } finally {
       navigating = false
     }
+    // Listeners told by afterNavigate read the new state, not the one kept from before.
+    cached = null
     const revision = entries[cursor].revisionAfter
     options.host.setRevision(revision)
     options.afterNavigate?.(revision)

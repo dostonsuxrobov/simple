@@ -337,6 +337,8 @@ function ShapeProperties({ context, layer, suspended }: { readonly context: Pane
 
 function PixelProperties({ context, layer, suspended }: { readonly context: PanelContext; readonly layer: RasterLayer; readonly suspended: boolean }) {
   const { store } = context
+  // Painting grows a layer without replacing it: measured again when its pixels change.
+  usePixelVersion(store, 500)
   const bounds = layerPixelBounds(layer)
   const background = isBackgroundLayer(layer)
   const positionLocked = background || layer.locks.position
@@ -487,4 +489,4 @@ function PropertiesPanel({ context, suspended }: PanelProps): ReactNode {
   )
 }
 
-export const panel: PanelDefinition = { id: 'properties', title: 'Properties', component: PropertiesPanel, grow: 2.4 }
+export const panel: PanelDefinition = { id: 'properties', title: 'Properties', component: PropertiesPanel }

@@ -65,7 +65,7 @@ export const TOOL_META: Readonly<Record<ToolId, { readonly label: string; readon
   'burn': { label: 'Burn Tool', key: 'R', icon: 'Moon' },
   'gradient': { label: 'Gradient Tool', key: 'G', icon: 'Blend' },
   'paint-bucket': { label: 'Paint Bucket Tool', key: 'G', icon: 'PaintBucket' },
-  'text': { label: 'Horizontal Type Tool', key: 'T', icon: 'Type' },
+  'text': { label: 'Text Tool', key: 'T', icon: 'Type' },
   'shape': { label: 'Shape Tool', key: 'U', icon: 'Shapes' },
   'hand': { label: 'Hand Tool', key: 'H', icon: 'Hand' },
   'zoom': { label: 'Zoom Tool', key: 'Z', icon: 'ZoomIn' },

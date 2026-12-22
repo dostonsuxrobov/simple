@@ -52,14 +52,16 @@ export function DialogFrame({ id, title, width = 360, busy, okLabel = 'OK', okDi
     setPosition(remembered ? fit(remembered.left, remembered.top) : fit((bounds.width - root.offsetWidth) / 2, 52))
   }, [id])
 
+  // Focus once the dialog is placed: until then it is hidden, and a hidden field cannot take the keyboard.
+  const placed = position !== null
   useLayoutEffect(() => {
     const root = rootRef.current
-    if (!root) return
+    if (!root || !placed) return
     const first = Array.from(root.querySelectorAll<HTMLElement>('input:not([type="range"]):not([type="checkbox"]):not([disabled]), select:not([disabled])'))[0]
       ?? root.querySelector<HTMLElement>('.ae-dframe-ok')
     first?.focus({ preventScroll: true })
     if (first instanceof HTMLInputElement) first.select()
-  }, [])
+  }, [placed])
 
   useEffect(() => {
     if (!onReset) return

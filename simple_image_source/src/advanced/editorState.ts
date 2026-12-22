@@ -75,12 +75,12 @@ export const DEFAULT_TOOL_OPTIONS: ToolOptions = freeze({
   gradient: { kind: 'linear', preset: 'foreground-background', reverse: false, dither: true, opacity: 1, blendMode: 'normal' },
   crop: { aspect: 'free', portrait: false, deleteCroppedPixels: true, overlay: 'thirds' },
   text: { ...DEFAULT_TEXT_STYLE, color: { r: 0, g: 0, b: 0 } },
-  shape: { kind: 'rectangle', fill: { r: 64, g: 128, b: 230, a: 255 }, stroke: null, strokeWidth: 4, cornerRadius: 0 },
+  shape: { kind: 'rectangle', fill: { r: 38, g: 38, b: 38, a: 255 }, stroke: null, strokeWidth: 4, cornerRadius: 0 },
   eyedropper: { size: 1, sample: 'all' },
   move: { autoSelect: true, showTransformControls: true, snap: true },
 } as ToolOptions)
 
-export const DEFAULT_PANELS: PanelVisibility = freeze({ layers: true, properties: true, history: true, color: true })
+export const DEFAULT_PANELS: PanelVisibility = freeze({ layers: true, properties: false, history: false, color: false })
 
 export const DEFAULT_FOREGROUND: Rgb8 = freeze({ r: 0, g: 0, b: 0 })
 export const DEFAULT_BACKGROUND: Rgb8 = freeze({ r: 255, g: 255, b: 255 })
@@ -319,8 +319,10 @@ function sanitizeColorList(value: unknown, fallback: readonly Rgb8[], max: numbe
   return out
 }
 
+/** The dock shows Layers and at most one of the other panels; states saved with several open start with none. */
 function sanitizePanels(value: unknown): PanelVisibility {
   const source = record(value)
+  if ([source.properties, source.history, source.color].filter((open) => open === true).length > 1) return { ...DEFAULT_PANELS, layers: bool(source.layers, true) }
   return {
     layers: bool(source.layers, DEFAULT_PANELS.layers),
     properties: bool(source.properties, DEFAULT_PANELS.properties),

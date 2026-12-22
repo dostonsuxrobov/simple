@@ -15,12 +15,11 @@
 //   - Built-in placeholders keep the editor usable until the full panels land: Layers (visibility, blend
 //     mode, opacity, thumbnails, rename, new / mask / adjustment / delete), Properties (document, layer and
 //     adjustment settings), History (click to jump; future states dimmed) and Color (colours, swatches).
-// Panels collapse to an overlay below 1080 px (advanced.css).
+// The dock shows Layers and, below it, one of the other panels at a time (tabs; all closed at first). It turns
+// into an overlay below 1080 px (advanced.css).
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ComponentType, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 import {
-  ChevronDown,
-  ChevronRight,
   Eye,
   EyeOff,
   Layers as LayersIcon,
@@ -118,8 +117,6 @@ export interface PanelDefinition {
   readonly id: PanelId
   readonly title: string
   readonly component: ComponentType<PanelProps>
-  /** Share of the dock height while expanded (default 1). */
-  readonly grow?: number
 }
 
 export interface DialogProps {
@@ -1020,10 +1017,10 @@ function ColorPlaceholder({ context, suspended }: PanelProps) {
 }
 
 const PLACEHOLDERS: Readonly<Record<PanelId, PanelDefinition>> = Object.freeze({
-  layers: { id: 'layers', title: 'Layers', component: LayersPlaceholder, grow: 2 },
-  properties: { id: 'properties', title: 'Properties', component: PropertiesPlaceholder, grow: 1 },
-  history: { id: 'history', title: 'History', component: HistoryPlaceholder, grow: 1 },
-  color: { id: 'color', title: 'Color', component: ColorPlaceholder, grow: 0 },
+  layers: { id: 'layers', title: 'Layers', component: LayersPlaceholder },
+  properties: { id: 'properties', title: 'Properties', component: PropertiesPlaceholder },
+  history: { id: 'history', title: 'History', component: HistoryPlaceholder },
+  color: { id: 'color', title: 'Color', component: ColorPlaceholder },
 })
 
 /** The definition that renders a panel: a registered module, otherwise the built-in placeholder. */
@@ -1035,16 +1032,7 @@ export function panelDefinition(id: PanelId): PanelDefinition {
 // The dock
 // ---------------------------------------------------------------------------------------------
 
-const COLLAPSE_KEY = 'simple-image:advanced-collapsed-panels'
-
-function readCollapsed(): Set<PanelId> {
-  try {
-    const value = JSON.parse(localStorage.getItem(COLLAPSE_KEY) ?? '[]') as unknown
-    return new Set(Array.isArray(value) ? value.filter((id): id is PanelId => PANEL_ORDER.includes(id as PanelId)) : [])
-  } catch {
-    return new Set()
-  }
-}
+const TAB_PANELS = ['properties', 'history', 'color'] as const
 
 export interface PanelHostProps {
   readonly context: PanelContext
@@ -1056,45 +1044,55 @@ export interface PanelHostProps {
 
 export function PanelHost({ context, suspended, overlay, onCloseOverlay }: PanelHostProps): ReactNode {
   const editor = useEditorState(context.editor)
-  const [collapsed, setCollapsed] = useState<Set<PanelId>>(readCollapsed)
   const ref = useInert<HTMLElement>(suspended)
-  const visible = PANEL_ORDER.filter((id) => editor.panels[id])
-  if (!visible.length) return null
+  const active = useDocumentSelector(context.store, (state) => state.layers.find((layer) => layer.id === state.activeLayerId))
+  const adjustmentId = active?.kind === 'adjustment' ? active.id : null
+  // An adjustment layer is its settings: choosing one shows them.
+  useEffect(() => {
+    if (adjustmentId && !context.editor.getState().panels.properties) context.run('view.panel-properties')
+  }, [adjustmentId, context])
+  const tab = TAB_PANELS.find((id) => editor.panels[id]) ?? null
+  if (!editor.panels.layers && !tab) return null
 
-  const toggleCollapsed = (id: PanelId) => {
-    setCollapsed((current) => {
-      const next = new Set(current)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      try {
-        localStorage.setItem(COLLAPSE_KEY, JSON.stringify([...next]))
-      } catch {
-        // A per-viewer convenience only.
-      }
-      return next
-    })
-  }
-
+  const Layers = panelDefinition('layers').component
+  const Open = tab ? panelDefinition(tab).component : null
   return (
     <aside ref={ref} className={`ae-dock ${overlay ? 'is-overlay' : ''}`} aria-label="Panels">
       {overlay && <button type="button" className="ae-dock-close" onClick={onCloseOverlay} aria-label="Close panels">×</button>}
-      {visible.map((id) => {
-        const definition = panelDefinition(id)
-        const Component = definition.component
-        const open = !collapsed.has(id)
-        const grow = definition.grow ?? 1
-        return (
-          <section key={id} className={`ae-panel ${open ? 'is-open' : 'is-collapsed'}`} style={open && grow > 0 ? { flexGrow: grow } : undefined} aria-labelledby={`ae-panel-${id}`}>
-            <h3 id={`ae-panel-${id}`}>
-              <button type="button" aria-expanded={open} onMouseDown={(event) => event.preventDefault()} onClick={() => toggleCollapsed(id)}>
-                {open ? <ChevronDown aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}
-                <span>{definition.title}</span>
-              </button>
-            </h3>
-            {open && <div className="ae-panel-body"><Component context={context} suspended={suspended} /></div>}
-          </section>
-        )
-      })}
+      {editor.panels.layers && <section className="ae-panel is-layers" aria-label="Layers"><Layers context={context} suspended={suspended} /></section>}
+      <div
+        className="ae-tabs"
+        role="tablist"
+        aria-label="More panels"
+        onKeyDown={(event) => {
+          const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0
+          if (!step) return
+          const tabs = [...event.currentTarget.querySelectorAll('button')]
+          tabs[(tabs.indexOf(event.target as HTMLButtonElement) + step + tabs.length) % tabs.length]?.focus()
+          event.preventDefault()
+          event.stopPropagation()
+        }}
+      >
+        {TAB_PANELS.map((id) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            id={`ae-tab-${id}`}
+            aria-selected={id === tab}
+            aria-expanded={id === tab}
+            aria-controls={id === tab ? 'ae-tab-panel' : undefined}
+            title={id === tab ? 'Close' : `Show ${panelDefinition(id).title}`}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => context.run(`view.panel-${id}`)}
+          >{panelDefinition(id).title}</button>
+        ))}
+      </div>
+      {tab && Open && (
+        <section key={tab} id="ae-tab-panel" className={`ae-panel is-${tab}`} role="tabpanel" aria-labelledby={`ae-tab-${tab}`}>
+          <div className="ae-panel-body"><Open context={context} suspended={suspended} /></div>
+        </section>
+      )}
     </aside>
   )
 }

@@ -29,6 +29,7 @@ import {
   EyeOff,
   Grid3x3,
   Lock,
+  LockOpen,
   Move,
   Plus,
   Shapes,
@@ -64,7 +65,17 @@ import { NumberInput, clampNumber, revealInList } from './AdjustmentControls.tsx
 // Helpers
 // ---------------------------------------------------------------------------------------------
 
-const THUMB_CSS = 36
+/** True for an opaque picture over the whole canvas (looked at in nine places). */
+function hidesEverythingBelow(state: DocumentState, layer: Layer): boolean {
+  if (layer.kind !== 'raster' || !layer.visible || layer.opacity < 1 || layer.blendMode !== 'normal' || layer.mask?.enabled) return false
+  return [0, 0.5, 1].every((fx) => [0, 0.5, 1].every((fy) => {
+    const x = Math.round((state.width - 1) * fx) - layer.offsetX
+    const y = Math.round((state.height - 1) * fy) - layer.offsetY
+    return layer.surface.read({ x, y, width: 1, height: 1 }).data[3] === 255
+  }))
+}
+
+const THUMB_CSS = 48
 const MASK_CSS = 30
 const MASK_VIEW_CSS = 168
 
@@ -604,10 +615,19 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
 
   // ----- pictures dropped on the list --------------------------------------------------------
 
+  /** Where pictures dropped here go: never under an opaque picture that fills the canvas, where nobody would see them. */
+  const dropGapAt = (clientY: number): { gap: number; top: number } => {
+    const state = store.getState()
+    const at = gapAt(clientY)
+    if (at.gap < state.layers.length || !state.layers[0] || !hidesEverythingBelow(state, state.layers[0])) return at
+    const rows = listRef.current?.querySelectorAll<HTMLElement>('[data-layer-row]')
+    return { gap: at.gap - 1, top: at.top - (rows?.[rows.length - 1]?.offsetHeight ?? 0) }
+  }
+
   const onListDragOver = (event: ReactDragEvent<HTMLDivElement>) => {
     if (!carriesImages(event.dataTransfer) || suspended) return
     event.preventDefault()
-    const { gap, top } = gapAt(event.clientY)
+    const { gap, top } = dropGapAt(event.clientY)
     setDrop((current) => (current && current.id === null && current.gap === gap && current.top === top ? current : { id: null, gap, top }))
   }
 
@@ -621,7 +641,7 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
     if (!carriesImages(event.dataTransfer) || suspended) return
     event.preventDefault()
     event.stopPropagation()
-    context.dropImages(readTransfer(event.dataTransfer), store.getState().layers.length - gapAt(event.clientY).gap)
+    context.dropImages(readTransfer(event.dataTransfer), store.getState().layers.length - dropGapAt(event.clientY).gap)
   }
 
   const onRowPointerDown = (event: ReactPointerEvent<HTMLDivElement>, layer: Layer) => {
@@ -751,6 +771,55 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
 
   return (
     <div className="ae-layers" onDragEnter={onListDragOver} onDragOver={onListDragOver} onDragLeave={onListDragLeave} onDrop={onListDrop}>
+      <div className="ae-layers-head">
+        <h3>Layers</h3>
+        <div className="ae-lock-row" role="group" aria-label="Lock">
+          <button
+            type="button"
+            className={`ae-lock-toggle ${locks.transparency ? 'is-on' : ''}`}
+            title="Lock transparent pixels (painting keeps transparency)"
+            aria-label="Lock transparent pixels"
+            aria-pressed={locks.transparency}
+            disabled={lockDisabled || backgroundLocks || adjustmentActive}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => active && setLocks(active, { ...active.locks, transparency: !active.locks.transparency })}
+          ><Grid3x3 aria-hidden="true" /></button>
+          <button
+            type="button"
+            className={`ae-lock-toggle ${locks.pixels ? 'is-on' : ''}`}
+            title="Lock image pixels (no painting, filters or adjustments)"
+            aria-label="Lock image pixels"
+            aria-pressed={locks.pixels}
+            disabled={lockDisabled || adjustmentActive}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => active && setLocks(active, { ...active.locks, pixels: !active.locks.pixels })}
+          ><Brush aria-hidden="true" /></button>
+          <button
+            type="button"
+            className={`ae-lock-toggle ${locks.position ? 'is-on' : ''}`}
+            title="Lock position (no moving or transforming)"
+            aria-label="Lock position"
+            aria-pressed={locks.position}
+            disabled={lockDisabled || backgroundLocks}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => active && setLocks(active, { ...active.locks, position: !active.locks.position })}
+          ><Move aria-hidden="true" /></button>
+          <button
+            type="button"
+            className={`ae-lock-toggle ${active && allLocked(active.locks) ? 'is-on' : ''}`}
+            title="Lock all"
+            aria-label="Lock all"
+            aria-pressed={Boolean(active && allLocked(active.locks))}
+            disabled={lockDisabled || backgroundLocks}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => {
+              if (!active) return
+              const on = !allLocked(active.locks)
+              setLocks(active, { pixels: on, position: on, transparency: on })
+            }}
+          ><Lock aria-hidden="true" /></button>
+        </div>
+      </div>
       <div className="ae-layer-props">
         <select
           aria-label="Blend mode"
@@ -770,53 +839,6 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
             : <option key={mode} value={mode}>{blendModeLabel(mode)}</option>)}
         </select>
         <OpacityControl context={context} layer={active} disabled={suspended || background} />
-      </div>
-      <div className="ae-lock-row" role="group" aria-label="Lock">
-        <span>Lock</span>
-        <button
-          type="button"
-          className={`ae-lock-toggle ${locks.transparency ? 'is-on' : ''}`}
-          title="Lock transparent pixels (painting keeps transparency)"
-          aria-label="Lock transparent pixels"
-          aria-pressed={locks.transparency}
-          disabled={lockDisabled || backgroundLocks || adjustmentActive}
-          onMouseDown={(event) => event.preventDefault()}
-          onClick={() => active && setLocks(active, { ...active.locks, transparency: !active.locks.transparency })}
-        ><Grid3x3 aria-hidden="true" /></button>
-        <button
-          type="button"
-          className={`ae-lock-toggle ${locks.pixels ? 'is-on' : ''}`}
-          title="Lock image pixels (no painting, filters or adjustments)"
-          aria-label="Lock image pixels"
-          aria-pressed={locks.pixels}
-          disabled={lockDisabled || adjustmentActive}
-          onMouseDown={(event) => event.preventDefault()}
-          onClick={() => active && setLocks(active, { ...active.locks, pixels: !active.locks.pixels })}
-        ><Brush aria-hidden="true" /></button>
-        <button
-          type="button"
-          className={`ae-lock-toggle ${locks.position ? 'is-on' : ''}`}
-          title="Lock position (no moving or transforming)"
-          aria-label="Lock position"
-          aria-pressed={locks.position}
-          disabled={lockDisabled || backgroundLocks}
-          onMouseDown={(event) => event.preventDefault()}
-          onClick={() => active && setLocks(active, { ...active.locks, position: !active.locks.position })}
-        ><Move aria-hidden="true" /></button>
-        <button
-          type="button"
-          className={`ae-lock-toggle ${active && allLocked(active.locks) ? 'is-on' : ''}`}
-          title="Lock all"
-          aria-label="Lock all"
-          aria-pressed={Boolean(active && allLocked(active.locks))}
-          disabled={lockDisabled || backgroundLocks}
-          onMouseDown={(event) => event.preventDefault()}
-          onClick={() => {
-            if (!active) return
-            const on = !allLocked(active.locks)
-            setLocks(active, { pixels: on, position: on, transparency: on })
-          }}
-        ><Lock aria-hidden="true" /></button>
       </div>
       <div
         ref={listRef}
@@ -965,7 +987,20 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
                     else setLocks(layer, DEFAULT_LOCKS)
                   }}
                 ><Lock aria-hidden="true" /></button>
-              ) : <span />}
+              ) : (
+                <button
+                  type="button"
+                  className="ae-lock-badge is-open"
+                  title="Lock this layer"
+                  aria-label={`Lock ${layer.name}`}
+                  disabled={suspended}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    setLocks(layer, { pixels: true, position: true, transparency: true })
+                  }}
+                ><LockOpen aria-hidden="true" /></button>
+              )}
             </div>
           )
         })}
@@ -1015,4 +1050,4 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
   )
 }
 
-export const panel: PanelDefinition = { id: 'layers', title: 'Layers', component: LayersPanel, grow: 3 }
+export const panel: PanelDefinition = { id: 'layers', title: 'Layers', component: LayersPanel }

@@ -349,7 +349,7 @@ app.whenReady().then(async () => {
           const hint = document.querySelector('.ae-status-hint')?.textContent ?? ''
           if (hint.includes('Working')) busySeen = true
           if (document.querySelector('.ae-dframe-ok')?.textContent.includes('Working')) workingButton = true
-          const labels = Array.from(document.querySelectorAll('.ae-history-row:not(.is-future)')).map((row) => row.textContent.trim())
+          const labels = window.__simpleAdvanced.store.history.getState().entries.slice(0, window.__simpleAdvanced.store.history.getState().cursor + 1).map((entry) => entry.label)
           if (labels.some((label) => label.startsWith('Gaussian Blur')) && !document.querySelector('.ae-dframe')) break
           if (performance.now() - started > 120000) throw new Error('the blur did not finish')
           await new Promise((resolve) => setTimeout(resolve, 15))

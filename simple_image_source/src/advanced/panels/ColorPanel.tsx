@@ -294,4 +294,4 @@ function ColorPanel({ context, suspended }: PanelProps): ReactNode {
   )
 }
 
-export const panel: PanelDefinition = { id: 'color', title: 'Color', component: ColorPanel, grow: 0 }
+export const panel: PanelDefinition = { id: 'color', title: 'Color', component: ColorPanel }

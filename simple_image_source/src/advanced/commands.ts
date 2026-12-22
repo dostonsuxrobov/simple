@@ -1846,15 +1846,18 @@ function togglePanels(ctx: ToolContext): void {
     runtime.hiddenPanels = { ...panels }
     ctx.editor.update({ panels: { layers: false, properties: false, history: false, color: false } })
   } else {
-    const restore = runtime.hiddenPanels ?? { layers: true, properties: true, history: true, color: true }
+    const restore = runtime.hiddenPanels ?? { layers: true, properties: false, history: false, color: false }
     runtime.hiddenPanels = null
     ctx.editor.update({ panels: restore })
   }
 }
 
 function togglePanel(ctx: ToolContext, panel: 'layers' | 'properties' | 'history' | 'color'): void {
-  const panels = ctx.editor.getState().panels
-  ctx.editor.update({ panels: { ...panels, [panel]: !panels[panel] } })
+  const { panels } = ctx.editor.getState()
+  const layers = panel === 'layers' ? !panels.layers : panels.layers
+  // Below the layers one panel is open at a time.
+  const others = panel === 'layers' ? panels : { properties: false, history: false, color: false, [panel]: !panels[panel] }
+  ctx.editor.update({ panels: { ...others, layers } })
 }
 
 function sessionController(ctx: ToolContext): AdvancedToolController | null {

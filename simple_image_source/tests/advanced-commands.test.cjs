@@ -54,7 +54,7 @@ test('editor store: Photoshop defaults and a working store without storage', () 
   assert.equal(state.options.brush.spacing, 0.25, 'Photoshop spacing 25%')
   assert.equal(state.options.wand.tolerance, 32)
   assert.equal(state.options.crop.deleteCroppedPixels, true)
-  assert.deepEqual(state.panels, { layers: true, properties: true, history: true, color: true })
+  assert.deepEqual(state.panels, { layers: true, properties: false, history: false, color: false })
   let calls = 0
   const off = store.subscribe(() => { calls += 1 })
   store.update({ tool: 'brush' })
@@ -787,8 +787,22 @@ test('history, view and session commands', async () => {
   assert.deepEqual(h.editor.getState().panels, { layers: false, properties: false, history: false, color: false })
   await h.run('view.toggle-panels')
   assert.equal(h.editor.getState().panels.layers, true)
+  await h.run('view.panel-history')
+  await h.run('view.panel-color')
+  assert.deepEqual(h.editor.getState().panels, { layers: true, properties: false, history: false, color: true }, 'one panel at a time below the layers')
   await h.run('view.panel-color')
   assert.equal(h.editor.getState().panels.color, false)
+})
+
+test('whoever hears about an undo reads the new history position', () => {
+  const h = makeHarness()
+  h.store.transact('Hide', 'layer', (tx) => tx.updateLayer(h.store.getState().layers[1].id, { visible: false }))
+  h.store.history.getState()
+  const seen = []
+  h.store.subscribe(() => seen.push(h.store.history.getState().cursor))
+  h.store.history.undo()
+  h.store.history.redo()
+  assert.deepEqual(seen, [0, 1])
 })
 
 test('align and distribute move layers in one step; the Background and locked layers stay', async () => {

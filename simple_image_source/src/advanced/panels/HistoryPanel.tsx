@@ -428,4 +428,4 @@ function HistoryPanel({ context, suspended }: PanelProps): ReactNode {
   )
 }
 
-export const panel: PanelDefinition = { id: 'history', title: 'History', component: HistoryPanel, grow: 1 }
+export const panel: PanelDefinition = { id: 'history', title: 'History', component: HistoryPanel }

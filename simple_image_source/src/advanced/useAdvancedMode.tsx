@@ -287,7 +287,7 @@ export function useAdvancedMode(deps: AdvancedModeDeps): AdvancedModeController 
     let cancelled = false
     loadEditor()
       .then((component) => { if (!cancelled) setEditor(() => component) })
-      .catch((error: unknown) => { if (!cancelled) setFailure(messageOf(error, 'The Advanced editor could not be loaded.')) })
+      .catch((error: unknown) => { if (!cancelled) setFailure(messageOf(error, 'The layer editor could not be loaded.')) })
     return () => { cancelled = true }
   }, [Editor, mode])
 
@@ -309,7 +309,7 @@ export function useAdvancedMode(deps: AdvancedModeDeps): AdvancedModeController 
       setEditor(() => component)
       startSession({ kind: 'canvas', canvas: liveCanvas, name: current.name, hasAlpha: current.hasAlpha, ppi: 72 }, false)
     } catch (error) {
-      notify(messageOf(error, 'The Advanced editor could not be opened.'), 'error')
+      notify(messageOf(error, 'The layer editor could not be opened.'), 'error')
     } finally {
       setBusy(false)
     }
@@ -371,12 +371,12 @@ export function useAdvancedMode(deps: AdvancedModeDeps): AdvancedModeController 
       // The Simple canvas still holds the image exactly as Advanced received it.
       if (edited) now.revisions.set(active.entryRevision)
       teardown(true)
-      if (edited) notify('The Advanced editor stopped. Your image is back as it was before Advanced; edits made there were lost.', 'error')
+      if (edited) notify('The layer editor stopped. Your image is back as it was before you edited layers; edits made there were lost.', 'error')
       return
     }
     const composite = active.initial.kind === 'document' ? active.initial.document.composite : null
     if (!composite) {
-      notify('This document cannot be shown in Simple mode. Open another image, or reopen this one.', 'error')
+      notify('This document cannot be shown without its layers. Open another image, or reopen this one.', 'error')
       return
     }
     const canvas = bufferToCanvas(composite)
@@ -389,7 +389,7 @@ export function useAdvancedMode(deps: AdvancedModeDeps): AdvancedModeController 
     now.updateImage({ hasAlpha: pixelsHaveAlpha(composite), saveFormat: 'png', path: null })
     teardown(true)
     notify(edited
-      ? 'The Advanced editor stopped. The document is shown as it was opened; edits made there were lost.'
+      ? 'The layer editor stopped. The document is shown as it was opened; edits made there were lost.'
       : 'Back in Simple with the document as it was opened. Save creates a PNG.', edited ? 'error' : 'normal')
   }, [teardown])
 
@@ -407,7 +407,7 @@ export function useAdvancedMode(deps: AdvancedModeDeps): AdvancedModeController 
       if (current.isFlatEquivalent()) await completeExit(current)
       else setDialog({ kind: 'flatten', layers: current.layerCount(), canSavePsd: psdAvailable(), working: false })
     } catch (error) {
-      notify(messageOf(error, 'Could not return to Simple mode.'), 'error')
+      notify(messageOf(error, 'The layers could not be flattened.'), 'error')
     } finally {
       setBusy(false)
     }
@@ -460,7 +460,7 @@ export function useAdvancedMode(deps: AdvancedModeDeps): AdvancedModeController 
       }
       await completeExit(editor)
     } catch (error) {
-      notify(messageOf(error, 'Could not return to Simple mode.'), 'error')
+      notify(messageOf(error, 'The layers could not be flattened.'), 'error')
       if (dialogRef.current) setDialog({ ...current, working: false })
     }
   }, [completeExit])
@@ -500,7 +500,7 @@ export function useAdvancedMode(deps: AdvancedModeDeps): AdvancedModeController 
 
   const onEditorError = useCallback((error: Error) => {
     setHandle(null)
-    setFailure(messageOf(error, 'The Advanced editor stopped unexpectedly.'))
+    setFailure(messageOf(error, 'The layer editor stopped unexpectedly.'))
   }, [])
 
   // Spring-loaded tools need key releases; the host owns no keyup listener, so forward them.
@@ -554,7 +554,7 @@ export function useAdvancedMode(deps: AdvancedModeDeps): AdvancedModeController 
         }
       }
     }
-    throw new Error('The Advanced editor is still opening. Try again in a moment.')
+    throw new Error('The layer editor is still opening. Try again in a moment.')
   }, [])
 
   const effectiveSaveFormat = useCallback((): SaveFormat => {
@@ -577,7 +577,7 @@ export function useAdvancedMode(deps: AdvancedModeDeps): AdvancedModeController 
 
   const encodePsd = useCallback(async (): Promise<Uint8Array> => {
     const current = modeRef.current === 'advanced' ? handleRef.current : null
-    if (!current) throw new Error('Photoshop documents are saved from the Advanced editor.')
+    if (!current) throw new Error('Photoshop documents are saved while you edit layers.')
     await current.settle()
     return current.encodePsd()
   }, [])
@@ -653,20 +653,20 @@ export function useAdvancedMode(deps: AdvancedModeDeps): AdvancedModeController 
   const suspended = deps.isSuspended() || Boolean(dialog)
 
   const view: ReactNode = mode === 'advanced' && session ? (
-    <section className="advanced-root" data-print-background aria-label="Advanced editor">
+    <section className="advanced-root" data-print-background aria-label="Layer editor">
       {failure ? (
         <div className="advanced-status-panel" role="alert">
           <TriangleAlert />
-          <strong>The Advanced editor stopped</strong>
+          <strong>The layer editor stopped</strong>
           <p>{failure}</p>
-          <button type="button" onClick={() => void requestExitRef.current()}>Back to Simple</button>
+          <button type="button" onClick={() => void requestExitRef.current()}>Back to the picture</button>
         </div>
       ) : Editor ? (
         <EditorBoundary key={session.key} onError={onEditorError}>
           <Editor key={session.key} host={host} initial={session.initial} suspended={suspended} onReady={onReady} />
         </EditorBoundary>
       ) : (
-        <div className="advanced-status-panel" aria-live="polite"><Layers /><strong>Opening the Advanced editor…</strong></div>
+        <div className="advanced-status-panel" aria-live="polite"><Layers /><strong>Opening the layers…</strong></div>
       )}
     </section>
   ) : null
@@ -678,7 +678,7 @@ export function useAdvancedMode(deps: AdvancedModeDeps): AdvancedModeController 
       <div className="modal-backdrop advanced-dialog-backdrop">
         <div className="modal advanced-dialog" role="dialog" aria-modal="true" aria-labelledby="advanced-flatten-title" aria-describedby="advanced-flatten-detail">
           <div className="modal-icon"><Layers /></div>
-          <h2 id="advanced-flatten-title">Flatten to return to Simple?</h2>
+          <h2 id="advanced-flatten-title">Flatten the layers?</h2>
           <p id="advanced-flatten-detail">
             Simple edits one flat image. {layerText} will be merged{dialog.canSavePsd ? '; save a Photoshop copy first to keep them editable.' : ' and cannot be split again.'}
           </p>

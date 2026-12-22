@@ -23,7 +23,6 @@ import {
   AlignLeft,
   AlignRight,
   ArrowLeftRight,
-  ArrowLeftToLine,
   Bandage,
   Blend,
   Bold,
@@ -59,6 +58,7 @@ import {
   X,
   ZoomIn,
   Search,
+  Settings2,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import type { BlendMode, PixelBuffer, Point, Rgb8, Rgba8, SelectionOp } from '../imaging/types.ts'
@@ -291,7 +291,7 @@ function readInitial(initial: AdvancedInitialContent): InitialDocument {
     height: canvas.height,
     ppi: initial.ppi > 0 ? initial.ppi : 72,
     layers: [layer],
-    baseLabel: 'Advanced editor',
+    baseLabel: 'Open',
     issues: [],
     externalBytes: canvas.width * canvas.height * 4,
   }
@@ -1096,6 +1096,48 @@ function CheckOption({ label, title, checked, disabled, onChange }: { readonly l
   )
 }
 
+/** Settings that are rarely changed, behind one button. Placed in window coordinates: the bar itself scrolls. */
+function MoreOptions({ disabled, children }: { readonly disabled?: boolean; readonly children: ReactNode }) {
+  const [place, setPlace] = useState<{ readonly left: number; readonly top: number } | null>(null)
+  const rootRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!place) return
+    const close = (event: PointerEvent) => {
+      if (!(event.target instanceof Node && rootRef.current?.contains(event.target))) setPlace(null)
+    }
+    document.addEventListener('pointerdown', close, true)
+    return () => document.removeEventListener('pointerdown', close, true)
+  }, [place])
+  return (
+    <div
+      ref={rootRef}
+      className="ae-more"
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape' || !place) return
+        event.stopPropagation()
+        setPlace(null)
+        rootRef.current?.querySelector('button')?.focus()
+      }}
+    >
+      <button
+        type="button"
+        className="ae-icon-button"
+        title="More settings"
+        aria-label="More settings"
+        aria-haspopup="dialog"
+        aria-expanded={place !== null}
+        disabled={disabled}
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={(event) => {
+          const box = event.currentTarget.getBoundingClientRect()
+          setPlace((open) => (open ? null : { left: Math.max(8, Math.min(box.left, window.innerWidth - 248)), top: box.bottom + 6 }))
+        }}
+      ><Settings2 aria-hidden="true" /></button>
+      {place && <div className="ae-more-list" role="dialog" aria-label="More settings" style={place}>{children}</div>}
+    </div>
+  )
+}
+
 function SelectOption<T extends string | number>({ label, title, value, options, disabled, onChange }: {
   readonly label?: string
   readonly title?: string
@@ -1184,11 +1226,13 @@ function TransformOptions({ session, suspended }: { readonly session: EditorSess
   )
 }
 
-function BrushOptions({ session, tool, options, disabled }: {
+function BrushOptions({ session, tool, options, disabled, children }: {
   readonly session: EditorSession
   readonly tool: 'brush' | 'eraser' | 'clone'
   readonly options: ToolOptions['brush']
   readonly disabled: boolean
+  /** More of the rare settings (Clone Stamp). */
+  readonly children?: ReactNode
 }) {
   const update = (patch: Partial<ToolOptions['brush']>) => session.editor.updateOptions(tool, patch)
   const done = () => session.surface.focus()
@@ -1198,10 +1242,13 @@ function BrushOptions({ session, tool, options, disabled }: {
       <NumberOption label="Hardness" title="Hardness (Shift+[ and Shift+])" value={options.hardness} min={0} max={1} scale={100} unit="%" disabled={disabled} onChange={(hardness) => update({ hardness })} onDone={done} />
       {tool === 'brush' && <SelectOption title="Blend mode" value={options.blendMode} options={BLEND_OPTIONS} disabled={disabled} onChange={(blendMode) => update({ blendMode })} />}
       <NumberOption label="Opacity" title="Opacity (number keys)" value={options.opacity} min={0} max={1} scale={100} unit="%" disabled={disabled} onChange={(opacity) => update({ opacity })} onDone={done} />
-      <NumberOption label="Flow" title="Flow (Shift+number keys)" value={options.flow} min={0.01} max={1} scale={100} unit="%" disabled={disabled} onChange={(flow) => update({ flow })} onDone={done} />
-      <NumberOption label="Smoothing" value={options.smoothing} min={0} max={1} scale={100} unit="%" disabled={disabled} onChange={(smoothing) => update({ smoothing })} onDone={done} />
-      <CheckOption label="Pen size" title="Pen pressure controls the size" checked={options.pressureSize} disabled={disabled} onChange={(pressureSize) => update({ pressureSize })} />
-      <CheckOption label="Pen opacity" title="Pen pressure controls the flow" checked={options.pressureOpacity} disabled={disabled} onChange={(pressureOpacity) => update({ pressureOpacity })} />
+      <MoreOptions disabled={disabled}>
+        <NumberOption label="Flow" title="Flow (Shift+number keys)" value={options.flow} min={0.01} max={1} scale={100} unit="%" disabled={disabled} onChange={(flow) => update({ flow })} onDone={done} />
+        <NumberOption label="Smoothing" value={options.smoothing} min={0} max={1} scale={100} unit="%" disabled={disabled} onChange={(smoothing) => update({ smoothing })} onDone={done} />
+        <CheckOption label="Pen size" title="Pen pressure controls the size" checked={options.pressureSize} disabled={disabled} onChange={(pressureSize) => update({ pressureSize })} />
+        <CheckOption label="Pen opacity" title="Pen pressure controls the flow" checked={options.pressureOpacity} disabled={disabled} onChange={(pressureOpacity) => update({ pressureOpacity })} />
+        {children}
+      </MoreOptions>
     </>
   )
 }
@@ -1224,11 +1271,10 @@ function ToolOptionsBar({ session, state, suspended }: { readonly session: Edito
       break
     case 'clone-stamp':
       body = (
-        <>
-          <BrushOptions session={session} tool="clone" options={options.clone} disabled={disabled} />
+        <BrushOptions session={session} tool="clone" options={options.clone} disabled={disabled}>
           <CheckOption label="Aligned" checked={options.clone.aligned} disabled={disabled} onChange={(aligned) => session.editor.updateOptions('clone', { aligned })} />
           <SelectOption label="Sample" value={options.clone.sample} options={SAMPLE_OPTIONS} disabled={disabled} onChange={(sample) => session.editor.updateOptions('clone', { sample })} />
-        </>
+        </BrushOptions>
       )
       break
     case 'spot-healing':
@@ -1292,9 +1338,11 @@ function ToolOptionsBar({ session, state, suspended }: { readonly session: Edito
         <>
           <SelectionOpButtons value={options.wand.op} disabled={disabled} onChange={(op) => session.editor.updateOptions('wand', { op })} />
           <NumberOption label="Tolerance" value={options.wand.tolerance} min={0} max={255} disabled={disabled} onChange={(tolerance) => session.editor.updateOptions('wand', { tolerance })} onDone={done} />
-          <CheckOption label="Anti-alias" checked={options.wand.antiAlias} disabled={disabled} onChange={(antiAlias) => session.editor.updateOptions('wand', { antiAlias })} />
-          {tool === 'magic-wand' && <CheckOption label="Contiguous" checked={options.wand.contiguous} disabled={disabled} onChange={(contiguous) => session.editor.updateOptions('wand', { contiguous })} />}
-          <SelectOption label="Sample" value={options.wand.sample} options={SAMPLE_OPTIONS} disabled={disabled} onChange={(sample) => session.editor.updateOptions('wand', { sample })} />
+          <MoreOptions disabled={disabled}>
+            <CheckOption label="Anti-alias" checked={options.wand.antiAlias} disabled={disabled} onChange={(antiAlias) => session.editor.updateOptions('wand', { antiAlias })} />
+            {tool === 'magic-wand' && <CheckOption label="Contiguous" checked={options.wand.contiguous} disabled={disabled} onChange={(contiguous) => session.editor.updateOptions('wand', { contiguous })} />}
+            <SelectOption label="Sample" value={options.wand.sample} options={SAMPLE_OPTIONS} disabled={disabled} onChange={(sample) => session.editor.updateOptions('wand', { sample })} />
+          </MoreOptions>
         </>
       )
       break
@@ -1304,8 +1352,10 @@ function ToolOptionsBar({ session, state, suspended }: { readonly session: Edito
         <>
           <SelectOption label="Ratio" value={options.crop.aspect} options={[['free', 'Free'], ['original', 'Original'], ['1:1', '1 : 1'], ['4:3', '4 : 3'], ['3:2', '3 : 2'], ['16:9', '16 : 9'], ['5:4', '5 : 4'], ['7:5', '7 : 5']]} disabled={disabled} onChange={(aspect) => session.editor.updateOptions('crop', { aspect })} />
           <button type="button" className="ae-opt-button" title="Swap width and height" aria-pressed={options.crop.portrait} disabled={disabled || options.crop.aspect === 'free'} onMouseDown={(event) => event.preventDefault()} onClick={() => session.editor.updateOptions('crop', { portrait: !options.crop.portrait })}><ArrowLeftRight aria-hidden="true" /></button>
-          <SelectOption label="Overlay" value={options.crop.overlay} options={[['thirds', 'Rule of Thirds'], ['grid', 'Grid'], ['none', 'None']]} disabled={disabled} onChange={(overlay) => session.editor.updateOptions('crop', { overlay })} />
-          <CheckOption label="Delete Cropped Pixels" checked={options.crop.deleteCroppedPixels} disabled={disabled} onChange={(deleteCroppedPixels) => session.editor.updateOptions('crop', { deleteCroppedPixels })} />
+          <MoreOptions disabled={disabled}>
+            <SelectOption label="Overlay" value={options.crop.overlay} options={[['thirds', 'Rule of Thirds'], ['grid', 'Grid'], ['none', 'None']]} disabled={disabled} onChange={(overlay) => session.editor.updateOptions('crop', { overlay })} />
+            <CheckOption label="Delete Cropped Pixels" checked={options.crop.deleteCroppedPixels} disabled={disabled} onChange={(deleteCroppedPixels) => session.editor.updateOptions('crop', { deleteCroppedPixels })} />
+          </MoreOptions>
           {sessionOpen && (
             <>
               <button type="button" className="ae-opt-button" title="Cancel crop (Esc)" aria-label="Cancel crop" disabled={disabled} onMouseDown={(event) => event.preventDefault()} onClick={() => session.run('session.cancel')}><X aria-hidden="true" /></button>
@@ -1329,10 +1379,12 @@ function ToolOptionsBar({ session, state, suspended }: { readonly session: Edito
         <>
           <SelectOption label="Gradient" value={options.gradient.preset} options={[['foreground-background', 'Foreground to Background'], ['foreground-transparent', 'Foreground to Transparent'], ['black-white', 'Black, White']]} disabled={disabled} onChange={(preset) => session.editor.updateOptions('gradient', { preset })} />
           <SelectOption label="Type" value={options.gradient.kind} options={[['linear', 'Linear'], ['radial', 'Radial'], ['angle', 'Angle'], ['reflected', 'Reflected'], ['diamond', 'Diamond']]} disabled={disabled} onChange={(kind) => session.editor.updateOptions('gradient', { kind })} />
-          <SelectOption title="Blend mode" value={options.gradient.blendMode} options={BLEND_OPTIONS} disabled={disabled} onChange={(blendMode) => session.editor.updateOptions('gradient', { blendMode })} />
           <NumberOption label="Opacity" value={options.gradient.opacity} min={0} max={1} scale={100} unit="%" disabled={disabled} onChange={(opacity) => session.editor.updateOptions('gradient', { opacity })} onDone={done} />
           <CheckOption label="Reverse" checked={options.gradient.reverse} disabled={disabled} onChange={(reverse) => session.editor.updateOptions('gradient', { reverse })} />
-          <CheckOption label="Dither" checked={options.gradient.dither} disabled={disabled} onChange={(dither) => session.editor.updateOptions('gradient', { dither })} />
+          <MoreOptions disabled={disabled}>
+            <SelectOption label="Mode" title="Blend mode" value={options.gradient.blendMode} options={BLEND_OPTIONS} disabled={disabled} onChange={(blendMode) => session.editor.updateOptions('gradient', { blendMode })} />
+            <CheckOption label="Dither" checked={options.gradient.dither} disabled={disabled} onChange={(dither) => session.editor.updateOptions('gradient', { dither })} />
+          </MoreOptions>
         </>
       )
       break
@@ -1342,9 +1394,11 @@ function ToolOptionsBar({ session, state, suspended }: { readonly session: Edito
           <SelectOption title="Blend mode" value={options.bucket.blendMode} options={BLEND_OPTIONS} disabled={disabled} onChange={(blendMode) => session.editor.updateOptions('bucket', { blendMode })} />
           <NumberOption label="Opacity" value={options.bucket.opacity} min={0} max={1} scale={100} unit="%" disabled={disabled} onChange={(opacity) => session.editor.updateOptions('bucket', { opacity })} onDone={done} />
           <NumberOption label="Tolerance" value={options.bucket.tolerance} min={0} max={255} disabled={disabled} onChange={(tolerance) => session.editor.updateOptions('bucket', { tolerance })} onDone={done} />
-          <CheckOption label="Anti-alias" checked={options.bucket.antiAlias} disabled={disabled} onChange={(antiAlias) => session.editor.updateOptions('bucket', { antiAlias })} />
-          <CheckOption label="Contiguous" checked={options.bucket.contiguous} disabled={disabled} onChange={(contiguous) => session.editor.updateOptions('bucket', { contiguous })} />
-          <SelectOption label="Sample" value={options.bucket.sample} options={SAMPLE_OPTIONS} disabled={disabled} onChange={(sample) => session.editor.updateOptions('bucket', { sample })} />
+          <MoreOptions disabled={disabled}>
+            <CheckOption label="Anti-alias" checked={options.bucket.antiAlias} disabled={disabled} onChange={(antiAlias) => session.editor.updateOptions('bucket', { antiAlias })} />
+            <CheckOption label="Contiguous" checked={options.bucket.contiguous} disabled={disabled} onChange={(contiguous) => session.editor.updateOptions('bucket', { contiguous })} />
+            <SelectOption label="Sample" value={options.bucket.sample} options={SAMPLE_OPTIONS} disabled={disabled} onChange={(sample) => session.editor.updateOptions('bucket', { sample })} />
+          </MoreOptions>
         </>
       )
       break
@@ -1392,8 +1446,8 @@ function ToolOptionsBar({ session, state, suspended }: { readonly session: Edito
       body = (
         <>
           <CheckOption label="Auto-Select" title="Click selects the topmost layer under the pointer (Ctrl-click does it once)" checked={options.move.autoSelect} disabled={disabled} onChange={(autoSelect) => session.editor.updateOptions('move', { autoSelect })} />
-          <CheckOption label="Show Transform Controls" checked={options.move.showTransformControls} disabled={disabled} onChange={(showTransformControls) => session.editor.updateOptions('move', { showTransformControls })} />
-          <CheckOption label="Snap" checked={options.move.snap} disabled={disabled} onChange={(snap) => session.editor.updateOptions('move', { snap })} />
+          <CheckOption label="Handles" title="Show handles for resizing and turning the active layer" checked={options.move.showTransformControls} disabled={disabled} onChange={(showTransformControls) => session.editor.updateOptions('move', { showTransformControls })} />
+          <CheckOption label="Snap" title="Snap to the canvas, other layers and guides (hold Ctrl to move freely)" checked={options.move.snap} disabled={disabled} onChange={(snap) => session.editor.updateOptions('move', { snap })} />
         </>
       )
       break
@@ -1500,9 +1554,10 @@ function EditorShell({ session, host, suspended }: { readonly session: EditorSes
     if (!carriesImages(event.dataTransfer)) return
     event.preventDefault()
     event.stopPropagation()
-    event.dataTransfer.dropEffect = suspended ? 'none' : 'copy'
+    const refused = suspended || session.dialogs.current() !== null
+    event.dataTransfer.dropEffect = refused ? 'none' : 'copy'
     const overLayers = event.target instanceof Element && event.target.closest('.ae-layers') !== null
-    if (dropping === (suspended || overLayers)) setDropping(!suspended && !overLayers)
+    if (dropping === (refused || overLayers)) setDropping(!refused && !overLayers)
   }
   const onDragLeave = (event: ReactDragEvent<HTMLDivElement>) => {
     if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return
@@ -1513,7 +1568,7 @@ function EditorShell({ session, host, suspended }: { readonly session: EditorSes
     if (!carriesImages(event.dataTransfer)) return
     event.preventDefault()
     event.stopPropagation()
-    if (!suspended) void session.handle.dropImages(readTransfer(event.dataTransfer), { x: event.clientX, y: event.clientY })
+    if (!suspended && !session.dialogs.current()) void session.handle.dropImages(readTransfer(event.dataTransfer), { x: event.clientX, y: event.clientY })
   }
 
   return (
@@ -1548,8 +1603,8 @@ function EditorShell({ session, host, suspended }: { readonly session: EditorSes
         <button type="button" className="ae-export" title="Export As: PNG, JPEG, WebP, PDF or PSD (Alt+Shift+Ctrl+W)" disabled={suspended} onMouseDown={(event) => event.preventDefault()} onClick={() => host.openExportMenu()}>
           <span>Export</span>
         </button>
-        <button type="button" className="ae-simple" title="Back to Simple mode (layers are flattened; you are asked first when that would lose anything)" disabled={suspended} onMouseDown={(event) => event.preventDefault()} onClick={() => host.requestExit()}>
-          <ArrowLeftToLine aria-hidden="true" /><span>Simple</span>
+        <button type="button" className="ae-simple" title="Back to the picture (layers are flattened; you are asked first when that would lose anything)" disabled={suspended} onMouseDown={(event) => event.preventDefault()} onClick={() => host.requestExit()}>
+          <Check aria-hidden="true" /><span>Done</span>
         </button>
       </header>
       <Toolbox session={session} state={state} suspended={suspended} />
@@ -1602,7 +1657,7 @@ export function AdvancedEditor({ host, initial, suspended, onReady }: AdvancedEd
         setSession(created)
       } catch (failure) {
         console.error(failure)
-        setError(messageOf(failure, 'The image could not be opened in the Advanced editor.'))
+        setError(messageOf(failure, 'The image could not be opened for editing layers.'))
       }
     }, 0)
     return () => {
@@ -1624,7 +1679,7 @@ export function AdvancedEditor({ host, initial, suspended, onReady }: AdvancedEd
           <TriangleAlert aria-hidden="true" />
           <strong>The image could not be opened here</strong>
           <span>{error}</span>
-          <button type="button" onClick={() => host.requestExit()}>Back to Simple</button>
+          <button type="button" onClick={() => host.requestExit()}>Back to the picture</button>
         </div>
       </div>
     )

@@ -402,7 +402,7 @@ export function MenuBar({ menus = MENUS, run, isEnabled, label, shortcut, isChec
   )
 
   return (
-    <div ref={barRef} className="ae-menubar" role="menubar" aria-label="Advanced editor menus" onKeyDown={onKeyDown}>
+    <div ref={barRef} className="ae-menubar" role="menubar" aria-label="Editor menus" onKeyDown={onKeyDown}>
       {menus.map((menu, index) => (
         <div key={menu.id} className="ae-menubar-entry">
           <button
