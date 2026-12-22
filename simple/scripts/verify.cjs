@@ -104,7 +104,7 @@ const ACCEPTED_BY_MODE = Object.freeze({
   video: new Set(require(path.join(WORKSPACE, SOURCE_BY_MODE.video, 'electron', 'routing.cjs')).SUPPORTED_EXTENSIONS),
   docs: new Set(require(path.join(WORKSPACE, SOURCE_BY_MODE.docs, 'electron', 'document-files.cjs')).SUPPORTED_EXTENSIONS),
   pdf: sourceExtensionSet(path.join(SOURCE_BY_MODE.pdf, 'electron', 'main.cjs')),
-  calc: sourceExtensionSet(path.join(SOURCE_BY_MODE.calc, 'electron', 'workbooks.cjs')),
+  calc: new Set(require(path.join(WORKSPACE, SOURCE_BY_MODE.calc, 'electron', 'workbook-formats.cjs')).SUPPORTED_EXTENSIONS),
 })
 assert.deepEqual(Object.keys(ACCEPTED_BY_MODE).sort(), [...MODES].sort())
 const WORKSPACE_NAMES = Object.freeze({ docs: 'Docs', calc: 'Calc', pdf: 'PDF', image: 'Image', video: 'Video' })
