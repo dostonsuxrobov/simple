@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const fs = require('node:fs')
 const path = require('node:path')
 const test = require('node:test')
 const esbuild = require('esbuild')
@@ -57,4 +58,10 @@ test('WebVTT is passed on and text without timings is refused', () => {
   assert.equal(toWebVtt(vtt), vtt)
   assert.throws(() => toWebVtt('just some notes'), /no timed lines/)
   assert.throws(() => toWebVtt('WEBVTT'), /no timed lines/)
+})
+
+test('nothing over the video blurs or animates without end', () => {
+  // A blur behind the controls cost most of a CPU core while playing.
+  const styles = fs.readFileSync(path.join(__dirname, '..', 'src', 'styles.css'), 'utf8')
+  assert.doesNotMatch(styles, /backdrop-filter|\binfinite\b/)
 })

@@ -166,6 +166,7 @@ function App() {
     savePosition()
     playingPath.current = payload.path
     frameRef.current = null
+    playWhenLoaded.current = false
     setSubtitles(null)
     setAdjacent(null)
     showToast(null)
