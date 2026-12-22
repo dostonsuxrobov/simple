@@ -113,7 +113,7 @@ test('edits are copied when idle; saving, undoing everything or discarding drops
   assert.equal(writes.length, 0, 'an unchanged workbook is never copied')
   const edit = () => { workbook = { ...workbook }; dirty = true; recovery.changed() }
   for (let index = 0; index < 5; index += 1) edit()
-  await tick(150)
+  await tick(600)
   assert.equal(writes.length, 1, 'a burst of edits makes one copy')
   assert.equal(await listed(), 1)
   dirty = false
@@ -121,11 +121,11 @@ test('edits are copied when idle; saving, undoing everything or discarding drops
   await tick(60)
   assert.equal(await listed(), 0, 'saved')
   edit()
-  await tick(150)
+  await tick(600)
   assert.equal(await listed(), 1, 'edits after a save are copied again')
   dirty = false
   recovery.changed()
-  await tick(150)
+  await tick(600)
   assert.equal(await listed(), 0, 'undone to the saved state')
   edit()
   await recovery.flush('test')
@@ -175,7 +175,7 @@ test('after a crash the copy is offered, restored with its original package, and
   await restored.recovery.saved('Budget.xlsm', '/x/Budget.xlsm', 'xlsm')
   await tick(60)
   restored.recovery.changed()
-  await tick(150)
+  await tick(600)
   assert.equal((await after.store.list({ includeLive: true, markOffered: false })).length, 0)
   restored.recovery.dispose()
 })

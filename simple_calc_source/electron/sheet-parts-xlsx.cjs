@@ -14,6 +14,7 @@ const WorksheetXform = require('exceljs/lib/xlsx/xform/sheet/worksheet-xform')
 const CellXform = require('exceljs/lib/xlsx/xform/sheet/cell-xform')
 const RowBreaksXform = require('exceljs/lib/xlsx/xform/sheet/row-breaks-xform')
 const TextXform = require('exceljs/lib/xlsx/xform/strings/text-xform')
+const DefinedNames = require('exceljs/lib/doc/defined-names')
 const Enums = require('exceljs/lib/doc/enums')
 const { parseXml, workbookSheetParts, readRelationships, relsPathFor, renderRelationships } = require('./chart-xlsx.cjs')
 const { normalizeValidationKey } = require('./validation-xlsx.cjs')
@@ -26,6 +27,7 @@ const NUMBER = /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/
 const DAY = 86_400_000
 
 let patched = false
+const namesModel = Object.getOwnPropertyDescriptor(DefinedNames.prototype, 'model')
 
 /** The 1900-based serial of an ISO date, time or both; null for anything else. */
 function serialFromIso(text) {
@@ -41,6 +43,15 @@ function serialFromIso(text) {
 function installSheetPartPatches() {
   if (patched) return
   patched = true
+
+  // ExcelJS keeps a cell object for every cell a name covers and takes a formula such as
+  // SUM('2024'!$A$1:$A$12) for a huge range: out of memory on open and on save. The names
+  // themselves are read and written by workbooks.cjs, so here they stay a plain list.
+  Object.defineProperty(DefinedNames.prototype, 'model', {
+    configurable: true,
+    get() { return [...(this.listed || []), ...namesModel.get.call(this)] },
+    set(value) { this.matrixMap = {}; this.listed = Array.isArray(value) ? value : [] },
+  })
 
   const parseClose = CellXform.prototype.parseClose
   CellXform.prototype.parseClose = function parseCellClose(name) {

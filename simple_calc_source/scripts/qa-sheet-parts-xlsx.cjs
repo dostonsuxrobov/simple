@@ -70,7 +70,26 @@ function check(workbook, label) {
   assert.deepEqual(sheet.tables[0].columns.map((column) => column.name), ['N', 'V', 'W'], `${label}: columns after a calculated one`)
 }
 
+// Names that cover many cells, or a formula over a sheet called 2024, used to end in out of memory.
+async function largeNames() {
+  const book = new ExcelJS.Workbook()
+  book.addWorksheet('2024').getCell('A1').value = 1
+  book.definedNames.add("'2024'!$A$1", 'One')
+  const zip = await JSZip.loadAsync(await book.xlsx.writeBuffer())
+  const names = { Fx: "SUM('2024'!$A$1:$A$12)", Big: "'2024'!$A$1:$XFD$1048576", Gone: "'2024'!#REF!" }
+  await rewrite(zip, 'xl/workbook.xml', (xml) => xml.replace('<definedNames>', `<definedNames>${Object.entries(names).map(([name, ref]) => `<definedName name="${name}">${ref}</definedName>`).join('')}<definedName name="_xlnm.Print_Area" localSheetId="0">'2024'!#REF!</definedName>`))
+  let bytes = await zip.generateAsync({ type: 'nodebuffer' })
+  for (let round = 0; round < 2; round += 1) {
+    const { payload, mergeBase } = await importWorkbookBytes('names.xlsx', bytes)
+    assert.equal(payload.workbook.metadata.importedWith, 'exceljs')
+    for (const [name, ref] of Object.entries(names)) assert.equal(payload.workbook.definedNames.find((item) => item.name === name)?.ref, ref)
+    assert.ok(payload.workbook.definedNames.some((item) => item.name === 'One'))
+    bytes = await serializeWorkbook(payload.workbook, 'xlsx', { baseBytes: mergeBase, sourceFormat: 'xlsx' })
+  }
+}
+
 async function main() {
+  await largeNames()
   const source = await fixture()
   const opened = await importWorkbookBytes('parts.xlsx', source)
   assert.equal(opened.payload.workbook.metadata.importedWith, 'exceljs', 'opened by the full reader')
