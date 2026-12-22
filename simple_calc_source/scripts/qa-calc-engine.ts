@@ -416,4 +416,27 @@ assert.ok(incremental < 400, `incremental recalculation took ${incremental} ms`)
   assert.equal(late.withResults().sheets[0].cells.A1.result, 9)
 }
 
+{
+  // An array formula that reads a blocked array whose spill area it stands in keeps its own spill
+  // and follows later edits.
+  let shared = workbook(sheet('s1', 'Shared', { B1: v(1), B2: v(2), A5: v(3), A7: f('SORT(B1:B6)'), A9: f('SORT(A5:A8)') }))
+  const live = new CalculationEngine(shared)
+  assert.equal(live.getValue('s1', 'A7'), '#SPILL!')
+  assert.deepEqual(live.spillRange('s1', 'A9'), { top: 8, left: 0, bottom: 11, right: 0 })
+  shared = produce(shared, (draft) => { draft.sheets[0].cells.A5 = v(8) })
+  live.update(shared)
+  assert.equal(live.getValue('s1', 'A9'), 8, 'the array still follows its precedents')
+}
+{
+  // An array that depends on its own spilled cells is a circular reference, and recovers.
+  let loop = workbook(sheet('s1', 'Loop', { A2: f('C4:C6'), C4: f('A3'), C5: v(1), C6: v(2) }))
+  const live = new CalculationEngine(loop)
+  assert.equal(live.getValue('s1', 'A2'), '#CIRC!')
+  assert.ok(live.circularReferences().some((cell) => cell.address === 'A2'))
+  loop = produce(loop, (draft) => { draft.sheets[0].cells.C4 = v(7) })
+  live.update(loop)
+  assert.deepEqual(['A2', 'A3', 'A4'].map((address) => live.getValue('s1', address)), [7, 1, 2])
+  assert.equal(live.circularReferences().length, 0)
+}
+
 console.log('Calculation engine QA passed: incremental recalculation, spills, saved arrays, tables, visibility, scaling, validation candidates, legacy formulas, calculation options, and circular references.')

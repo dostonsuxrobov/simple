@@ -99,6 +99,8 @@ interface Rect {
   left: number
   bottom: number
   right: number
+  /** Only calculated values changed here: what is stored, and so what blocks a spill, did not. */
+  recalculated?: boolean
 }
 
 interface SpillInfo {
@@ -266,6 +268,8 @@ export class CalculationEngine {
   private visibilityKeys = new Set<Key>()
   private spills = new Map<Key, SpillInfo>()
   private spillAttempts = new Map<Key, Rect>()
+  /** How often an array's own spilled cells made it calculate again since the last change. */
+  private respills = new Map<Key, number>()
   private spillCover = new Map<Key, Key>()
   private candidates = new Map<string, Set<string>>()
   private spillReady = new Set<string>()
@@ -352,6 +356,7 @@ export class CalculationEngine {
     this.visibilityKeys.clear()
     this.spills.clear()
     this.spillAttempts.clear()
+    this.respills.clear()
     this.spillCover.clear()
     this.candidates.clear()
     this.spillReady.clear()
@@ -377,6 +382,7 @@ export class CalculationEngine {
     if (next === previous) return
     this.workbook = next
     this.revision += 1
+    this.respills.clear()
 
     const structural = previous.sheets.length !== next.sheets.length ||
       previous.sheets.some((sheet, index) => sheet.id !== next.sheets[index].id || sheet.name !== next.sheets[index].name) ||
@@ -457,6 +463,7 @@ export class CalculationEngine {
   }
 
   private applyPending(extraRects: Rect[]) {
+    this.respills.clear()
     if (this.pendingAll) {
       this.resetAll()
       return
@@ -536,7 +543,7 @@ export class CalculationEngine {
       }
     }
     if (before?.formula || after?.formula || this.values.has(key)) {
-      this.invalidateFormula(key, changedRects)
+      this.invalidateFormula(key, changedRects, true)
     } else {
       changedRects.push({ sheetId: sheet.id, top: coord.row, left: coord.col, bottom: coord.row, right: coord.col })
     }
@@ -699,7 +706,7 @@ export class CalculationEngine {
     changedRects?.push({ sheetId, top: spill.top, left: spill.left, bottom: spill.bottom, right: spill.right })
   }
 
-  private invalidateFormula(key: Key, changedRects: Rect[]) {
+  private invalidateFormula(key: Key, changedRects: Rect[], contentChanged = false) {
     this.values.delete(key)
     this.stale.delete(key)
     this.removeDependencies(key)
@@ -715,7 +722,7 @@ export class CalculationEngine {
     const address = key.slice(separator + 1)
     const coord = parseCellAddress(address)
     if (coord) this.rewindSpillScan(sheetId, address, coord)
-    if (coord) changedRects.push({ sheetId, top: coord.row, left: coord.col, bottom: coord.row, right: coord.col })
+    if (coord) changedRects.push({ sheetId, top: coord.row, left: coord.col, bottom: coord.row, right: coord.col, recalculated: !contentChanged })
   }
 
   /** Invalidate every formula that depends on the changed rectangles, transitively. */
@@ -729,7 +736,7 @@ export class CalculationEngine {
       }
       const rect = queue.pop()!
       // An anchor whose spill area now contains a value (or lost one) must re-check blocking.
-      for (const [anchor, attempt] of this.spillAttempts) {
+      if (!rect.recalculated) for (const [anchor, attempt] of this.spillAttempts) {
         if (!rectsIntersect(attempt, rect)) continue
         const anchorCoord = parseCellAddress(anchor.slice(anchor.indexOf('!') + 1))
         if (anchorCoord && anchorCoord.row === rect.top && anchorCoord.col === rect.left && rect.top === rect.bottom && rect.left === rect.right) continue
@@ -1140,7 +1147,23 @@ export class CalculationEngine {
         }
         // Formulas that read these cells before the array spilled here saw blanks.
         for (const reader of this.stack) if (reader.rects.some((rect) => rectsIntersect(rect, region))) reader.restart = true
-        this.propagate([region])
+        this.propagate([{ ...region, recalculated: true }])
+        if (!this.deps.has(key)) {
+          // The spilled values changed something this formula reads. Calculate it again; when that
+          // never settles, the array depends on its own spilled cells: a circular reference.
+          const respills = (this.respills.get(key) || 0) + 1
+          this.respills.set(key, respills)
+          if (respills <= 1) {
+            this.stackIndex.set(key, index)
+            this.stack.push(frame)
+            return this.evaluateFrame(frame)
+          }
+          this.addDependencies(key, frame.rects)
+          if (frame.visibility) this.visibilityKeys.add(key)
+          this.volatileKeys.add(key)
+          this.circular.add(key)
+          if (!this.options.iterate) value = '#CIRC!'
+        }
       }
     }
     this.values.set(key, value)
