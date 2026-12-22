@@ -642,7 +642,15 @@ function registerIpc() {
     }, definition.extension)
     if (!target) return null
     if (definition.id === 'doc') data = legacyDoc().validateLegacyDocBytes(await convertOfficeBytes({ bytes: data, inputExtension: 'docx', outputExtension: 'doc', filter: 'MS Word 97' }))
-    await atomicWrite(target, data)
+    await inSaveOrder(async () => {
+      // An export can be pointed at the opened file itself; what the export cannot hold would be gone.
+      if ([context.path, context.sourcePath].some((filePath) => sameFilePath(filePath, target))) {
+        try { warnings = [...warnings, `A backup of the file it replaced is next to it as "${path.basename(await keepOriginal(target))}".`] } catch (error) {
+          if (error.code !== 'ENOENT') throw new Error(backupFailure(error, target))
+        }
+      }
+      await atomicWrite(target, data)
+    })
     return { path: target, name: path.basename(target), ...(warnings.length ? { warnings } : {}) }
   })
   ipcMain.handle('file:compose-print-pdf', (_event, input) => printLayout().composePrintPdf(input))
