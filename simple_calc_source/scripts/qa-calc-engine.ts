@@ -417,6 +417,40 @@ assert.ok(incremental < 400, `incremental recalculation took ${incremental} ms`)
 }
 
 {
+  // Two arrays want the same cells and one of them also reads the other: which is blocked must not
+  // depend on what was calculated first, so editing and opening the file again show the same.
+  const books: Array<[Record<string, CellData>, string, string]> = [
+    [{ D7: f('SUM(H:H)'), G8: f('UNIQUE(C1:D7)'), D9: f('A6:D8') }, 'G8', 'D9'],
+    [{ G4: f('A1:C2*2'), F5: f('UNIQUE(A1:C3)'), B2: f('COUNTA(I:J)') }, 'G4', 'F5'],
+    [{ E3: f('SUM(H:H)'), G5: f('TRANSPOSE(E1:G4)'), F7: f('A6:D6*2') }, 'G5', 'F7'],
+  ]
+  for (const [cells, blocked, spilled] of books) {
+    const make = () => workbook(sheet('s1', 'Contest', { ...cells }))
+    const area = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K'].flatMap((column) => Array.from({ length: 14 }, (_, row) => `${column}${row + 1}`))
+    const orders = [area, area.slice().reverse(), [blocked, ...area], [spilled, ...area]]
+    for (const first of orders) for (const second of orders) {
+      const engine = new CalculationEngine(make())
+      first.forEach((address) => engine.getValue('s1', address))
+      const opened = [engine.getValue('s1', blocked), engine.getValue('s1', spilled)]
+      engine.update(make())
+      second.forEach((address) => engine.getValue('s1', address))
+      assert.deepEqual([opened, [engine.getValue('s1', blocked), engine.getValue('s1', spilled)]], [['#SPILL!', 0], ['#SPILL!', 0]], `${blocked} against ${spilled}`)
+      assert.deepEqual(engine.circularReferences(), [])
+    }
+  }
+}
+
+{
+  // Arrays that depend on their own cells do not keep each other busy: another sheet's array has
+  // its values at the first read.
+  const engine = new CalculationEngine(workbook(
+    sheet('s1', 'Busy', { D2: f('COUNTA(I:J)'), G3: f('A2:F2*2'), G5: f('SORT(B1:F3)') }),
+    sheet('s2', 'Waiting', { E9: f('SORT(A3:A6)') }),
+  ))
+  assert.deepEqual([engine.getValue('s2', 'E12'), engine.getValue('s1', 'G3'), engine.getValue('s1', 'G5')], [0, '#CIRC!', '#CIRC!'])
+}
+
+{
   // Saved as arrays that spill: also a blocked one and one that has a single value for now. An
   // array entered with Ctrl+Shift+Enter in Excel stays one.
   const book = workbook(sheet('s1', 'Dyn', {

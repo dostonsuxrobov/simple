@@ -1139,9 +1139,19 @@ export class CalculationEngine {
         right: coord.col + columnCount - 1,
       }
       this.spillAttempts.set(key, region)
-      if (this.spillBlocked(sheet, address, key, region)) {
+      const displaced = this.spillObstacles(sheet, coord, address, key, region)
+      // Found circular since the last change: it takes no cells, so spilling again would only make
+      // the arrays that depend on it, and then itself, start over.
+      const circular = !this.options.iterate && (this.respills.get(key) || 0) > 1
+      if (!displaced || (circular && displaced.size)) {
         value = '#SPILL!'
+      } else if (circular) {
+        value = '#CIRC!'
+        this.circular.add(key)
+        this.volatileKeys.add(key)
       } else {
+        const freed: Rect[] = []
+        for (const anchor of displaced) this.invalidateFormula(anchor, freed)
         this.spills.set(key, { top: region.top, left: region.left, bottom: region.bottom, right: region.right, columns: columnCount, values })
         for (let row = region.top; row <= region.bottom; row += 1) {
           for (let col = region.left; col <= region.right; col += 1) {
@@ -1156,7 +1166,7 @@ export class CalculationEngine {
           used.maxCol = Math.max(used.maxCol, region.right + 1)
         }
         // Formulas that read these cells before the array spilled here saw blanks.
-        this.propagate([{ ...region, recalculated: true }])
+        this.propagate([...freed, { ...region, recalculated: true }])
         if (!this.deps.has(key)) {
           // The spilled values changed something this formula reads. Calculate it again; when that
           // never settles, the array depends on its own spilled cells: a circular reference.
@@ -1171,6 +1181,7 @@ export class CalculationEngine {
           if (frame.visibility) this.visibilityKeys.add(key)
           this.volatileKeys.add(key)
           this.circular.add(key)
+          this.spillAttempts.set(key, region)
           if (!this.options.iterate) value = '#CIRC!'
         }
       }
@@ -1179,19 +1190,70 @@ export class CalculationEngine {
     return value
   }
 
-  private spillBlocked(sheet: SheetData, anchorAddress: string, key: Key, region: Rect) {
-    if (region.bottom >= MAX_ROWS || region.right >= MAX_COLUMNS) return true
+  /**
+   * A circular array keeps no cells, so another array may have taken them since: it is blocked, as
+   * it is when that array comes first.
+   */
+  private recheckCircularArrays() {
+    if (this.options.iterate) return
+    for (const key of [...this.circular]) {
+      const attempt = this.spillAttempts.get(key)
+      if (!attempt || this.spills.has(key) || !this.values.has(key)) continue
+      const taken = [...this.spills].some(([other, spill]) => other !== key && other.startsWith(`${attempt.sheetId}!`) && rectsIntersect(attempt, { ...spill, sheetId: attempt.sheetId }))
+      if (!taken) continue
+      this.circular.delete(key)
+      this.values.set(key, '#SPILL!')
+      this.propagate([{ sheetId: attempt.sheetId, top: attempt.top, left: attempt.left, bottom: attempt.top, right: attempt.left, recalculated: true }])
+    }
+  }
+
+  /**
+   * What stands in the way of an array: null when it is blocked, otherwise the arrays that have to
+   * make room. Of two arrays that want the same cells the upper (then left) one gets them, however
+   * they came to be calculated, so an edit and opening the file again give the same sheet. An array
+   * the other one reads comes first.
+   */
+  private spillObstacles(sheet: SheetData, coord: CellCoordinate, anchorAddress: string, key: Key, region: Rect): Set<Key> | null {
+    const displaced = new Set<Key>()
+    if (region.bottom >= MAX_ROWS || region.right >= MAX_COLUMNS) return null
     for (const merge of this.mergesOf(sheet)) {
-      if (merge.top <= region.bottom && region.top <= merge.bottom && merge.left <= region.right && region.left <= merge.right) return true
+      if (merge.top <= region.bottom && region.top <= merge.bottom && merge.left <= region.right && region.left <= merge.right) return null
     }
     for (let row = region.top; row <= region.bottom; row += 1) {
       for (let col = region.left; col <= region.right; col += 1) {
         const address = cellAddress(row, col)
         if (address === anchorAddress) continue
         const cell = sheet.cells[address]
-        if (cell && hasStoredValue(cell) && cell.arrayMember !== anchorAddress) return true
+        if (cell && hasStoredValue(cell) && cell.arrayMember !== anchorAddress) return null
         const owner = this.spillCover.get(`${sheet.id}!${address}`)
-        if (owner && owner !== key) return true
+        if (!owner || owner === key || displaced.has(owner)) continue
+        const other = this.spills.get(owner)
+        if (!other) return null
+        const above = other.top < coord.row || (other.top === coord.row && other.left < coord.col)
+        const reads = this.dependsOn(key, { ...other, sheetId: sheet.id })
+        const isRead = this.dependsOn(owner, region)
+        if (reads === isRead ? above : reads) return null
+        displaced.add(owner)
+      }
+    }
+    return displaced
+  }
+
+  /** Whether a formula reads a cell of the rectangle, also through other formulas. */
+  private dependsOn(key: Key, rect: Rect) {
+    const queue = [rect]
+    const seen = new Set<Key>()
+    while (queue.length) {
+      for (const reader of this.dependentsOfRect(queue.pop()!)) {
+        if (reader === key) return true
+        if (seen.has(reader)) continue
+        seen.add(reader)
+        const separator = reader.indexOf('!')
+        const sheetId = reader.slice(0, separator)
+        const at = parseCellAddress(reader.slice(separator + 1))
+        if (at) queue.push({ sheetId, top: at.row, left: at.col, bottom: at.row, right: at.col })
+        const spill = this.spills.get(reader)
+        if (spill) queue.push({ sheetId, top: spill.top, left: spill.left, bottom: spill.bottom, right: spill.right })
       }
     }
     return false
@@ -1252,6 +1314,7 @@ export class CalculationEngine {
         }
         this.spillReady.add(sheet.id)
       }
+      this.recheckCircularArrays()
     }
     if (this.spillReady.size < this.workbook.sheets.length) for (const sheet of this.workbook.sheets) this.spillReady.add(sheet.id)
   }
