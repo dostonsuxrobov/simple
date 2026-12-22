@@ -17,11 +17,13 @@ interface PrintDialogProps {
   imageWidth: number
   imageHeight: number
   busy: boolean
-  onPrint: (settings: ImagePrintSettings) => void
+  /** `printer` is null when the printers could not be listed: the system default prints then. */
+  onPrint: (settings: ImagePrintSettings, printer: PrinterChoice | null) => void
   onClose: () => void
 }
 
 const SETTINGS_KEY = 'simple-image:print-settings:v2'
+const PRINTER_KEY = 'simple-image:printer'
 
 function readSettings(): ImagePrintSettings {
   try {
@@ -78,6 +80,9 @@ export function PrintDialog({ imageUrl, imageName, imageWidth, imageHeight, busy
   const [settings, setSettings] = useState<ImagePrintSettings>(readSettings)
   const [customMargin, setCustomMargin] = useState(![0, 6.35, 12.7, 25.4].includes(settings.marginMm))
   const [submitted, setSubmitted] = useState(false)
+  /** null while looking; 'unknown' when this system cannot list its printers. */
+  const [printers, setPrinters] = useState<PrinterChoice[] | 'unknown' | null>(null)
+  const [deviceName, setDeviceName] = useState('')
   const firstControlRef = useRef<HTMLSelectElement>(null)
   const dialogRef = useRef<HTMLDivElement>(null)
   const layout = useMemo(
@@ -90,10 +95,25 @@ export function PrintDialog({ imageUrl, imageName, imageWidth, imageHeight, busy
   }, [])
 
   useEffect(() => {
+    let closed = false
+    let lastUsed = ''
+    try { lastUsed = localStorage.getItem(PRINTER_KEY) || '' } catch { /* Preferences are optional. */ }
+    const listing = window.simpleImage.listPrinters?.(lastUsed) ?? Promise.reject(new Error('unavailable'))
+    listing.then((found) => {
+      if (closed) return
+      setPrinters(found.printers)
+      setDeviceName(found.selected)
+    }).catch(() => { if (!closed) setPrinters('unknown') })
+    return () => { closed = true }
+  }, [])
+
+  useEffect(() => {
     if (!busy) setSubmitted(false)
   }, [busy])
 
   const locked = busy || submitted
+  const printer = Array.isArray(printers) ? printers.find((entry) => entry.name === deviceName) ?? null : null
+  const canPrint = !locked && (printers === 'unknown' || Boolean(printer))
 
   function update(patch: Partial<ImagePrintSettings>) {
     if (locked) return
@@ -101,10 +121,13 @@ export function PrintDialog({ imageUrl, imageName, imageWidth, imageHeight, busy
   }
 
   function submit() {
-    if (locked) return
-    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)) } catch { /* Preferences are optional. */ }
+    if (!canPrint) return
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings))
+      if (printer) localStorage.setItem(PRINTER_KEY, printer.name)
+    } catch { /* Preferences are optional. */ }
     setSubmitted(true)
-    onPrint(settings)
+    onPrint(settings, printer)
   }
 
   function handleKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
@@ -175,6 +198,19 @@ export function PrintDialog({ imageUrl, imageName, imageWidth, imageHeight, busy
         <div className="image-print-body">
           <section className="image-print-controls" aria-label="Print options">
             <fieldset className="image-print-control-lock" disabled={locked} aria-label="Image print settings">
+            <div className="print-control-section">
+              <label>
+                <span>Printer</span>
+                <select data-print-setting="printer" value={deviceName} disabled={!Array.isArray(printers) || !printers.length} onChange={(event) => setDeviceName(event.target.value)}>
+                  {!Array.isArray(printers) && <option value="">{printers ? 'System default' : 'Looking for printers…'}</option>}
+                  {Array.isArray(printers) && !printers.length && <option value="">No printers found</option>}
+                  {Array.isArray(printers) && printers.map((entry) => <option key={entry.name} value={entry.name}>{entry.label}{entry.isDefault ? ' (default)' : ''}{entry.ready ? '' : ' (paused)'}</option>)}
+                </select>
+              </label>
+              {Array.isArray(printers) && !printers.length && <p className="print-printer-note" role="status">Add a printer in the system settings, then open Print again.</p>}
+              {printer && !printer.ready && <p className="print-printer-note" role="status">This printer is paused or not taking jobs.</p>}
+            </div>
+
             <div className="print-control-section">
               <h3>Paper</h3>
               <div className="print-control-grid">
@@ -265,7 +301,6 @@ export function PrintDialog({ imageUrl, imageName, imageWidth, imageHeight, busy
                 <span>Copies</span>
                 <DraftNumber setting="copies" min={1} max={99} value={settings.copies} onCommit={(copies) => update({ copies })} />
               </label>
-              <small>Simple sends this layout directly to your default Windows printer.</small>
             </div>
             </fieldset>
           </section>
@@ -298,7 +333,7 @@ export function PrintDialog({ imageUrl, imageName, imageWidth, imageHeight, busy
           <span>{imageName} · {imageWidth.toLocaleString()} × {imageHeight.toLocaleString()} px</span>
           <div>
             <button type="button" disabled={locked} onClick={onClose}>Cancel</button>
-            <button type="button" className="print-submit" disabled={locked} onClick={submit}><Printer />{locked ? 'Sending to printer…' : 'Print now'}</button>
+            <button type="button" className="print-submit" disabled={!canPrint} onClick={submit}><Printer />{locked ? 'Sending to printer…' : 'Print now'}</button>
           </div>
         </footer>
       </div>

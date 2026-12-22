@@ -1452,7 +1452,7 @@ function App() {
     if (!printing) finishPrintDialog()
   }, [finishPrintDialog, printing])
 
-  const runPrint = useCallback(async (settings: ImagePrintSettings) => {
+  const runPrint = useCallback(async (settings: ImagePrintSettings, printer: PrinterChoice | null) => {
     if (!printSnapshot || printing) return
     setPrinting(true)
     try {
@@ -1462,10 +1462,11 @@ function App() {
         width: printSnapshot.width,
         height: printSnapshot.height,
         settings,
+        deviceName: printer?.name,
       })
       if (printed) {
         finishPrintDialog()
-        notify('The image was sent directly to your default printer.')
+        notify(`Sent to ${printer?.label ?? 'the default printer'}.`)
       } else {
         notify('The image could not be sent to the printer.', 'error')
       }
@@ -2621,7 +2622,7 @@ function App() {
           imageWidth={printSnapshot.width}
           imageHeight={printSnapshot.height}
           busy={printing}
-          onPrint={(settings) => void runPrint(settings)}
+          onPrint={(settings, printer) => void runPrint(settings, printer)}
           onClose={closePrintDialog}
         />
       )}

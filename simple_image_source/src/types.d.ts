@@ -48,6 +48,14 @@ interface ImagePrintSettings {
   copies: number
 }
 
+interface PrinterChoice {
+  name: string
+  label: string
+  /** False when its queue is paused or refuses jobs. */
+  ready: boolean
+  isDefault: boolean
+}
+
 interface SimpleImageBridge {
   openFile(): Promise<ImagePayload | null>
   /** `latest`: a newer request with it stops this one early (holding Next shows only the last picture). */
@@ -62,7 +70,9 @@ interface SimpleImageBridge {
   newWindow(): Promise<boolean>
   saveImage(input: SaveImageInput): Promise<SavedImage | null>
   convertToPdf(input: { data: Uint8Array; name: string }): Promise<ConvertedPdf | null>
-  printImage(input: { data: Uint8Array; name: string; width: number; height: number; settings: ImagePrintSettings }): Promise<boolean>
+  printImage(input: { data: Uint8Array; name: string; width: number; height: number; settings: ImagePrintSettings; deviceName?: string }): Promise<boolean>
+  /** The printers of this computer and the one to start with. Optional: older test hosts lack it. */
+  listPrinters?(lastUsed?: string): Promise<{ printers: PrinterChoice[]; selected: string }>
   copyPng(data: Uint8Array): Promise<{ width: number; height: number }>
   /**
    * System clipboard image as validated PNG bytes, or null when the clipboard holds no image.

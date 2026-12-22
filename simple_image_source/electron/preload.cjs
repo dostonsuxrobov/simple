@@ -19,6 +19,7 @@ contextBridge.exposeInMainWorld('simpleImage', {
   newWindow: () => ipcRenderer.invoke('app:new-window'),
   saveImage: (input) => ipcRenderer.invoke('file:save', input),
   convertToPdf: (input) => ipcRenderer.invoke('image:convert-to-pdf', input),
+  listPrinters: (lastUsed) => ipcRenderer.invoke('print:list-printers', lastUsed),
   printImage: (input) => ipcRenderer.invoke('image:print', input),
   copyPng: (data) => ipcRenderer.invoke('clipboard:write-png', data),
   readClipboardImage: () => ipcRenderer.invoke('clipboard:read-image'),

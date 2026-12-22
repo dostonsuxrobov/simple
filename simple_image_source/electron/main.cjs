@@ -24,7 +24,7 @@ const { extractMetadata, fidelityWarnings, metadataSize, spliceMetadata } = requ
 const { ensurePdfExtension, imageToPdfBytes } = require('./pdf-export.cjs')
 const { buildPrintHtml, computePrintLayout, electronPrintOptions } = require('./print-layout.cjs')
 const { cleanupStalePrintDirectories, createOwnedPrintDirectory, removePrintDirectory } = require('./print-temp.cjs')
-const { ensurePrinterInstalled, submitPrintJob } = require('./default-printer.cjs')
+const { directPrintOptions, printerChoices, resolvePrinter, submitPrintJob, systemDefaultPrinter } = require('./default-printer.cjs')
 const { preparePrintableImage } = require('./print-image.cjs')
 const { registerSharedIo, bridgeArguments } = require('./simple-io/io-ipc.cjs')
 const { sweep } = require('./simple-io/io-core.cjs')
@@ -377,8 +377,8 @@ async function printImage(input, owner) {
     if (decoded?.width !== dimensions.width || decoded?.height !== dimensions.height) {
       throw new Error('The printable image did not decode at the expected size.')
     }
-    await ensurePrinterInstalled(printWindow.webContents)
-    return await submitPrintJob(printWindow.webContents, electronPrintOptions(layout.settings))
+    const deviceName = await resolvePrinter(printWindow.webContents, typeof input?.deviceName === 'string' ? input.deviceName : '')
+    return await submitPrintJob(printWindow.webContents, directPrintOptions(electronPrintOptions(layout.settings), deviceName))
   } finally {
     await cleanup()
   }
@@ -611,6 +611,11 @@ function registerIpc() {
       name: path.basename(targetPath),
       size: pdf.byteLength,
     }
+  })
+  ipcMain.handle('print:list-printers', async (event, lastUsed) => {
+    const owner = requireCallingWindow(event)
+    const [printers, defaultName] = await Promise.all([owner.webContents.getPrintersAsync(), systemDefaultPrinter()])
+    return printerChoices(printers, defaultName, typeof lastUsed === 'string' ? lastUsed : '')
   })
   ipcMain.handle('image:print', (event, input) => printImage(input, requireCallingWindow(event)))
   ipcMain.handle('clipboard:write-png', (event, input) => {
