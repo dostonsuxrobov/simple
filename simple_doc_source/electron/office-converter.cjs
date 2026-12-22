@@ -4,6 +4,7 @@ const os = require('node:os')
 const { pathToFileURL } = require('node:url')
 const { spawn, execFile } = require('node:child_process')
 const crypto = require('node:crypto')
+const { findExecutable, isExecutable } = require('./find-executable.cjs')
 const { lockLegacyDateFields } = require('./legacy-fields.cjs')
 const conversionCache = new Map()
 let cachedBytes = 0
@@ -85,8 +86,26 @@ async function storeDiskConversion(key, extension, bytes) {
   }
 }
 
+/** LibreOffice on Linux and macOS: Simple's own copy, then PATH, then the usual install folders. */
+async function findUnixOffice(applicationRoots, env = process.env) {
+  const bundled = [env.SIMPLE_LIBREOFFICE_PATH, ...applicationRoots.map((root) => path.join(root, 'tools', 'libreoffice', 'program', 'soffice'))].filter(Boolean)
+  for (const candidate of bundled) if (await isExecutable(candidate)) return candidate
+  // Snap and Flatpak copies are left out: their sandbox cannot see the private job folder in /tmp.
+  const onPath = await findExecutable(['soffice', 'libreoffice'], { env: { PATH: String(env.PATH || '').split(path.delimiter).filter((folder) => !/^\/snap\/|\/flatpak\//.test(folder)).join(path.delimiter) } })
+  if (onPath) return onPath
+  const versions = (await fs.readdir('/opt').catch(() => [])).filter((name) => /^libreoffice/i.test(name)).sort().reverse()
+  const usual = [
+    '/usr/lib/libreoffice/program/soffice', '/usr/lib64/libreoffice/program/soffice', '/usr/local/lib/libreoffice/program/soffice',
+    ...versions.map((name) => path.join('/opt', name, 'program', 'soffice')),
+    '/Applications/LibreOffice.app/Contents/MacOS/soffice',
+  ]
+  for (const candidate of usual) if (await isExecutable(candidate)) return candidate
+  return null
+}
+
 async function findOfficeConverter() {
   const applicationRoots = [process.env.PORTABLE_EXECUTABLE_DIR, path.dirname(process.execPath), process.resourcesPath, path.resolve(__dirname, '..', '..')].filter(Boolean)
+  if (process.platform !== 'win32') return findUnixOffice(applicationRoots)
   const candidates = [
     process.env.SIMPLE_LIBREOFFICE_PATH,
     ...(process.env.LOCALAPPDATA ? [
@@ -103,21 +122,35 @@ async function findOfficeConverter() {
   return null
 }
 
+/** Ends a conversion with everything it started: soffice is a script whose real program outlives it. */
+function killConversion(child) {
+  if (!child.pid) return
+  if (process.platform === 'win32') execFile('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {})
+  else {
+    try { process.kill(-child.pid, 'SIGKILL') } catch { child.kill('SIGKILL') }
+  }
+}
+
+// Conversions run in their own process group; none may outlive Simple.
+const running = new Set()
+process.once('exit', () => { for (const child of running) killConversion(child) })
+
 function runOfficeConverter(executable, args, timeoutMs = 60_000) {
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, args, { windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(executable, args, { windowsHide: true, shell: false, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] })
+    running.add(child)
     let detail = ''
     let timedOut = false
     child.stdout.on('data', (data) => { detail = (detail + data.toString()).slice(-4000) })
     child.stderr.on('data', (data) => { detail = (detail + data.toString()).slice(-4000) })
     const timer = setTimeout(() => {
       timedOut = true
-      if (process.platform === 'win32' && child.pid) execFile('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {})
-      else child.kill('SIGKILL')
+      killConversion(child)
     }, timeoutMs)
-    child.once('error', (error) => { clearTimeout(timer); reject(error) })
+    child.once('error', (error) => { clearTimeout(timer); running.delete(child); reject(error) })
     child.once('close', (code) => {
       clearTimeout(timer)
+      running.delete(child)
       if (timedOut) reject(new Error('Document conversion took too long. The original file is unchanged.'))
       else if (code !== 0) reject(new Error(`The document conversion engine could not open this file. ${detail.trim()}`))
       else resolve()

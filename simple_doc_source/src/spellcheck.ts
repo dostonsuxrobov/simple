@@ -82,8 +82,8 @@ export interface SpellcheckOptions extends SpellTokenizeOptions {
 
 /** Result of a dictionary lookup through the preload bridge. */
 export interface SpellCheckResult {
-  /** "windows": Windows Spell Checking API; "chromium": Electron's own checker; null: no dictionary. */
-  source: "windows" | "chromium" | null;
+  /** "windows": Windows Spell Checking API; "system": Aspell or Hunspell; "chromium": Electron's own checker; null: no dictionary. */
+  source: "windows" | "system" | "chromium" | null;
   /** The dictionary language that was used, when known. */
   language?: string | null;
   /** One entry per requested word; true = misspelled. */

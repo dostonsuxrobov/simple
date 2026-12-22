@@ -4,7 +4,7 @@ const fs = require('node:fs/promises')
 const path = require('node:path')
 const os = require('node:os')
 const { fileURLToPath } = require('node:url')
-const { convertOfficeBytes, readDiskConversion, storeDiskConversion } = require('../electron/office-converter.cjs')
+const { convertOfficeBytes, findOfficeConverter, readDiskConversion, runOfficeConverter, storeDiskConversion } = require('../electron/office-converter.cjs')
 
 test('Office conversion isolates source/profile and returns only a completed output', async () => {
   let folder
@@ -60,4 +60,40 @@ test('disk conversion cache checks content hash and signatures before reusing a 
     else process.env.LOCALAPPDATA = previous
     await fs.rm(directory, { recursive: true, force: true })
   }
+})
+
+const onUnix = process.platform === 'win32' ? { skip: 'process groups are POSIX only' } : {}
+
+test('a conversion that takes too long ends with every process it started', onUnix, async (t) => {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'simple-office-timeout-'))
+  t.after(() => fs.rm(folder, { recursive: true, force: true }))
+  const script = path.join(folder, 'soffice')
+  const pidFile = path.join(folder, 'pid')
+  await fs.writeFile(script, `#!/bin/sh\nsleep 30 &\necho $! > "${pidFile}"\nwait\n`, { mode: 0o755 })
+  const started = Date.now()
+  await assert.rejects(runOfficeConverter(script, [], 400), /took too long/)
+  assert.ok(Date.now() - started < 5000)
+  const pid = Number(await fs.readFile(pidFile, 'utf8'))
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  const state = await fs.readFile(`/proc/${pid}/stat`, 'utf8').then((text) => text.split(') ')[1][0], () => 'gone')
+  assert.ok(['gone', 'Z'].includes(state), `the child is ${state}`)
+})
+
+test('LibreOffice is found on PATH and through SIMPLE_LIBREOFFICE_PATH', onUnix, async (t) => {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'simple-office-path-'))
+  const previous = { PATH: process.env.PATH, SIMPLE_LIBREOFFICE_PATH: process.env.SIMPLE_LIBREOFFICE_PATH }
+  t.after(async () => {
+    for (const [name, value] of Object.entries(previous)) if (value === undefined) delete process.env[name]; else process.env[name] = value
+    await fs.rm(folder, { recursive: true, force: true })
+  })
+  const program = path.join(folder, 'soffice')
+  await fs.writeFile(program, '#!/bin/sh\n', { mode: 0o755 })
+  delete process.env.SIMPLE_LIBREOFFICE_PATH
+  process.env.PATH = `${folder}${path.delimiter}${previous.PATH}`
+  assert.equal(await findOfficeConverter(), program)
+  process.env.PATH = previous.PATH
+  process.env.SIMPLE_LIBREOFFICE_PATH = program
+  assert.equal(await findOfficeConverter(), program)
+  await fs.chmod(program, 0o644)
+  assert.notEqual(await findOfficeConverter(), program, 'a file that cannot run is not an engine')
 })

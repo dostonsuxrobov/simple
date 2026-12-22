@@ -23,7 +23,7 @@ const { documentShortcutAction } = require('./shortcuts.cjs')
 const { createRecentFiles, createRecoveryStore } = require('./state-files.cjs')
 const { chooseSaveTarget, ensureExtension } = require('./save-target.cjs')
 const { repairDocxPackage } = require('./docx-repair.cjs')
-const { configureSpellingSession, createUserDictionary, createWindowsSpellHost, registerSpellingIpc } = require('./spelling.cjs')
+const { configureSpellingSession, createSpellHost, createUserDictionary, registerSpellingIpc } = require('./spelling.cjs')
 const { registerSharedIo, bridgeArguments } = require('./simple-io/io-ipc.cjs')
 const { sweep } = require('./simple-io/io-core.cjs')
 const { safeWriteFile } = require('./simple-io/safe-write.cjs')
@@ -459,10 +459,10 @@ function createWindow(openPath = null) {
   return window
 }
 
-// Spell checking stays on this machine: the Windows Spell Checking API through a hidden
-// helper, Chromium's Hunspell downloader pointed at a local folder, and the user
+// Spell checking stays on this machine: the Windows Spell Checking API, or the installed
+// Aspell or Hunspell, through a hidden helper; Chromium's Hunspell downloader pointed at a local folder, and the user
 // dictionary (Add to dictionary / Ignore all) in userData.
-const spellHost = createWindowsSpellHost()
+const spellHost = createSpellHost()
 
 function setupSpelling() {
   const { session } = require('electron')

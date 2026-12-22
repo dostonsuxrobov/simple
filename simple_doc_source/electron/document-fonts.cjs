@@ -1,4 +1,6 @@
+const { execFile } = require('node:child_process')
 const fs = require('node:fs/promises')
+const os = require('node:os')
 const path = require('node:path')
 const { fontCoverage } = require('./font-coverage.cjs')
 
@@ -33,6 +35,48 @@ function defaultFontRoots() {
     path.join(process.env.WINDIR || 'C:\\Windows', 'Fonts'),
     ...(process.env.LOCALAPPDATA ? [path.join(process.env.LOCALAPPDATA, 'Microsoft', 'Windows', 'Fonts')] : []),
   ]
+}
+
+const FONT_FILE = /\.(?:ttf|otf)$/i
+
+/** The standard font folders where fontconfig is not available (macOS, minimal Linux systems). */
+function standardFontFolders(platform = process.platform, home = os.homedir()) {
+  return platform === 'darwin'
+    ? ['/System/Library/Fonts', '/Library/Fonts', path.join(home, 'Library', 'Fonts')]
+    : ['/usr/share/fonts', '/usr/local/share/fonts', path.join(home, '.local', 'share', 'fonts'), path.join(home, '.fonts')]
+}
+
+async function fontFilesUnder(folder, depth = 6) {
+  const entries = await fs.readdir(folder, { withFileTypes: true }).catch(() => [])
+  const found = await Promise.all(entries.map(async (entry) => {
+    const filePath = path.join(folder, entry.name)
+    if (entry.isDirectory()) return depth > 0 ? fontFilesUnder(filePath, depth - 1) : []
+    return FONT_FILE.test(entry.name) ? [filePath] : []
+  }))
+  return found.flat()
+}
+
+/**
+ * Every TTF/OTF file installed off Windows, as { file, families }. fontconfig already knows
+ * the family names (lower case here), so one family can be loaded without reading every
+ * font; without fc-list the standard folders are walked and `families` is null.
+ */
+async function systemFontFiles({ run = execFile, folders = standardFontFolders() } = {}) {
+  const output = await new Promise((resolve) => {
+    run('fc-list', ['--format', '%{file}\t%{family}\n'], { timeout: 10000, maxBuffer: 32 * 1024 * 1024 }, (error, stdout) => resolve(error ? '' : String(stdout)))
+  })
+  const listed = new Map()
+  for (const line of output.split('\n')) {
+    const [file, names = ''] = line.split('\t')
+    if (!file || !path.isAbsolute(file) || !FONT_FILE.test(file)) continue
+    const families = listed.get(file) || new Set()
+    // fontconfig escapes "-", ":" and "," inside a name with a backslash.
+    for (const name of names.split(/(?<!\\),/)) families.add(familyKey(name.replace(/\\(.)/g, '$1')))
+    listed.set(file, families)
+  }
+  if (listed.size) return [...listed].map(([file, families]) => ({ file, families }))
+  const files = (await Promise.all(folders.map((folder) => fontFilesUnder(folder)))).flat()
+  return [...new Set(files)].map((file) => ({ file, families: null }))
 }
 
 /** Line metrics from the head, hhea and OS/2 tables, or null when the face is unusable or may not be embedded. */
@@ -248,14 +292,16 @@ function groupFaces(faces) {
   return [...families.values()].sort((a, b) => a.family.localeCompare(b.family, 'en', { sensitivity: 'base' }))
 }
 
-/** Every TTF/OTF family installed for all users and for the current user. */
+/** Every TTF/OTF family installed for all users and for the current user (or those in `files`). */
 async function scanInstalledFontFamilies(options = {}) {
   const roots = options.roots || defaultFontRoots()
-  const files = []
-  for (const root of roots) {
-    let names = []
-    try { names = await fs.readdir(root) } catch { continue }
-    for (const name of names) if (/\.(?:ttf|otf)$/i.test(name)) files.push(path.join(root, name))
+  const files = options.files ? [...options.files] : []
+  if (!options.files) {
+    for (const root of roots) {
+      let names = []
+      try { names = await fs.readdir(root) } catch { continue }
+      for (const name of names) if (FONT_FILE.test(name)) files.push(path.join(root, name))
+    }
   }
   const faces = []
   const concurrency = Math.max(1, options.concurrency || 12)
@@ -301,15 +347,18 @@ async function installedDocumentFonts(options = {}) {
 const familyKey = (family) => String(family ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
 
 /**
- * The fonts one main process serves: the curated set (loaded by every window), the
+ * The fonts one main process serves: the curated set (offered to every window), the
  * installed family list (scanned once, on first use) and, on request, any other
- * installed family as an engine font definition. Faces are served by token through
+ * installed family as an engine font definition. Windows fonts are found by file name;
+ * elsewhere by the family names fontconfig reports, reading only the files asked for. Faces are served by token through
  * the simple-font:// protocol; font files never leave this computer.
  */
 function createFontCatalog(options = {}) {
+  const byFolder = Boolean(options.roots) || (options.platform || process.platform) === 'win32'
   const roots = options.roots || defaultFontRoots()
   const files = new Map()
   const tokens = new Map()
+  let listed = null
   let curated = null
   let scanned = null
   const tokenFor = (filePath) => {
@@ -321,11 +370,36 @@ function createFontCatalog(options = {}) {
     }
     return token
   }
-  const curatedFonts = () => curated ||= installedDocumentFonts({ roots, files }).then((result) => {
-    for (const [token, filePath] of result.files) tokens.set(filePath, token)
-    return result.fonts
-  })
-  const families = () => scanned ||= scanInstalledFontFamilies({ roots }).catch(() => [])
+  const listing = () => listed ||= systemFontFiles(options.system)
+  const families = () => scanned ||= (byFolder
+    ? scanInstalledFontFamilies({ roots })
+    : listing().then((entries) => scanInstalledFontFamilies({ files: entries.map((entry) => entry.file) }))).catch(() => [])
+  /** The installed families with these keys; reads only their files where fontconfig names them. */
+  const familiesNamed = async (keys) => {
+    if (byFolder || scanned) return (await families()).filter((entry) => keys.has(familyKey(entry.family)))
+    const entries = await listing()
+    if (entries.some((entry) => !entry.families)) return (await families()).filter((entry) => keys.has(familyKey(entry.family)))
+    const wanted = entries.filter((entry) => [...entry.families].some((key) => keys.has(key))).map((entry) => entry.file)
+    return wanted.length ? (await scanInstalledFontFamilies({ files: wanted })).filter((entry) => keys.has(familyKey(entry.family))) : []
+  }
+  const curatedByName = async () => {
+    const found = await familiesNamed(new Set(FONT_FAMILIES.map(([family]) => familyKey(family))))
+    const fonts = []
+    for (const [family] of FONT_FAMILIES) {
+      const entry = found.find((candidate) => familyKey(candidate.family) === familyKey(family))
+      const font = entry ? definition(entry) : null
+      if (!font) continue
+      if (family === 'Malgun Gothic') font.simpleCoverage = fontCoverage(await fs.readFile(entry.faces.regular.file))
+      fonts.push({ ...font, family })
+    }
+    return fonts
+  }
+  const curatedFonts = () => curated ||= byFolder
+    ? installedDocumentFonts({ roots, files }).then((result) => {
+      for (const [token, filePath] of result.files) tokens.set(filePath, token)
+      return result.fonts
+    })
+    : curatedByName().catch(() => [])
   const definition = (entry) => {
     const regular = entry.faces.regular
     if (!regular) return null
@@ -341,7 +415,7 @@ function createFontCatalog(options = {}) {
         .filter((key) => !fonts.some((font) => familyKey(font.family) === key))
         .slice(0, MAX_EXTRA_FAMILIES)
       if (!wanted.length) return fonts
-      const byKey = new Map((await families()).map((entry) => [familyKey(entry.family), entry]))
+      const byKey = new Map((await familiesNamed(new Set(wanted))).map((entry) => [familyKey(entry.family), entry]))
       for (const key of wanted) {
         const entry = byKey.get(key)
         const font = entry ? definition(entry) : null
@@ -361,4 +435,4 @@ function createFontCatalog(options = {}) {
   }
 }
 
-module.exports = { createFontCatalog, faceStyle, fontMetrics, fontNames, groupFaces, hasUnicodeCmap, installedDocumentFonts, scanFontFile, scanInstalledFontFamilies }
+module.exports = { createFontCatalog, faceStyle, fontMetrics, fontNames, groupFaces, hasUnicodeCmap, installedDocumentFonts, scanFontFile, scanInstalledFontFamilies, systemFontFiles }

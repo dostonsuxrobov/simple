@@ -6,8 +6,9 @@
  * are checked asynchronously inside Chromium, so webFrame.isWordMisspelled() is always
  * false, and other languages make Chromium download Hunspell dictionaries from Google.
  * Simple therefore asks the Windows Spell Checking API (ISpellCheckerFactory, offline,
- * built into Windows 8+) through one hidden, long-lived PowerShell helper, and points
- * Chromium's dictionary downloader at a local folder so it never goes online.
+ * built into Windows 8+) through one hidden, long-lived PowerShell helper. Linux and macOS
+ * use the installed Aspell or Hunspell instead (spelling-pipe.cjs). Chromium's dictionary
+ * downloader points at a local folder, so it never goes online.
  *
  * The user dictionary (Add to dictionary, Ignore all) is a JSON file in Simple's user data.
  * Windows' own user dictionary is never written.
@@ -15,6 +16,7 @@
 const childProcess = require('node:child_process')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { createPipeSpellHost } = require('./spelling-pipe.cjs')
 
 const MAX_WORD_LENGTH = 64
 const MAX_WORDS_PER_CHECK = 1000
@@ -399,6 +401,7 @@ function createWindowsSpellHost(options = {}) {
   }
 
   return {
+    source: 'windows',
     /** Languages Windows can check, or null. */
     languages: () => start(),
     /** { language, misspelled: boolean[] } or null. */
@@ -424,6 +427,13 @@ function createWindowsSpellHost(options = {}) {
     get running() { return Boolean(child) },
     dispose() { disabled = true; stop() },
   }
+}
+
+/** The checker of this platform; both kinds answer the same calls. */
+function createSpellHost(options = {}) {
+  return (options.platform || process.platform) === 'win32'
+    ? createWindowsSpellHost(options)
+    : createPipeSpellHost({ resolveLanguage: resolveSpellLanguage, ...options })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -476,14 +486,14 @@ function registerSpellingIpc(ipcMain, { host, dictionary, session = null, prefer
     const words = wordList(input.words)
     const language = pick(input.language) || await defaultLanguage()
     const result = language ? await host.check(words, language) : null
-    return result ? { source: 'windows', language: result.language, misspelled: result.misspelled } : { source: null, language: null, misspelled: [] }
+    return result ? { source: host.source || 'windows', language: result.language, misspelled: result.misspelled } : { source: null, language: null, misspelled: [] }
   })
   ipcMain.handle('spell:suggest', async (_event, input = {}) => {
     const word = normalizeSpellWord(input.word)
     if (!word) return { source: null, language: null, suggestions: [] }
     const language = pick(input.language) || await defaultLanguage()
     const result = language ? await host.suggest(word, language) : null
-    return result ? { source: 'windows', language: result.language, suggestions: result.suggestions } : { source: null, language: null, suggestions: [] }
+    return result ? { source: host.source || 'windows', language: result.language, suggestions: result.suggestions } : { source: null, language: null, suggestions: [] }
   })
   ipcMain.handle('spell:dictionary', async () => {
     const { words, ignored } = await dictionary.get()
@@ -510,6 +520,7 @@ module.exports = {
   MAX_WORDS_PER_CHECK,
   canonicalTag,
   configureSpellingSession,
+  createSpellHost,
   createUserDictionary,
   createWindowsSpellHost,
   hostArguments,

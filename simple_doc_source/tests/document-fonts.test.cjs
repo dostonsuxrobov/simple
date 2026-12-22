@@ -259,3 +259,34 @@ test('the catalog serves the curated set first and never more than 32 extra fami
     await fs.rm(directory, { recursive: true, force: true })
   }
 })
+
+test('off Windows, fontconfig names the families and only the requested files are read', async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'simple-fontconfig-'))
+  try {
+    const nested = path.join(directory, 'truetype', 'vendor')
+    await fs.mkdir(nested, { recursive: true })
+    await fs.writeFile(path.join(nested, 'ArialRegular.ttf'), installedFace({ family: 'Arial' }))
+    await fs.writeFile(path.join(nested, 'Source-Sans.ttf'), installedFace({ family: 'Source-Sans' }))
+    const list = [
+      [path.join(nested, 'ArialRegular.ttf'), 'Arial'],
+      [path.join(nested, 'Source-Sans.ttf'), 'Source\\-Sans,Source\\-Sans Display'],
+      // Listed but unreadable: only a request for it would touch the file.
+      [path.join(nested, 'Missing.otf'), 'Missing Family'],
+      [path.join(nested, 'Bitmap.pcf'), 'Fixed'],
+    ].map((entry) => entry.join('\t')).join('\n')
+    let calls = 0
+    const catalog = createFontCatalog({ platform: 'linux', system: { run: (command, _args, _options, done) => { calls += 1; assert.equal(command, 'fc-list'); done(null, list) } } })
+    assert.deepEqual((await catalog.documentFonts()).map((font) => font.family), ['Arial'], 'a curated family is found by name in any folder')
+    const fonts = await catalog.documentFonts(['source-sans', 'Missing Family', 'Fixed'])
+    assert.deepEqual(fonts.map((font) => font.family), ['Arial', 'Source-Sans'])
+    assert.equal(path.basename(await catalog.fileForToken(fonts[1].faces.regular.split('/').pop())), 'Source-Sans.ttf')
+    assert.deepEqual((await catalog.familyList()).map((entry) => entry.family), ['Arial', 'Source-Sans'])
+    assert.equal(calls, 1, 'fontconfig is asked once')
+
+    const walked = createFontCatalog({ platform: 'linux', system: { run: (_command, _args, _options, done) => done(new Error('ENOENT')), folders: [directory, path.join(directory, 'absent')] } })
+    assert.deepEqual((await walked.familyList()).map((entry) => entry.family), ['Arial', 'Source-Sans'], 'without fontconfig the standard folders are walked')
+    assert.deepEqual((await walked.documentFonts(['Source-Sans'])).map((font) => font.family), ['Arial', 'Source-Sans'])
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true })
+  }
+})
