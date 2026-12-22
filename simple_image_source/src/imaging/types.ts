@@ -287,11 +287,25 @@ export interface AutoEnhanceResult {
 // Worker protocol (src/shared/imaging.worker.ts routes these to src/imaging/* functions)
 // ---------------------------------------------------------------------------------------------
 
+/** Where a stripe of rows is in the whole image: its first row and the height of the whole. */
+export interface RowFrame {
+  readonly top: number
+  readonly height: number
+}
+
+/** The part of a resize one worker does: output rows [startRow, endRow) from source rows that start at sourceTop. */
+export interface ResampleWindow {
+  readonly startRow: number
+  readonly endRow: number
+  readonly sourceTop: number
+  readonly sourceHeight: number
+}
+
 export interface ImagingJobMap {
   readonly adjust: { readonly input: { readonly src: PixelBuffer; readonly specs: readonly AdjustmentSpec[]; readonly mask: MaskBuffer | null; readonly opacity: number }; readonly output: PixelBuffer }
   readonly filter: { readonly input: { readonly src: PixelBuffer; readonly spec: FilterSpec; readonly mask: MaskBuffer | null }; readonly output: PixelBuffer }
-  readonly look: { readonly input: { readonly src: PixelBuffer; readonly look: LookId; readonly intensity: number }; readonly output: PixelBuffer }
-  readonly resample: { readonly input: { readonly src: PixelBuffer; readonly width: number; readonly height: number; readonly method: ResampleMethod }; readonly output: PixelBuffer }
+  readonly look: { readonly input: { readonly src: PixelBuffer; readonly look: LookId; readonly intensity: number; readonly frame?: RowFrame }; readonly output: PixelBuffer }
+  readonly resample: { readonly input: { readonly src: PixelBuffer; readonly width: number; readonly height: number; readonly method: ResampleMethod; readonly window?: ResampleWindow }; readonly output: PixelBuffer }
   readonly rotate: { readonly input: { readonly src: PixelBuffer; readonly degrees: number; readonly fit: RotateFit; readonly interpolation: Interpolation; readonly background: Rgba8 }; readonly output: PixelBuffer }
   readonly warp: { readonly input: { readonly src: PixelBuffer; readonly inverse: Homography; readonly out: IntRect; readonly interpolation: Interpolation }; readonly output: PixelBuffer }
   readonly histogram: { readonly input: { readonly src: PixelBuffer; readonly mask: MaskBuffer | null }; readonly output: Histogram }

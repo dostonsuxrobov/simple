@@ -6,8 +6,10 @@
 //     a compact buffer first (structured clone would otherwise copy the entire backing buffer).
 //   - Abort: queued jobs leave the queue, running jobs get an 'abort' message; run() rejects with
 //     an Error named 'AbortError' immediately.
-//   - Large jobs of stripe-safe ops (registered margins; 'adjust' by default) are split into
-//     horizontal stripes with overlap and spread across the pool, which also yields honest progress.
+//   - Large jobs of stripe-safe ops (registered margins, and 'look' and 'resample' with `rowAware`) are
+//     split into horizontal stripes with overlap and spread across the pool, which also yields honest
+//     progress. A stripe is copied only when a worker takes it, so at most one stripe per worker is
+//     in flight; the caller must leave `src` alone until the job settles.
 //   - Without Worker (Node tests), or when workers cannot start (CSP, crash on load), handlers run
 //     inline on the calling thread.
 // DOM-free at module level so Node tests can load it.
@@ -23,6 +25,8 @@ import type {
   PixelBuffer,
 } from '../imaging/types.ts'
 import type { ImagingWorkerRequest, ImagingWorkerResponse } from './worker-ops/index.ts'
+import { stripeMargin } from '../imaging/filters.ts'
+import { resampleSourceRows } from '../imaging/resample.ts'
 
 /** Ops whose input carries `src` (and optionally a same-size `mask`) and whose output is a same-size PixelBuffer. */
 export type StripeableOp = 'adjust' | 'filter' | 'look'
@@ -41,10 +45,14 @@ export interface ImagingClientOptions {
   readonly loadInline?: () => Promise<ImagingHandlers>
   /** Stripe-safe ops and their margins. */
   readonly stripeMargins?: StripeMargins
+  /** Split 'look' and 'resample' too: the handlers take the position of a stripe (`frame`, `window`). Default false. */
+  readonly rowAware?: boolean
   /** Jobs larger than this many pixels are striped (when a margin is registered). Default 4 MP. */
   readonly stripeThresholdPixels?: number
   /** How long a new worker may take to report 'ready'. Default 15 s. */
   readonly startTimeoutMs?: number
+  /** Idle workers are stopped after this long without a job (0: never, the default); they restart on the next one. */
+  readonly idleTrimMs?: number
 }
 
 export interface PooledImagingClient extends ImagingClient {
@@ -149,6 +157,19 @@ interface Stripe {
   readonly bottom: number
 }
 
+/** One worker's share of a job: output rows [top, bottom), found `skip` rows down in a result of `rows` rows. */
+interface Part extends Stripe {
+  readonly skip: number
+  readonly rows: number
+  readonly input: () => unknown
+}
+
+interface SplitPlan {
+  readonly width: number
+  readonly height: number
+  readonly parts: readonly Part[]
+}
+
 function isPixelBuffer(value: unknown): value is PixelBuffer {
   const buffer = value as PixelBuffer | null
   return Boolean(buffer && typeof buffer.width === 'number' && typeof buffer.height === 'number'
@@ -184,7 +205,8 @@ function sliceMaskRows(mask: MaskBuffer, top: number, bottom: number): MaskBuffe
 interface Job {
   readonly id: number
   readonly op: ImagingOp
-  input: unknown
+  /** Makes the input when a worker takes the job (stripes are not copied while they wait). */
+  input: (() => unknown) | null
   readonly transfer: boolean
   readonly signal?: AbortSignal
   readonly onProgress?: (fraction: number) => void
@@ -230,6 +252,8 @@ export function createImagingClient(options: ImagingClientOptions = {}): PooledI
   const queue: Job[] = []
   let nextId = 1
   let startFailures = 0
+  const idleTrimMs = options.idleTrimMs ?? 0
+  let idleTimer: ReturnType<typeof setTimeout> | null = null
   let inlineHandlers: Promise<ImagingHandlers> | null = options.inline ? Promise.resolve(options.inline) : null
 
   const settle = (job: Job, outcome: () => void) => {
@@ -257,7 +281,7 @@ export function createImagingClient(options: ImagingClientOptions = {}): PooledI
       if (typeof handler !== 'function') {
         throw namedError('NotSupportedError', `The imaging operation "${String(job.op)}" is not available in this build.`)
       }
-      const output = await handler(job.input, { signal: job.signal, onProgress: job.onProgress })
+      const output = await handler(job.input?.(), { signal: job.signal, onProgress: job.onProgress })
       if (job.signal?.aborted) throw abortError()
       settle(job, () => job.resolve(output))
     } catch (error) {
@@ -348,7 +372,7 @@ export function createImagingClient(options: ImagingClientOptions = {}): PooledI
   const dispatch = (slot: Slot, job: Job) => {
     const buffers = new Set<ArrayBuffer>()
     try {
-      const input = prepareTransfer(job.input, job.transfer, buffers)
+      const input = prepareTransfer(job.input?.(), job.transfer, buffers)
       job.input = null
       slot.job = job
       job.slot = slot
@@ -360,7 +384,23 @@ export function createImagingClient(options: ImagingClientOptions = {}): PooledI
     }
   }
 
+  /** (Re)starts the countdown that stops the idle workers; any new job cancels it. */
+  function scheduleTrim(): void {
+    if (idleTimer) clearTimeout(idleTimer)
+    idleTimer = null
+    if (!(idleTrimMs > 0) || state !== 'workers' || !slots.length || queue.length || slots.some((slot) => slot.job)) return
+    const timer: unknown = setTimeout(() => { idleTimer = null; client.trim() }, idleTrimMs)
+    const unref = (timer as { unref?: () => void }).unref
+    if (typeof unref === 'function') unref.call(timer)
+    idleTimer = timer as ReturnType<typeof setTimeout>
+  }
+
   function pump(): void {
+    schedule()
+    scheduleTrim()
+  }
+
+  function schedule(): void {
     if (state === 'disposed') return
     if (state === 'inline') {
       while (queue.length) void runInline(queue.shift() as Job)
@@ -379,7 +419,7 @@ export function createImagingClient(options: ImagingClientOptions = {}): PooledI
     }
   }
 
-  const enqueue = (op: ImagingOp, input: unknown, runOptions: ImagingRunOptions): Promise<unknown> => {
+  const enqueue = (op: ImagingOp, input: () => unknown, runOptions: ImagingRunOptions): Promise<unknown> => {
     if (state === 'disposed') return Promise.reject(abortError('The imaging service was closed.'))
     const signal = runOptions.signal
     if (signal?.aborted) return Promise.reject(abortError())
@@ -417,17 +457,16 @@ export function createImagingClient(options: ImagingClientOptions = {}): PooledI
     })
   }
 
-  const runStriped = async (op: ImagingOp, input: StripeSource, stripes: Stripe[], margin: number, runOptions: ImagingRunOptions): Promise<PixelBuffer> => {
-    const { src, mask } = input
-    const width = src.width
-    const output = new Uint8ClampedArray(width * src.height * 4)
-    const fractions = new Float64Array(stripes.length)
+  const runSplit = async (op: ImagingOp, plan: SplitPlan, runOptions: ImagingRunOptions): Promise<PixelBuffer> => {
+    const { width, height, parts } = plan
+    const output = new Uint8ClampedArray(width * height * 4)
+    const fractions = new Float64Array(parts.length)
     let reported = -1
     const report = () => {
       if (!runOptions.onProgress) return
       let done = 0
-      for (let index = 0; index < stripes.length; index += 1) done += fractions[index] * (stripes[index].bottom - stripes[index].top)
-      const fraction = Math.min(1, done / src.height)
+      for (let index = 0; index < parts.length; index += 1) done += fractions[index] * (parts[index].bottom - parts[index].top)
+      const fraction = Math.min(1, done / height)
       if (fraction < 1 && fraction - reported < 0.01) return
       if (fraction <= reported) return
       reported = fraction
@@ -437,20 +476,17 @@ export function createImagingClient(options: ImagingClientOptions = {}): PooledI
     const onAbort = () => controller.abort()
     runOptions.signal?.addEventListener('abort', onAbort, { once: true })
     try {
-      await Promise.all(stripes.map(async (stripe, index) => {
-        const top = Math.max(0, stripe.top - margin)
-        const bottom = Math.min(src.height, stripe.bottom + margin)
-        const part = { ...input, src: sliceRows(src, top, bottom), ...(mask ? { mask: sliceMaskRows(mask, top, bottom) } : {}) }
-        const result = await enqueue(op, part, {
+      await Promise.all(parts.map(async (part, index) => {
+        const result = await enqueue(op, part.input, {
           signal: controller.signal,
           transfer: true,
           onProgress: (fraction) => { fractions[index] = fraction; report() },
         })
-        if (!isPixelBuffer(result) || result.width !== width || result.height !== bottom - top) {
+        if (!isPixelBuffer(result) || result.width !== width || result.height !== part.rows) {
           throw new Error(`The imaging operation "${op}" returned a buffer of the wrong size.`)
         }
         const rowBytes = width * 4
-        output.set(result.data.subarray((stripe.top - top) * rowBytes, (stripe.bottom - top) * rowBytes), stripe.top * rowBytes)
+        output.set(result.data.subarray(part.skip * rowBytes, (part.skip + part.bottom - part.top) * rowBytes), part.top * rowBytes)
         fractions[index] = 1
         report()
       }))
@@ -460,11 +496,64 @@ export function createImagingClient(options: ImagingClientOptions = {}): PooledI
     } finally {
       runOptions.signal?.removeEventListener('abort', onAbort)
     }
-    return { width, height: src.height, data: output }
+    return { width, height, data: output }
   }
 
-  const stripePlan = (op: ImagingOp, input: unknown): { stripes: Stripe[]; margin: number } | null => {
-    if (state !== 'workers' || maxWorkers < 2) return null
+  /** A look needs no context rows, only each stripe's place in the image (the vignette). */
+  const lookPlan = (input: ImagingInput<'look'>): SplitPlan | null => {
+    const { src } = input
+    if (!isPixelBuffer(src) || src.width * src.height <= stripeThreshold) return null
+    const stripes = planStripes(src.width, src.height, 0, maxWorkers)
+    if (!stripes) return null
+    return {
+      width: src.width,
+      height: src.height,
+      parts: stripes.map(({ top, bottom }) => ({
+        top,
+        bottom,
+        skip: 0,
+        rows: bottom - top,
+        input: () => ({ ...input, src: sliceRows(src, top, bottom), frame: { top, height: src.height } }),
+      })),
+    }
+  }
+
+  /** Output stripes of a resize, each with exactly the source rows it reads. */
+  const resamplePlan = (input: ImagingInput<'resample'>): SplitPlan | null => {
+    const { src, width, height, method } = input
+    if (!isPixelBuffer(src) || !Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1) return null
+    if (width === src.width && height === src.height) return null
+    const work = Math.max(src.width * src.height, width * height)
+    if (work <= stripeThreshold) return null
+    const count = Math.min(height, Math.max(maxWorkers, Math.min(MAX_STRIPES, Math.ceil(work / TARGET_STRIPE_PIXELS))))
+    if (count < 2) return null
+    const step = Math.ceil(height / count)
+    const parts: Part[] = []
+    let read = 0
+    for (let top = 0; top < height; top += step) {
+      const bottom = Math.min(height, top + step)
+      const source = resampleSourceRows(src.height, height, method, top, bottom)
+      read += source.bottom - source.top
+      parts.push({
+        top,
+        bottom,
+        skip: 0,
+        rows: bottom - top,
+        input: () => ({
+          ...input,
+          src: sliceRows(src, source.top, source.bottom),
+          window: { startRow: top, endRow: bottom, sourceTop: source.top, sourceHeight: src.height },
+        }),
+      })
+    }
+    // Stripes that mostly repeat each other's rows are slower than one run.
+    return read <= src.height * 2 ? { width, height, parts } : null
+  }
+
+  const splitPlan = (op: ImagingOp, input: unknown): SplitPlan | null => {
+    if (state !== 'workers' || maxWorkers < 2 || !input) return null
+    if (options.rowAware && op === 'look') return lookPlan(input as ImagingInput<'look'>)
+    if (options.rowAware && op === 'resample') return resamplePlan(input as ImagingInput<'resample'>)
     const marginOf = margins.get(op)
     const source = input as StripeSource | null
     if (!marginOf || !source || !isPixelBuffer(source.src)) return null
@@ -477,7 +566,21 @@ export function createImagingClient(options: ImagingClientOptions = {}): PooledI
     if (margin === null || !Number.isFinite(margin) || margin < 0) return null
     const rows = Math.ceil(margin)
     const stripes = planStripes(width, height, rows, maxWorkers)
-    return stripes ? { stripes, margin: rows } : null
+    if (!stripes) return null
+    return {
+      width,
+      height,
+      parts: stripes.map((stripe) => {
+        const top = Math.max(0, stripe.top - rows)
+        const bottom = Math.min(height, stripe.bottom + rows)
+        return {
+          ...stripe,
+          skip: stripe.top - top,
+          rows: bottom - top,
+          input: () => ({ ...source, src: sliceRows(source.src, top, bottom), ...(mask ? { mask: sliceMaskRows(mask, top, bottom) } : {}) }),
+        }
+      }),
+    }
   }
 
   const client: PooledImagingClient = {
@@ -490,9 +593,9 @@ export function createImagingClient(options: ImagingClientOptions = {}): PooledI
     run<K extends ImagingOp>(op: K, input: ImagingInput<K>, runOptions: ImagingRunOptions = {}): Promise<ImagingOutput<K>> {
       if (state === 'disposed') return Promise.reject(abortError('The imaging service was closed.'))
       if (runOptions.signal?.aborted) return Promise.reject(abortError())
-      const plan = stripePlan(op, input)
-      if (plan) return runStriped(op, input as unknown as StripeSource, plan.stripes, plan.margin, runOptions) as Promise<ImagingOutput<K>>
-      return enqueue(op, input, runOptions) as Promise<ImagingOutput<K>>
+      const plan = splitPlan(op, input)
+      if (plan) return runSplit(op, plan, runOptions) as Promise<ImagingOutput<K>>
+      return enqueue(op, () => input, runOptions) as Promise<ImagingOutput<K>>
     },
     setStripeMargin(op, margin) {
       if (margin) margins.set(op, margin as (input: never) => number | null)
@@ -507,6 +610,7 @@ export function createImagingClient(options: ImagingClientOptions = {}): PooledI
     dispose() {
       if (state === 'disposed') return
       state = 'disposed'
+      if (idleTimer) clearTimeout(idleTimer)
       const jobs = [...queue, ...slots.map((slot) => slot.job).filter((job): job is Job => Boolean(job))]
       queue.length = 0
       for (const slot of slots) terminate(slot)
@@ -519,10 +623,14 @@ export function createImagingClient(options: ImagingClientOptions = {}): PooledI
 
 let sharedClient: PooledImagingClient | null = null
 
-/** The app-wide pool (created lazily; workers start on the first job). 'adjust' is striped by default. */
+/** The app-wide pool (created lazily; workers start on the first job and stop after half a minute without one). */
 export function getImagingClient(): PooledImagingClient {
   if (!sharedClient || sharedClient.mode === 'disposed') {
-    sharedClient = createImagingClient({ stripeMargins: { adjust: () => 0 } })
+    sharedClient = createImagingClient({
+      stripeMargins: { adjust: () => 0, filter: (input) => stripeMargin(input.spec) },
+      rowAware: true,
+      idleTrimMs: 30_000,
+    })
   }
   return sharedClient
 }

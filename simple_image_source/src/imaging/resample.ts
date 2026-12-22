@@ -5,7 +5,7 @@
 // periodic, so a 2x reduction of a one-pixel checkerboard is uniform grey; when enlarging, the edge sample
 // repeats so gradients stay monotone up to the border. Rows stream through the stages with small row
 // caches, so peak memory is about the output buffer plus a few rows, whatever the scale. Pure and DOM-free.
-import type { OpOptions, PixelBuffer, ResampleMethod } from './types.ts'
+import type { OpOptions, PixelBuffer, ResampleMethod, ResampleWindow } from './types.ts'
 import { assertBuffer, chunkRowsFor, cloneBuffer, createBuffer, finishedRun, runRowsSync, throwIfAborted, unpremultiplyInto } from './buffer.ts'
 import type { RowRun } from './buffer.ts'
 
@@ -174,13 +174,14 @@ interface RowSource {
   read(y: number, target: Float32Array): void
 }
 
-function pixelRows(src: PixelBuffer): RowSource {
-  const { width, height, data } = src
+/** `top`: the row of the whole image that the first row of `src` is; `height`: rows of the whole image. */
+function pixelRows(src: PixelBuffer, top = 0, height = src.height): RowSource {
+  const { width, data } = src
   return {
     width,
     height,
     read(y, target) {
-      const base = y * width * 4
+      const base = (y - top) * width * 4
       for (let j = 0; j < width * 4; j += 4) {
         const a = data[base + j + 3]
         if (a === 255) {
@@ -306,14 +307,43 @@ function contributionsFor(filter: AxisFilter, inLength: number, outLength: numbe
   return kernelContributions(inLength, outLength, KERNELS[filter])
 }
 
+/**
+ * The source rows [top, bottom) that output rows [startRow, endRow) of a resize read. A worker given only those
+ * rows, with the matching ResampleWindow, computes exactly the bytes of the whole-image run.
+ */
+export function resampleSourceRows(inHeight: number, outHeight: number, method: ResampleMethod, startRow: number, endRow: number): { top: number; bottom: number } {
+  if (method === 'nearest') return { top: nearestRow(startRow, inHeight, outHeight), bottom: nearestRow(endRow - 1, inHeight, outHeight) + 1 }
+  const stages: Contributions[] = []
+  let current = inHeight
+  for (const step of axisPlan(method, inHeight, outHeight)) {
+    stages.push(contributionsFor(step.filter, current, step.length))
+    current = step.length
+  }
+  let top = startRow
+  let bottom = endRow
+  for (const { low, high } of stages.reverse()) {
+    let first = Infinity
+    let last = -Infinity
+    for (let row = top; row < bottom; row += 1) {
+      if (low[row] < first) first = low[row]
+      if (high[row] > last) last = high[row]
+    }
+    top = first
+    bottom = last + 1
+  }
+  return { top, bottom }
+}
+
 const MAX_SIDE = 1 << 17
 const MAX_PIXELS = 1 << 28
 
 /**
  * The resumable form of resample (worker handlers run it in chunks). Rows stream through row caches, so
  * process() must be called with consecutive, increasing row ranges.
+ * With `window`, `src` holds only some rows of the image and only output rows [startRow, endRow) are made
+ * (resampleSourceRows says which rows are needed); width and height stay those of the whole result.
  */
-export function startResample(src: PixelBuffer, width: number, height: number, method: ResampleMethod = 'auto'): RowRun {
+export function startResample(src: PixelBuffer, width: number, height: number, method: ResampleMethod = 'auto', window?: ResampleWindow): RowRun {
   assertBuffer(src)
   if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1) {
     throw new RangeError(`Invalid target size ${width} x ${height}.`)
@@ -322,33 +352,37 @@ export function startResample(src: PixelBuffer, width: number, height: number, m
     throw new RangeError(`The target size ${width} x ${height} is too large.`)
   }
   if (src.width < 1 || src.height < 1) throw new RangeError('Cannot resize an empty image.')
-  if (width === src.width && height === src.height) return finishedRun(cloneBuffer(src))
+  const { startRow: firstRow, endRow: lastRow, sourceTop, sourceHeight } = window ?? { startRow: 0, endRow: height, sourceTop: 0, sourceHeight: src.height }
+  if (window && !(firstRow >= 0 && firstRow < lastRow && lastRow <= height && sourceTop >= 0 && sourceTop + src.height <= sourceHeight)) {
+    throw new RangeError('The rows to resize are outside the image.')
+  }
+  if (!window && width === src.width && height === src.height) return finishedRun(cloneBuffer(src))
   const chosen: ResampleMethod = method === 'nearest' || method === 'bilinear' || method === 'bicubic' || method === 'lanczos3' || method === 'area' ? method : 'auto'
-  if (chosen === 'nearest') return finishedRun(nearestResize(src, width, height))
+  if (chosen === 'nearest') return finishedRun(nearestResize(src, width, height, firstRow, lastRow, sourceTop, sourceHeight))
 
-  let source = pixelRows(src)
+  let source = pixelRows(src, sourceTop, sourceHeight)
   let currentWidth = src.width
   for (const step of axisPlan(chosen, src.width, width)) {
     source = horizontalStage(source, contributionsFor(step.filter, currentWidth, step.length))
     currentWidth = step.length
   }
-  let currentHeight = src.height
-  for (const step of axisPlan(chosen, src.height, height)) {
+  let currentHeight = sourceHeight
+  for (const step of axisPlan(chosen, sourceHeight, height)) {
     source = verticalStage(source, contributionsFor(step.filter, currentHeight, step.length))
     currentHeight = step.length
   }
-  const output = createBuffer(width, height)
+  const output = createBuffer(width, lastRow - firstRow)
   const row = new Float32Array(width * 4)
   const pipeline = source
   let next = 0
   return {
     output,
-    rows: height,
+    rows: lastRow - firstRow,
     chunkRows: chunkRowsFor(width, 1 << 18),
     process(startRow, endRow) {
       if (startRow !== next) throw new RangeError('Resample rows must be processed in order.')
       for (let y = startRow; y < endRow; y += 1) {
-        pipeline.read(y, row)
+        pipeline.read(firstRow + y, row)
         unpremultiplyInto(row, 0, output.data, y * width * 4, width)
       }
       next = endRow
@@ -367,14 +401,18 @@ export function resample(src: PixelBuffer, width: number, height: number, method
   return runRowsSync(startResample(src, width, height, method), options)
 }
 
-function nearestResize(src: PixelBuffer, width: number, height: number): PixelBuffer {
-  const out = createBuffer(width, height)
+function nearestRow(row: number, inHeight: number, outHeight: number): number {
+  return Math.min(inHeight - 1, Math.floor(((row + 0.5) * inHeight) / outHeight))
+}
+
+function nearestResize(src: PixelBuffer, width: number, height: number, firstRow: number, lastRow: number, sourceTop: number, sourceHeight: number): PixelBuffer {
+  const out = createBuffer(width, lastRow - firstRow)
   const xs = new Int32Array(width)
   for (let x = 0; x < width; x += 1) xs[x] = Math.min(src.width - 1, Math.floor(((x + 0.5) * src.width) / width))
   const s = src.data
   const d = out.data
-  for (let y = 0; y < height; y += 1) {
-    const sy = Math.min(src.height - 1, Math.floor(((y + 0.5) * src.height) / height))
+  for (let y = 0; y < out.height; y += 1) {
+    const sy = nearestRow(firstRow + y, sourceHeight, height) - sourceTop
     const sourceRow = sy * src.width
     const targetRow = y * width
     for (let x = 0; x < width; x += 1) {

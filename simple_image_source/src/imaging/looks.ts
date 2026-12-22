@@ -1,8 +1,8 @@
 // src/imaging/looks.ts (WP2)
 // Simple mode's one-click looks: each is a short list of adjustment specs plus an optional vignette, blended
 // with the original by an intensity of 0..100 %. Pure and DOM-free. The vignette depends on the position in
-// the whole image, so a look must run on the whole image (never striped).
-import type { AdjustmentSpec, CurvePoint, LookId, OpOptions, PixelBuffer } from './types.ts'
+// the whole image, so a run on a stripe needs its RowFrame.
+import type { AdjustmentSpec, CurvePoint, LookId, OpOptions, PixelBuffer, RowFrame } from './types.ts'
 import { startAdjustments } from './adjustments.ts'
 import { assertBuffer, chunkRowsFor, cloneBuffer, finishedRun, runRowsSync, throwIfAborted } from './buffer.ts'
 import type { RowRun } from './buffer.ts'
@@ -103,14 +103,15 @@ export const LOOKS: Readonly<Record<LookId, LookDefinition>> = deepFreeze({
 
 /**
  * Darkens towards the corners in place, rows [startRow, endRow) only (default all): factor
- * 1 - amount * smoothstep((r - 0.35) / 0.65) with r = 1 at the corners of the whole buffer.
+ * 1 - amount * smoothstep((r - 0.35) / 0.65) with r = 1 at the corners of the whole image (`frame`, by
+ * default the buffer itself).
  */
-export function applyVignette(buffer: PixelBuffer, amount: number, startRow = 0, endRow = buffer.height): void {
+export function applyVignette(buffer: PixelBuffer, amount: number, startRow = 0, endRow = buffer.height, frame: RowFrame = { top: 0, height: buffer.height }): void {
   const strength = amount >= 1 ? 1 : amount > 0 ? amount : 0
   if (strength === 0) return
   const { width, height, data } = buffer
   const halfX = width / 2
-  const halfY = height / 2
+  const halfY = frame.height / 2
   const columns = new Float64Array(width)
   for (let x = 0; x < width; x += 1) {
     const d = (x + 0.5 - halfX) / halfX
@@ -119,7 +120,7 @@ export function applyVignette(buffer: PixelBuffer, amount: number, startRow = 0,
   const first = Math.max(0, startRow)
   const last = Math.min(height, endRow)
   for (let y = first; y < last; y += 1) {
-    const dy = (y + 0.5 - halfY) / halfY
+    const dy = (frame.top + y + 0.5 - halfY) / halfY
     const rowTerm = (dy * dy) / 2
     for (let x = 0; x < width; x += 1) {
       const r = Math.sqrt(columns[x] + rowTerm)
@@ -134,8 +135,8 @@ export function applyVignette(buffer: PixelBuffer, amount: number, startRow = 0,
   }
 }
 
-/** The resumable form of applyLook (worker handlers run it in chunks of rows). */
-export function startLook(src: PixelBuffer, look: LookId, intensity = 100): RowRun {
+/** The resumable form of applyLook (worker handlers run it in chunks of rows). `frame`: where `src` is in the whole image. */
+export function startLook(src: PixelBuffer, look: LookId, intensity = 100, frame?: RowFrame): RowRun {
   assertBuffer(src)
   if (!Object.prototype.hasOwnProperty.call(LOOKS, look)) throw new RangeError(`Unknown look "${String(look)}".`)
   const definition = LOOKS[look]
@@ -152,7 +153,7 @@ export function startLook(src: PixelBuffer, look: LookId, intensity = 100): RowR
     chunkRows: chunkRowsFor(src.width, 1 << 19),
     process(startRow, endRow) {
       adjust.process(startRow, endRow)
-      applyVignette(output, definition.vignette, startRow, endRow)
+      applyVignette(output, definition.vignette, startRow, endRow, frame)
       if (amount >= 1) return
       for (let i = startRow * rowBytes, stop = endRow * rowBytes; i < stop; i += 4) {
         out[i] = original[i] + (out[i] - original[i]) * amount

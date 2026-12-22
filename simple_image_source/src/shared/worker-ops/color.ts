@@ -13,7 +13,7 @@
 // Stripe safety for workerClient striping (stripes do not know their absolute row): 'adjust' is a point
 // operation (margin 0; only a dithered Gradient Map's +-0.5 level noise pattern restarts per stripe);
 // 'filter' is stripe-exact with imaging/filters.ts stripeMargin(spec) (null when it needs absolute rows);
-// 'look' must not be striped (its vignette depends on the position in the whole image).
+// 'look' and 'resample' are stripe-exact when told where the stripe is (`frame`, `window`).
 import type { ImagingHandlers, OpOptions } from '../../imaging/types.ts'
 import { startAdjustments } from '../../imaging/adjustments.ts'
 import { autoEnhance } from '../../imaging/autoEnhance.ts'
@@ -45,14 +45,14 @@ export const handlers: ImagingHandlers = Object.freeze({
     return runRowsAsync(startFilter(src, spec, mask ?? null), options)
   },
   look: (input, options) => {
-    const { src, look, intensity } = requireInput(input, 'look')
+    const { src, look, intensity, frame } = requireInput(input, 'look')
     checkpoint(options)
-    return runRowsAsync(startLook(src, look, typeof intensity === 'number' ? intensity : 100), options)
+    return runRowsAsync(startLook(src, look, typeof intensity === 'number' ? intensity : 100, frame), options)
   },
   resample: (input, options) => {
-    const { src, width, height, method } = requireInput(input, 'resample')
+    const { src, width, height, method, window } = requireInput(input, 'resample')
     checkpoint(options)
-    return runRowsAsync(startResample(src, width, height, method ?? 'auto'), options)
+    return runRowsAsync(startResample(src, width, height, method ?? 'auto', window), options)
   },
   rotate: (input, options) => {
     const { src, degrees, fit, interpolation, background } = requireInput(input, 'rotate')

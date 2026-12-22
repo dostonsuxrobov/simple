@@ -39,6 +39,7 @@ import type { ImagePrintSettings } from '../electron/print-layout.mjs'
 import type { ExportFormat, OpenImage, RevisionClock, SaveFormat } from './shared/session.ts'
 import './styles.css'
 import './simple/simple.css'
+import { carriesImages } from './advanced/dropTransfer.ts'
 import { pixelsHaveAlpha, useAdvancedMode } from './advanced/useAdvancedMode.tsx'
 import type { LookId, PixelBuffer, QuickAdjust, ResampleMethod } from './imaging/types.ts'
 import { cropBuffer, hasTransparency } from './imaging/buffer.ts'
@@ -110,7 +111,6 @@ interface OpenPayloadExtras {
   pdfPreview?: boolean
 }
 /** A PDF dropped on the Advanced editor adds at most this many pages as layers. */
-const PDF_LAYER_PAGES = 10
 /** Per-document facts, keyed by documentIdRef so a load elsewhere (WP1's PSD open) can never leave stale data. */
 interface DocumentMeta {
   documentId: number
@@ -151,6 +151,11 @@ const PASTED_NAME = 'Pasted image.png'
  * The letter of a shortcut by physical key when Ctrl/Cmd is held, so Ctrl+S, Ctrl+Z and the
  * rest work on Cyrillic, Greek, Hebrew, Arabic and other non-Latin layouts too.
  */
+/** Over an open picture the right half of the window adds a dropped file as a layer, the left half opens it. */
+function dropsAsLayer(event: { readonly clientX: number }) {
+  return event.clientX >= window.innerWidth / 2
+}
+
 function shortcutKey(event: KeyboardEvent) {
   const key = event.key.toLowerCase()
   if ((event.ctrlKey || event.metaKey) && /^Key[A-Z]$/.test(event.code) && !/^[a-z]$/.test(key)) return event.code.slice(3).toLowerCase()
@@ -282,6 +287,8 @@ function App() {
   const [historyVersion, setHistoryVersion] = useState(0)
   const [isMaximized, setIsMaximized] = useState(false)
   const [draggingFile, setDraggingFile] = useState(false)
+  /** The dragged file is over the "Add as layer" half of the drop choice. */
+  const [dropAsLayer, setDropAsLayer] = useState(false)
   useEffect(() => {
     const clear = () => setDraggingFile(false)
     const onLeave = (event: DragEvent) => { if (!event.relatedTarget) clear() }
@@ -754,12 +761,13 @@ function App() {
       const beforeState = currentState()
       const before = readCanvasPixels(canvas)
       const turned = await getImagingClient().run('rotate', {
-        src: { width: before.width, height: before.height, data: new Uint8ClampedArray(before.data) },
+        src: before,
         degrees: angle,
         fit: 'expand',
         interpolation: 'bicubic',
         background: { r: 0, g: 0, b: 0, a: 0 },
-      }, { onProgress: progress, signal: ticket.signal })
+        // `before` stays here for Undo.
+      }, { onProgress: progress, signal: ticket.signal, transfer: false })
       const rect = toIntegerRect(box, { width: turned.width, height: turned.height })
       const result = cropBuffer(turned, rect)
       replaceWithResult(ticket, 'Straighten', before, beforeState, result, hasTransparency(result))
@@ -827,11 +835,11 @@ function App() {
       const beforeState = currentState()
       const before = readCanvasPixels(canvas)
       const result = await getImagingClient().run('resample', {
-        src: { width: before.width, height: before.height, data: new Uint8ClampedArray(before.data) },
+        src: before,
         width,
         height,
         method,
-      }, { onProgress: progress, signal: ticket.signal })
+      }, { onProgress: progress, signal: ticket.signal, transfer: false })
       replaceWithResult(ticket, 'Resize', before, beforeState, result, beforeState.hasAlpha ? hasTransparency(result) : false)
       return true
     })
@@ -863,13 +871,13 @@ function App() {
       const before = readCanvasPixels(canvas)
       const look = hasLook(pending)
       const quick = !isNeutralQuick(pending.quick)
-      let result: PixelBuffer = { width: before.width, height: before.height, data: new Uint8ClampedArray(before.data) }
+      let result = before
       const client = getImagingClient()
       if (quick) {
-        result = await client.run('adjust', { src: result, specs: [quickSpec(pending.quick)], mask: null, opacity: 1 }, { onProgress: (fraction) => progress(look ? fraction / 2 : fraction), signal: ticket.signal })
+        result = await client.run('adjust', { src: result, specs: [quickSpec(pending.quick)], mask: null, opacity: 1 }, { onProgress: (fraction) => progress(look ? fraction / 2 : fraction), signal: ticket.signal, transfer: false })
       }
       if (look) {
-        result = await client.run('look', { src: result, look: pending.look, intensity: pending.intensity }, { onProgress: (fraction) => progress(quick ? 0.5 + fraction / 2 : fraction), signal: ticket.signal })
+        result = await client.run('look', { src: result, look: pending.look, intensity: pending.intensity }, { onProgress: (fraction) => progress(quick ? 0.5 + fraction / 2 : fraction), signal: ticket.signal, transfer: result !== before })
       }
       replaceWithResult(ticket, look && !quick ? 'Look' : 'Adjust', before, beforeState, result, beforeState.hasAlpha)
       return true
@@ -1220,73 +1228,6 @@ function App() {
       notify(error instanceof Error ? error.message : 'The dropped image could not be opened.', 'error')
     }
   }, [loadPayload, notify, pdfPreviewPayload])
-
-  /** Advanced mode: each dropped image (or PDF page) becomes a new layer above the active one (one undo step each). */
-  const placeDroppedFiles = useCallback(async (files: File[]) => {
-    const handle = advanced.handle
-    if (!handle || !files.length) return
-    let placed = 0
-    let failure = ''
-    let note = ''
-    /** The editor refused a layer and already said why: no success message on top of that. */
-    let refused = false
-    for (const file of files) {
-      const extension = file.name.split('.').pop()?.toLowerCase() || ''
-      let url = ''
-      try {
-        if (extension === 'pdf') {
-          // Each page becomes a layer (the first ten of a long document).
-          const { renderPdfPages } = await import('./pdf-pages.ts')
-          const stem = file.name.replace(/\.[^.]+$/, '') || 'PDF'
-          let added = 0
-          // One page at a time, placed as it is drawn; a refused layer (the document is full) ends the run.
-          const rendered = await renderPdfPages(new Uint8Array(await file.arrayBuffer()), PDF_LAYER_PAGES, (page, pageCount) => {
-            if (!handle.placeImage({ width: page.width, height: page.height, data: page.data }, pageCount > 1 ? `${stem} p${page.page}` : stem)) { refused = true; return false }
-            added += 1
-            return true
-          })
-          placed += added
-          if (!refused && rendered.pageCount > added) note = `Added the first ${added} of ${rendered.pageCount} pages of ${file.name} as layers.`
-          continue
-        }
-        if (extension === 'psd') throw new Error(`${file.name} is a layered document. Open it on its own instead.`)
-        if (!SUPPORTED.includes(extension)) throw new Error(`.${extension || '?'} images are not supported.`)
-        // Windows does not always report a type, and an SVG only decodes with one.
-        const source = file.type || extension !== 'svg' ? file : new Blob([await file.arrayBuffer()], { type: 'image/svg+xml' })
-        url = URL.createObjectURL(source)
-        const decoded = new Image()
-        decoded.decoding = 'async'
-        decoded.src = url
-        await decoded.decode()
-        const width = decoded.naturalWidth
-        const height = decoded.naturalHeight
-        if (!width || !height) throw new Error(`${file.name} has no drawable pixels.`)
-        if (width > MAX_CANVAS_DIMENSION || height > MAX_CANVAS_DIMENSION || width * height > MAX_CANVAS_PIXELS) {
-          throw new Error(`${file.name} is too large to add. The limit is 50 megapixels and 20,000 pixels per side.`)
-        }
-        const scratch = new OffscreenCanvas(width, height)
-        try {
-          const context = scratch.getContext('2d', { willReadFrequently: true })
-          if (!context) throw new Error(`${file.name} could not be read.`)
-          context.drawImage(decoded, 0, 0)
-          const pixels = context.getImageData(0, 0, width, height)
-          if (handle.placeImage({ width, height, data: pixels.data }, file.name.replace(/\.[^.]+$/, '') || 'Layer')) placed += 1
-          else refused = true
-        } finally {
-          scratch.width = 1
-          scratch.height = 1
-        }
-      } catch (error) {
-        failure = error instanceof Error && error.message && !/decod/i.test(error.message) ? error.message : `${file.name} could not be read as an image.`
-      } finally {
-        if (url) URL.revokeObjectURL(url)
-      }
-    }
-    if (failure) notify(failure, 'error')
-    else if (refused) { /* the editor's own message stands */ }
-    else if (note) notify(note)
-    else if (placed > 1) notify(`Added ${placed} layers`)
-  }, [advanced.handle, notify])
 
   /** A small modal with explicit choices; resolves with the chosen value or 'cancel'. */
   const askChoice = useCallback((title: string, detail: string, tone: ChoiceState['tone'], options: ChoiceOption[]) => new Promise<string>((resolve) => {
@@ -1890,14 +1831,14 @@ function App() {
       event.stopPropagation()
       return
     }
-    // In Advanced a drop adds to the open document: every dropped image becomes a new layer.
-    if (advanced.mode === 'advanced') {
-      void placeDroppedFiles(Array.from(event.dataTransfer.files))
+    // In the layer editor a drop adds to the open document; over a picture, the right half of the window does.
+    if (advanced.mode === 'advanced' || (image && dropsAsLayer(event))) {
+      void advanced.dropAsLayers(event.dataTransfer)
       return
     }
     const file = event.dataTransfer.files[0]
     if (file) void openDroppedFile(file)
-  }, [advanced.mode, openDroppedFile, placeDroppedFiles])
+  }, [advanced, image, openDroppedFile])
 
   const confirmDiscard = useCallback(async () => {
     const action = confirmState?.action
@@ -2283,9 +2224,14 @@ function App() {
         if (printSnapshot) {
           event.dataTransfer.dropEffect = 'none'
           setDraggingFile(false)
-        } else setDraggingFile(true)
+        } else if (advanced.mode === 'simple' && carriesImages(event.dataTransfer)) setDraggingFile(true)
       }}
-      onDragOver={(event) => { event.preventDefault(); if (printSnapshot) event.dataTransfer.dropEffect = 'none' }}
+      onDragOver={(event) => {
+        event.preventDefault()
+        if (printSnapshot) event.dataTransfer.dropEffect = 'none'
+        else setDropAsLayer(dropsAsLayer(event))
+      }}
+      onDragLeave={(event) => { if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) setDraggingFile(false) }}
       onDrop={handleDrop}
     >
       <header className="titlebar" data-print-background aria-hidden={printSnapshot ? true : undefined}>
@@ -2597,10 +2543,13 @@ function App() {
       {advanced.view}
 
       {draggingFile && (
-        <div className="drop-overlay" onDragLeave={(event) => { if (event.currentTarget === event.target) setDraggingFile(false) }}>
-          {advanced.mode === 'advanced'
-            ? <div><ImagePlus /><strong>Drop to add as a layer</strong><span>Each image becomes a new layer in this document.</span></div>
-            : <div><ImagePlus /><strong>Drop to open</strong><span>Your current image stays safe until you confirm.</span></div>}
+        <div className={`drop-overlay ${image ? 'has-choice' : ''}`}>
+          {image ? (
+              <>
+                <div className={dropAsLayer ? '' : 'is-target'}><FolderOpen /><strong>Open</strong><span>Your current image stays safe until you confirm.</span></div>
+                <div className={dropAsLayer ? 'is-target' : ''}><Layers /><strong>Add as layer</strong><span>Puts it on top of this picture, to move and resize.</span></div>
+              </>
+            ) : <div><ImagePlus /><strong>Drop to open</strong><span>Your current image stays safe until you confirm.</span></div>}
         </div>
       )}
       {contextMenu && image && (
