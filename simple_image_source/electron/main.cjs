@@ -111,8 +111,14 @@ const STAMPS_PER_WINDOW = 200
 const MAX_REMEMBERED_METADATA_BYTES = 32 * 1024 * 1024
 const openedSources = new Map()
 
-function digestOf(bytes) {
-  return crypto.createHash('sha256').update(bytes).digest('hex')
+/** SHA-256 off the main thread, so a large photo never stalls the window. */
+async function digestOf(bytes) {
+  return Buffer.from(await crypto.webcrypto.subtle.digest('SHA-256', bytes)).toString('hex')
+}
+
+/** The bytes for the reply, without a copy unless they share their memory with others (IPC would send all of it). */
+function ownBytes(bytes) {
+  return bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? new Uint8Array(bytes.buffer) : new Uint8Array(bytes)
 }
 
 function rememberSource(sender, entry) {
@@ -137,6 +143,11 @@ function knownDisk(source, filePath) {
   return source?.disks.find((disk) => dialogs.samePath(disk.path, filePath)) || null
 }
 
+/** A freshly opened file's hash may still be on its way. */
+async function stampOf(disk, source) {
+  return disk.stamp.sha256 ? disk.stamp : { ...disk.stamp, sha256: await source.digest }
+}
+
 function rememberDisk(source, filePath, stamp) {
   source.disks = [...source.disks.filter((disk) => !dialogs.samePath(disk.path, filePath)), { path: filePath, stamp: { ...stamp } }].slice(-8)
 }
@@ -150,6 +161,53 @@ function metadataFormat(format) {
   return ['jpeg', 'png', 'webp', 'avif', 'psd'].includes(format)
 }
 
+// Holding Next asks for many images and shows only the last one: the reads that were overtaken stop early.
+// Only requests marked `latest` (the picture to show next) take part; layers and read-ahead always finish.
+const newestOpen = new Map()
+
+function openTurn(sender, latest) {
+  if (!latest || typeof sender?.id !== 'number') return () => {}
+  const { id } = sender
+  if (!newestOpen.has(id)) sender.once?.('destroyed', () => newestOpen.delete(id))
+  const turn = (newestOpen.get(id) || 0) + 1
+  newestOpen.set(id, turn)
+  return () => {
+    if ((newestOpen.get(id) || turn) !== turn) throw new Error('Another image was opened instead.')
+  }
+}
+
+// #region folder listings (Next and Previous)
+const FOLDER_CACHE_SIZE = 8
+/** A folder changed this recently may change again within the same clock tick: list it anew. */
+const FOLDER_SETTLED_MS = 2000
+const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
+const folderListings = new Map()
+
+/** The images of a folder in Next/Previous order, read again only after the folder changed. */
+async function listImages(directory) {
+  const { mtimeMs } = await fs.stat(directory)
+  const known = folderListings.get(directory)
+  folderListings.delete(directory)
+  if (known && known.mtimeMs === mtimeMs) {
+    folderListings.set(directory, known)
+    return known.paths
+  }
+  const entries = await fs.readdir(directory, { withFileTypes: true })
+  // Images only: Next and Previous never step onto a PDF (a PDF is shown here only when it is dropped in).
+  const names = entries
+    .filter((entry) => entry.isFile() && !entry.name.startsWith('.') && isSupportedExtension(entry.name))
+    .map((entry) => entry.name)
+    // Names that differ only by case keep a fixed order.
+    .sort((a, b) => byName.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0))
+  const paths = names.map((name) => path.join(directory, name))
+  if (Date.now() - mtimeMs > FOLDER_SETTLED_MS) {
+    folderListings.set(directory, { mtimeMs, paths })
+    if (folderListings.size > FOLDER_CACHE_SIZE) folderListings.delete(folderListings.keys().next().value)
+  }
+  return paths
+}
+// #endregion folder listings
+
 /**
  * Asks when `targetPath` is no longer the file this document was opened from or last saved to.
  * Resolves to { action: 'write', stamp } (the version that may be replaced), 'save-as' or 'cancel'.
@@ -157,7 +215,7 @@ function metadataFormat(format) {
 async function checkDiskConflict(event, source, targetPath) {
   const disk = knownDisk(source, targetPath)
   if (!disk) return { action: 'write' }
-  const comparison = await compareStamp(targetPath, disk.stamp)
+  const comparison = await compareStamp(targetPath, await stampOf(disk, source))
   if (comparison.state === 'missing') return { action: 'write' }
   if (comparison.state !== 'changed') return { action: 'write', stamp: comparison.stamp }
   const answer = await dialogs.showPrompt('saveFailed.CHANGED_ON_DISK', { name: path.basename(targetPath) }, { window: requireCallingWindow(event), sender: event.sender, module: IO_MODULE })
@@ -171,21 +229,25 @@ function openPayload(inspected, original, location, sender) {
   const orientation = metadata?.orientation ?? null
   // JPEG frame headers use sensor axes; report the upright size the renderer will decode.
   const swap = inspected.format === 'jpeg' && orientation >= 5 && orientation <= 8
+  // Only a later save needs the hash, so opening does not wait for it.
   const digest = digestOf(original)
+  digest.catch(() => {})
   const sourceToken = rememberSource(sender, {
     path: location.path,
     name: location.name,
     format: inspected.format,
     animated: inspected.animated,
     digest,
-    disks: location.path && location.stat ? [{ path: location.path, stamp: { size: original.byteLength, mtimeMs: location.stat.mtimeMs, sha256: digest } }] : [],
+    disks: location.path && location.stat ? [{ path: location.path, stamp: { size: original.byteLength, mtimeMs: location.stat.mtimeMs } }] : [],
     metadata: metadata && metadataSize(metadata) <= MAX_REMEMBERED_METADATA_BYTES ? metadata : null,
   })
   return {
-    data: new Uint8Array(inspected.bytes),
+    data: ownBytes(inspected.bytes),
     name: location.name,
     path: location.path,
     size: original.byteLength,
+    /** With size, tells whether a picture kept ready is still the file on disk (file:is-current). */
+    mtimeMs: location.stat?.mtimeMs ?? null,
     format: inspected.payloadFormat,
     mime: inspected.mime,
     directSave: Boolean(location.path) && inspected.canSaveInPlace,
@@ -212,13 +274,16 @@ function openPayload(inspected, original, location, sender) {
   }
 }
 
-async function filePayload(filePath, sender = null) {
+async function filePayload(filePath, sender = null, { latest = false } = {}) {
   if (typeof filePath !== 'string' || !filePath || filePath.length > 32_768) throw new Error('The image path is invalid.')
   const resolved = path.resolve(filePath)
+  const checkTurn = openTurn(sender, latest)
   const stat = await fs.stat(resolved)
+  checkTurn()
   if (!stat.isFile()) throw new Error('Choose an image file.')
   if (!stat.size || stat.size > MAX_IMAGE_BYTES) throw new Error('This image is empty or larger than the 512 MB safety limit.')
   const original = await fs.readFile(resolved)
+  checkTurn()
   // The content decides the format: a WebP saved as .jpg opens as WebP (and is not overwritten in place).
   const inspected = inspectImageBytes(original, resolved)
   return openPayload(inspected, original, { name: path.basename(resolved), path: resolved, stat }, sender)
@@ -373,21 +438,23 @@ function registerIpc() {
     if (result.canceled || !result.filePaths[0]) return null
     return filePayload(result.filePaths[0], event.sender)
   })
-  ipcMain.handle('file:open-path', (event, filePath) => {
+  ipcMain.handle('file:open-path', (event, filePath, options) => {
     requireCallingWindow(event)
-    return filePayload(filePath, event.sender)
+    return filePayload(filePath, event.sender, { latest: options?.latest === true })
+  })
+  // Whether a picture that was read ahead is still what the file holds.
+  ipcMain.handle('file:is-current', async (event, filePath, size, mtimeMs) => {
+    requireCallingWindow(event)
+    if (typeof filePath !== 'string' || !filePath || filePath.length > 32_768) return false
+    try {
+      const stat = await fs.stat(path.resolve(filePath))
+      return stat.isFile() && stat.size === size && stat.mtimeMs === mtimeMs
+    } catch { return false }
   })
   ipcMain.handle('file:list-siblings', async (event, filePath) => {
     requireCallingWindow(event)
     if (typeof filePath !== 'string' || !filePath || filePath.length > 32_768) return []
-    const directory = path.dirname(path.resolve(filePath))
-    let entries
-    try { entries = await fs.readdir(directory, { withFileTypes: true }) } catch { return [] }
-    // Images only: Next and Previous never step onto a PDF (a PDF is shown here only when it is dropped in).
-    return entries
-      .filter((entry) => entry.isFile() && !entry.name.startsWith('.') && isSupportedExtension(entry.name))
-      .map((entry) => path.join(directory, entry.name))
-      .sort((a, b) => path.basename(a).localeCompare(path.basename(b), undefined, { numeric: true, sensitivity: 'base' }))
+    try { return await listImages(path.dirname(path.resolve(filePath))) } catch { return [] }
   })
   // A PDF's bytes for the window to draw as a picture (a layer in Advanced, a preview in the viewer).
   ipcMain.handle('file:read-pdf', async (event, filePath) => {
@@ -482,7 +549,7 @@ function registerIpc() {
         if (sourceBytes) original = extractMetadata(sourceBytes)
       }
       // An unchanged save writes the original bytes, which already carry everything.
-      const unchanged = (replaced && replaced.equals(bytes)) || (source?.digest && source.digest === digestOf(bytes))
+      const unchanged = (replaced && replaced.equals(bytes)) || (source?.digest && await source.digest === await digestOf(bytes))
       if (original?.format && !unchanged) {
         warnings.push(...fidelityWarnings(original, contentFormat))
         if (input?.preserveMetadata !== false) {

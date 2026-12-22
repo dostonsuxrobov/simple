@@ -9,6 +9,8 @@ interface ImagePayload {
   format: string
   mime: string
   directSave: boolean
+  /** Modification time of the file when it was read (null without a file). */
+  mtimeMs?: number | null
 }
 
 interface SavedImage {
@@ -48,7 +50,10 @@ interface ImagePrintSettings {
 
 interface SimpleImageBridge {
   openFile(): Promise<ImagePayload | null>
-  openPath(path: string): Promise<ImagePayload>
+  /** `latest`: a newer request with it stops this one early (holding Next shows only the last picture). */
+  openPath(path: string, options?: { latest?: boolean }): Promise<ImagePayload>
+  /** Whether the file still has the size and time it had when it was read ahead. Optional: older test hosts lack it. */
+  isCurrent?(path: string, size: number, mtimeMs: number): Promise<boolean>
   listSiblings(path: string): Promise<string[]>
   openBytes(name: string, data: ArrayBuffer): Promise<ImagePayload>
   /** A PDF file's bytes, to be drawn as a picture (Advanced layers, the viewer's preview). */

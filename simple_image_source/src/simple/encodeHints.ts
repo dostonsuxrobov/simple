@@ -157,6 +157,26 @@ export function saveQuality(format: string, hints: EncodeHints): number | undefi
 }
 
 /** Hints for a freshly opened source. */
+/**
+ * True when the file's own headers rule transparency out (JPEG, PNG without an alpha channel or tRNS, lossy WebP
+ * without an extended header), so opening it needs no scan of every pixel. False means "look at the pixels".
+ */
+export function isOpaqueFile(format: string, bytes: Uint8Array): boolean {
+  const normalized = format.toLowerCase()
+  if (normalized === 'jpg' || normalized === 'jpeg') return true
+  if (normalized === 'webp') return ascii(bytes, 0, 4) === 'RIFF' && ascii(bytes, 12, 4) === 'VP8 '
+  if (normalized !== 'png' || ascii(bytes, 12, 4) !== 'IHDR') return false
+  // Colour type 0 (grey) or 2 (RGB); a tRNS chunk before the pixels makes one colour transparent.
+  if (bytes[25] !== 0 && bytes[25] !== 2) return false
+  for (let offset = 8, guard = 0; offset + 8 <= bytes.length && guard < 4096; guard += 1) {
+    const type = ascii(bytes, offset + 4, 4)
+    if (type === 'IDAT') return true
+    if (type === 'tRNS') return false
+    offset += 12 + (((bytes[offset] << 24) | (bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3]) >>> 0)
+  }
+  return false
+}
+
 export function encodeHintsFor(format: string, bytes: Uint8Array): EncodeHints {
   const normalized = format.toLowerCase()
   if (normalized === 'webp') return { webpLossless: isLosslessWebp(bytes), jpegQuality: null }

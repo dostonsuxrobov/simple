@@ -10,7 +10,8 @@ ipcRenderer.on('file:open-external', (_event, filePath) => {
 
 contextBridge.exposeInMainWorld('simpleImage', {
   openFile: () => ipcRenderer.invoke('file:open-dialog'),
-  openPath: (filePath) => ipcRenderer.invoke('file:open-path', filePath),
+  openPath: (filePath, options) => ipcRenderer.invoke('file:open-path', filePath, options),
+  isCurrent: (filePath, size, mtimeMs) => ipcRenderer.invoke('file:is-current', filePath, size, mtimeMs),
   listSiblings: (filePath) => ipcRenderer.invoke('file:list-siblings', filePath),
   openBytes: (name, data) => ipcRenderer.invoke('file:open-bytes', { name, data }),
   readPdf: (filePath) => ipcRenderer.invoke('file:read-pdf', filePath),
