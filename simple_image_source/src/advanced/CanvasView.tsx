@@ -17,7 +17,7 @@
 import { useEffect, useLayoutEffect, useRef } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
 import type { IntRect, MaskBuffer, Point, Size } from '../imaging/types.ts'
-import type { DocumentStore, Selection, ToolController, ToolPointerEvent, ViewController, ViewTransform, ViewportSize } from './types.ts'
+import type { DocumentStore, Guides, Selection, ToolController, ToolPointerEvent, ViewController, ViewTransform, ViewportSize } from './types.ts'
 import type { AdvancedCompositor } from './compositor.ts'
 import {
   actualPixelsView,
@@ -350,6 +350,35 @@ function drawDocumentEdge(context: CanvasRenderingContext2D, doc: Size, view: Vi
   }
 }
 
+/** Ruler guides across the whole view: a dark hairline with a light edge, visible on any picture. */
+function drawGuides(context: CanvasRenderingContext2D, guides: Guides, view: ViewTransform, size: ViewportSize): void {
+  if (!guides.xs.length && !guides.ys.length) return
+  const { dpr } = size
+  const path = new Path2D()
+  for (const value of guides.xs) {
+    const x = Math.round((value * view.zoom + view.offsetX) * dpr) + 0.5
+    path.moveTo(x, 0)
+    path.lineTo(x, size.height * dpr)
+  }
+  for (const value of guides.ys) {
+    const y = Math.round((value * view.zoom + view.offsetY) * dpr) + 0.5
+    path.moveTo(0, y)
+    path.lineTo(size.width * dpr, y)
+  }
+  context.save()
+  try {
+    context.setTransform(1, 0, 0, 1, 0, 0)
+    context.lineWidth = 3
+    context.strokeStyle = 'rgba(255, 255, 255, 0.45)'
+    context.stroke(path)
+    context.lineWidth = 1
+    context.strokeStyle = 'rgba(0, 0, 0, 0.8)'
+    context.stroke(path)
+  } finally {
+    context.restore()
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The component
 // ---------------------------------------------------------------------------------------------
@@ -496,6 +525,7 @@ export function CanvasView({ store, compositor, view, surface, input, suspended,
       const current = view.getView()
       const state = store.getState()
       drawDocumentEdge(context, state, current, size.dpr)
+      drawGuides(context, state.guides, current, size)
       const selection = state.selection
       if (selection) {
         let outline = outlineRef.current

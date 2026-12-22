@@ -17,6 +17,7 @@ import type { Point } from '../imaging/types.ts'
 import type {
   AdvancedHost,
   EditTarget,
+  Guides,
   History,
   HistoryEntryInfo,
   HistoryIcon,
@@ -79,6 +80,7 @@ export type HistoryOp =
   | { readonly kind: 'active'; readonly before: ActiveRef; readonly after: ActiveRef }
   | { readonly kind: 'selection'; readonly before: SelectionSnapshot; readonly after: SelectionSnapshot }
   | { readonly kind: 'canvas'; readonly before: CanvasInfo; readonly after: CanvasInfo }
+  | { readonly kind: 'guides'; readonly before: Guides; readonly after: Guides }
 
 export interface HistoryEntry {
   readonly id: number
@@ -194,9 +196,9 @@ function entryBytes(entry: HistoryEntry, applied: boolean): number {
   return bytes
 }
 
-/** True when an op changes what Save/Export would write (selection and active-layer changes do not). */
+/** True when an op changes the picture (selection, guides and the active layer do not mark it modified). */
 export function opAffectsOutput(op: HistoryOp): boolean {
-  return op.kind !== 'selection' && op.kind !== 'active'
+  return op.kind !== 'selection' && op.kind !== 'active' && op.kind !== 'guides'
 }
 
 /** Appends `next` to `ops`, collapsing consecutive metadata changes of the same layer into one op. */

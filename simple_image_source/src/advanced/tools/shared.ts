@@ -278,6 +278,13 @@ export function layerPixelBounds(layer: Layer): IntRect | null {
   return bounds ? translateRect(bounds, source.offsetX, source.offsetY) : null
 }
 
+/** Document position of a layer (its pixels' origin; an adjustment layer's mask). */
+export function layerOrigin(layer: Layer): Point {
+  if (layer.kind === 'raster') return { x: layer.offsetX, y: layer.offsetY }
+  if (layer.kind === 'text' || layer.kind === 'shape') return { x: layer.raster.offsetX, y: layer.raster.offsetY }
+  return layer.mask ? { x: layer.mask.offsetX, y: layer.mask.offsetY } : { x: 0, y: 0 }
+}
+
 /** What a moving layer snaps to: the canvas, the other visible layers and the ruler guides. */
 export function snapTargets(ctx: ToolContext, movingId: LayerId | null): SnapLines {
   const state = ctx.store.getState()
@@ -288,7 +295,7 @@ export function snapTargets(ctx: ToolContext, movingId: LayerId | null): SnapLin
     const bounds = layerPixelBounds(layer)
     if (bounds) rects.push(bounds)
   }
-  return snapLinesOf(rects)
+  return snapLinesOf(rects, state.guides)
 }
 
 /** Smart guides across the visible canvas (two-tone, so they show on any picture). */

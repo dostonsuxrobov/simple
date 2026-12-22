@@ -277,7 +277,11 @@ export interface FreeTransformOptions {
   readonly onEnd?: (committed: boolean) => void
   /** Started from a Move-tool handle: rotation starts at the corners only, clicking elsewhere is the Move tool's. */
   readonly direct?: boolean
+  /** Perspective: corners move freely. Shear: edges slant. Otherwise handles scale. */
+  readonly mode?: TransformMode
 }
+
+export type TransformMode = 'free' | 'perspective' | 'shear'
 
 export interface FreeTransformController extends AdvancedToolController {
   /** Numeric fields of the open session (reference point, size, angle), or null. */
@@ -286,6 +290,8 @@ export interface FreeTransformController extends AdvancedToolController {
   setInfo(info: Partial<FrameInfo>): void
   /** False for text and shape layers (they stay vector: no distort or perspective). */
   canDistort(): boolean
+  /** 'Free Transform', 'Perspective' or 'Shear'. */
+  readonly label: string
   /** What a press at the point would do. */
   hitAt(point: Point): 'handle' | 'rotate' | 'pivot' | 'inside' | 'outside'
 }
@@ -321,6 +327,7 @@ function sameLayerContent(session: Session, layer: Layer | null): boolean {
 }
 
 export function createFreeTransform(options: FreeTransformOptions = {}): FreeTransformController {
+  const label = options.mode === 'perspective' ? 'Perspective' : options.mode === 'shear' ? 'Shear' : 'Free Transform'
   let ctx: ToolContext | null = null
   let session: Session | null = null
   let unsubscribe: (() => void) | null = null
@@ -366,6 +373,10 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
     }
     if (layer.kind === 'adjustment') {
       context.host.notify(`"${layer.name}" is an adjustment layer. Select a pixel, type or shape layer to transform.`, 'error')
+      return false
+    }
+    if (options.mode === 'perspective' && layer.kind !== 'raster') {
+      context.host.notify(`Perspective needs a pixel layer. Rasterize "${layer.name}" first (Layer > Rasterize).`, 'error')
       return false
     }
     const selection = state.selection
@@ -435,11 +446,20 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
       if (!current || current.committing) return
       const now = context.store.getState()
       const live = findLayer(now, current.layerId)
+      // Another layer was chosen: what the handles did to this one is kept.
+      if (options.direct && now.activeLayerId !== current.layerId && modified()) {
+        queueMicrotask(commit)
+        return
+      }
       const valid = current.floating ? floatingIsCurrent(current.floating, now) : sameLayerContent(current, live)
       if (!valid) end(false)
     })
     context.setCursor('default')
-    context.setHint('Drag a handle to scale (Shift: free), outside to rotate; Ctrl distorts. Enter applies, Esc cancels.')
+    context.setHint(options.mode === 'perspective'
+      ? 'Drag the corners into place (Shift keeps both sides even). Enter applies, Esc cancels.'
+      : options.mode === 'shear'
+        ? 'Drag an edge to slant (Alt slants both sides). Enter applies, Esc cancels.'
+        : 'Drag a handle to scale (Shift: free), outside to rotate; Ctrl distorts. Enter applies, Esc cancels.')
     context.view.requestOverlay()
     return true
   }
@@ -455,7 +475,7 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
       const affine = frameAffine(frame, 1e-6)
       if (!affine) throw new RangeError('Distort and Perspective need a pixel layer. Rasterize the layer first.')
       const mask = live.mask && live.mask.linked ? await warpMask(context, live.mask, frameHomography(frame)) : null
-      context.store.transact('Free Transform', 'transform', (tx) => {
+      context.store.transact(label, 'transform', (tx) => {
         if (live.kind === 'text') tx.updateLayer(live.id, { text: { ...live.text, transform: composeAffine(affine, live.text.transform) } })
         else if (live.kind === 'shape') tx.updateLayer(live.id, { shape: { ...live.shape, transform: composeAffine(affine, live.shape.transform) } })
         if (mask) tx.replaceSurface(live.id, 'mask', mask.surface, mask.offset)
@@ -493,7 +513,7 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
       const now = context.store.getState()
       if (!floatingIsCurrent(floating, now)) throw new Error('The layer changed while the transformation was being applied, so it was not applied.')
       const result = composeFloating(floating, placed)
-      context.store.transact('Free Transform', 'transform', (tx) => {
+      context.store.transact(label, 'transform', (tx) => {
         if (result) {
           const editor = tx.editPixels(floating.layerId, 'pixels')
           editor.writePixels(result.rect.x - floating.origin.x, result.rect.y - floating.origin.y, result.pixels)
@@ -509,7 +529,7 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
     }
     const shift = frameIntegerTranslation(frame)
     if (shift) {
-      context.store.transact('Free Transform', 'transform', (tx) => tx.updateLayer(live.id, { offset: { x: live.offsetX + shift.x, y: live.offsetY + shift.y } }))
+      context.store.transact(label, 'transform', (tx) => tx.updateLayer(live.id, { offset: { x: live.offsetX + shift.x, y: live.offsetY + shift.y } }))
       return true
     }
     const forward = frameHomography(frame)
@@ -519,7 +539,7 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
     const latest = findLayer(context.store.getState(), live.id)
     if (!sameLayerContent(current, latest)) throw new Error('The layer changed while the transformation was being applied, so it was not applied.')
     const surface = warped ? surfaceFromBuffer(warped.pixels, warped.rect.x - live.offsetX, warped.rect.y - live.offsetY) : createSurface()
-    context.store.transact('Free Transform', 'transform', (tx) => {
+    context.store.transact(label, 'transform', (tx) => {
       tx.replaceSurface(live.id, 'pixels', surface)
       if (mask) tx.replaceSurface(live.id, 'mask', mask.surface, mask.offset)
     })
@@ -614,7 +634,9 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
       else if (hit.kind === 'rotate') mode = 'rotate'
       else {
         handle = hit.handle
-        if (event.ctrl && current.kind !== 'vector') {
+        if (options.mode === 'perspective') mode = isCornerHandle(handle) ? (event.shift ? 'perspective' : 'distort') : 'skew'
+        else if (options.mode === 'shear' && !isCornerHandle(handle)) mode = 'skew'
+        else if (event.ctrl && current.kind !== 'vector') {
           if (isCornerHandle(handle)) mode = event.alt && event.shift ? 'perspective' : 'distort'
           else mode = 'skew'
         } else if (event.ctrl && current.kind === 'vector' && !isCornerHandle(handle)) {
@@ -807,6 +829,7 @@ export function createFreeTransform(options: FreeTransformOptions = {}): FreeTra
       session.frame = frameFromInfo(session.frame, info)
       ctx?.view.requestOverlay()
     },
+    label,
     canDistort: () => Boolean(session && session.kind !== 'vector'),
     hitAt: (point) => (session ? hitAt(session, point).kind : 'outside'),
   }

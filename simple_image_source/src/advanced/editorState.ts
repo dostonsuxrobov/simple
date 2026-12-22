@@ -67,6 +67,7 @@ export const DEFAULT_TOOL_OPTIONS: ToolOptions = freeze({
   eraser: { ...BRUSH_DEFAULTS, hardness: 1, pressureSize: false },
   clone: { ...BRUSH_DEFAULTS, hardness: 0.5, aligned: true, sample: 'current' },
   heal: { size: 30, hardness: 0.5, sample: 'current' },
+  retouch: { size: 40, hardness: 0.3, opacity: 0.5 },
   marquee: { op: 'replace', feather: 0, antiAlias: true, style: 'normal', ratio: { width: 1, height: 1 }, fixedSize: { width: 64, height: 64 } },
   lasso: { op: 'replace', feather: 0, antiAlias: true },
   wand: { op: 'replace', tolerance: 32, contiguous: true, antiAlias: true, sample: 'current' },
@@ -98,14 +99,15 @@ export const DEFAULT_EDITOR_STATE: EditorState = freeze({
   recentColors: [],
   view: { zoom: 1, offsetX: 0, offsetY: 0 },
   panels: DEFAULT_PANELS,
+  rulers: false,
   lastFilter: null,
 } as EditorState)
 
 export const EDITOR_STORAGE_KEY = 'simple-image:advanced-editor'
 
 export const TOOL_IDS: readonly ToolId[] = Object.freeze([
-  'move', 'marquee-rect', 'marquee-ellipse', 'lasso', 'lasso-polygon', 'magic-wand', 'crop', 'eyedropper',
-  'spot-healing', 'brush', 'clone-stamp', 'eraser', 'gradient', 'paint-bucket', 'text', 'shape', 'hand', 'zoom',
+  'move', 'marquee-rect', 'marquee-ellipse', 'lasso', 'lasso-polygon', 'magic-wand', 'select-color', 'crop', 'eyedropper',
+  'spot-healing', 'brush', 'clone-stamp', 'eraser', 'smudge', 'blur-brush', 'sharpen-brush', 'dodge', 'burn', 'gradient', 'paint-bucket', 'text', 'shape', 'hand', 'zoom',
 ] as const)
 
 /** Toolbox slots whose tools cycle with Shift + the key (same grouping as tools/index.ts TOOL_GROUPS). */
@@ -113,6 +115,10 @@ export const TOOL_SLOTS: readonly (readonly ToolId[])[] = Object.freeze([
   Object.freeze(['marquee-rect', 'marquee-ellipse'] as ToolId[]),
   Object.freeze(['lasso', 'lasso-polygon'] as ToolId[]),
   Object.freeze(['gradient', 'paint-bucket'] as ToolId[]),
+  Object.freeze(['magic-wand', 'select-color'] as ToolId[]),
+  Object.freeze(['smudge', 'blur-brush', 'sharpen-brush', 'dodge', 'burn'] as ToolId[]),
+  Object.freeze(['spot-healing', 'clone-stamp'] as ToolId[]),
+  Object.freeze(['hand', 'zoom'] as ToolId[]),
 ])
 
 const SHAPE_KINDS: readonly ShapeKind[] = Object.freeze(['rectangle', 'ellipse', 'line', 'arrow'] as const)
@@ -211,6 +217,7 @@ export function sanitizeOptions(value: unknown, defaults: ToolOptions = DEFAULT_
   const d = defaults
   const clone = record(source.clone)
   const heal = record(source.heal)
+  const retouch = record(source.retouch)
   const marquee = record(source.marquee)
   const lasso = record(source.lasso)
   const wand = record(source.wand)
@@ -232,6 +239,11 @@ export function sanitizeOptions(value: unknown, defaults: ToolOptions = DEFAULT_
       size: num(heal.size, d.heal.size, 1, 5000),
       hardness: num(heal.hardness, d.heal.hardness, 0, 1),
       sample: oneOf(heal.sample, SAMPLE_SOURCES, d.heal.sample),
+    },
+    retouch: {
+      size: num(retouch.size, d.retouch.size, 1, 1000),
+      hardness: num(retouch.hardness, d.retouch.hardness, 0, 1),
+      opacity: num(retouch.opacity, d.retouch.opacity, 0.01, 1),
     },
     marquee: {
       op: oneOf(marquee.op, SELECTION_OPS, d.marquee.op),
@@ -373,6 +385,7 @@ interface Persisted {
   readonly swatches: readonly Rgb8[]
   readonly recentColors: readonly Rgb8[]
   readonly panels: PanelVisibility
+  readonly rulers: boolean
   readonly slots: Readonly<Record<string, ToolId>>
 }
 
@@ -417,6 +430,7 @@ export function createEditorStore(storageKey: string = EDITOR_STORAGE_KEY, optio
     swatches: 'swatches' in saved ? sanitizeColorList(saved.swatches, DEFAULT_EDITOR_STATE.swatches, MAX_SWATCHES) : [...DEFAULT_EDITOR_STATE.swatches],
     recentColors: sanitizeColorList(saved.recentColors, [], MAX_RECENT_COLORS),
     panels: sanitizePanels(saved.panels),
+    rulers: bool(saved.rulers, false),
     ...(options.initial ?? {}),
   }
   const listeners = new Set<() => void>()
@@ -438,6 +452,7 @@ export function createEditorStore(storageKey: string = EDITOR_STORAGE_KEY, optio
       swatches: state.swatches,
       recentColors: state.recentColors,
       panels: state.panels,
+      rulers: state.rulers,
       slots: Object.fromEntries(slots),
     }
     try {
@@ -498,6 +513,9 @@ export function createEditorStore(storageKey: string = EDITOR_STORAGE_KEY, optio
             break
           case 'panels':
             clean = sanitizePanels({ ...state.panels, ...record(value) })
+            break
+          case 'rulers':
+            clean = Boolean(value)
             break
           case 'view':
             clean = sanitizeView(value, state.view)
@@ -562,8 +580,10 @@ export function createEditorStore(storageKey: string = EDITOR_STORAGE_KEY, optio
 // ---------------------------------------------------------------------------------------------
 
 export type BrushOptionKey = 'brush' | 'eraser' | 'clone'
-export type SizeOptionKey = BrushOptionKey | 'heal'
-export type OpacityOptionKey = BrushOptionKey | 'bucket' | 'gradient'
+export type SizeOptionKey = BrushOptionKey | 'heal' | 'retouch'
+export type OpacityOptionKey = BrushOptionKey | 'bucket' | 'gradient' | 'retouch'
+
+const RETOUCH_TOOLS: ReadonlySet<ToolId> = new Set<ToolId>(['smudge', 'blur-brush', 'sharpen-brush', 'dodge', 'burn'])
 
 /** The option set holding a tool's brush size ([ and ]), or null when the tool has no brush. */
 export function sizeOptionKey(tool: ToolId): SizeOptionKey | null {
@@ -572,7 +592,7 @@ export function sizeOptionKey(tool: ToolId): SizeOptionKey | null {
     case 'eraser': return 'eraser'
     case 'clone-stamp': return 'clone'
     case 'spot-healing': return 'heal'
-    default: return null
+    default: return RETOUCH_TOOLS.has(tool) ? 'retouch' : null
   }
 }
 
@@ -584,7 +604,7 @@ export function opacityOptionKey(tool: ToolId): OpacityOptionKey | null {
     case 'clone-stamp': return 'clone'
     case 'paint-bucket': return 'bucket'
     case 'gradient': return 'gradient'
-    default: return null
+    default: return RETOUCH_TOOLS.has(tool) ? 'retouch' : null
   }
 }
 

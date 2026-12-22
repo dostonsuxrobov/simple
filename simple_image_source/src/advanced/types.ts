@@ -213,10 +213,17 @@ export interface DocumentState {
   /** Photoshop "target the mask" state for the active layer. */
   readonly editTarget: EditTarget
   readonly selection: Selection | null
+  /** Ruler guides: x of the vertical ones, y of the horizontal ones (document px). Never part of the picture. */
+  readonly guides: Guides
   /** Host content revision this state corresponds to (drives the Modified badge). */
   readonly revision: number
   /** Bumps on any pixel change; thumbnails and caches key on it. */
   readonly pixelVersion: number
+}
+
+export interface Guides {
+  readonly xs: readonly number[]
+  readonly ys: readonly number[]
 }
 
 export type EditTarget = 'pixels' | 'mask'
@@ -263,6 +270,7 @@ export interface Transaction {
   setMask(id: LayerId, mask: LayerMask | null): void
   setActiveLayer(id: LayerId | null, target?: EditTarget): void
   setSelection(selection: Selection | null): void
+  setGuides(guides: Guides): void
   editPixels(id: LayerId, target: EditTarget): PixelEditor
   /** Whole-buffer swap (transform, image size, rotate canvas). History keeps the old surface alive. */
   replaceSurface(id: LayerId, target: EditTarget, next: TiledSurface | TiledMask, offset?: Point): void
@@ -428,13 +436,14 @@ export type ToolId =
   | 'move'
   | 'marquee-rect' | 'marquee-ellipse'
   | 'lasso' | 'lasso-polygon'
-  | 'magic-wand'
+  | 'magic-wand' | 'select-color'
   | 'crop'
   | 'eyedropper'
   | 'spot-healing'
   | 'brush'
   | 'clone-stamp'
   | 'eraser'
+  | 'smudge' | 'blur-brush' | 'sharpen-brush' | 'dodge' | 'burn'
   | 'gradient' | 'paint-bucket'
   | 'text'
   | 'shape'
@@ -535,6 +544,8 @@ export interface ToolOptions {
   readonly eraser: BrushOptions
   readonly clone: BrushOptions & { readonly aligned: boolean; readonly sample: SampleSource }
   readonly heal: { readonly size: number; readonly hardness: number; readonly sample: SampleSource }
+  /** Smudge, Blur, Sharpen, Dodge and Burn (opacity = strength). */
+  readonly retouch: { readonly size: number; readonly hardness: number; readonly opacity: number }
   readonly marquee: { readonly op: SelectionOp; readonly feather: number; readonly antiAlias: boolean; readonly style: 'normal' | 'fixed-ratio' | 'fixed-size'; readonly ratio: Size; readonly fixedSize: Size }
   readonly lasso: { readonly op: SelectionOp; readonly feather: number; readonly antiAlias: boolean }
   readonly wand: { readonly op: SelectionOp; readonly tolerance: number; readonly contiguous: boolean; readonly antiAlias: boolean; readonly sample: SampleSource }
@@ -565,6 +576,8 @@ export interface EditorState {
   readonly recentColors: readonly Rgb8[]
   readonly view: ViewTransform
   readonly panels: PanelVisibility
+  /** Rulers along the top and left edge of the canvas; guides are dragged out of them. */
+  readonly rulers: boolean
   readonly lastFilter: FilterSpec | null
 }
 
@@ -719,6 +732,7 @@ export interface ImportedDocument {
   /** The file's merged image (exact Photoshop appearance), when present. */
   readonly composite: PixelBuffer | null
   readonly issues: readonly PsdFidelityIssue[]
+  readonly guides?: Guides
 }
 
 export interface PsdImportOptions {
@@ -739,7 +753,7 @@ export interface PsdExportOptions {
 
 export type ImportPsd = (bytes: Uint8Array, options?: Partial<PsdImportOptions>) => Promise<ImportedDocument>
 export type ExportPsd = (
-  doc: Pick<DocumentState, 'width' | 'height' | 'ppi' | 'layers'>,
+  doc: Pick<DocumentState, 'width' | 'height' | 'ppi' | 'layers'> & Partial<Pick<DocumentState, 'guides'>>,
   composite: PixelBuffer,
   options?: Partial<PsdExportOptions>,
 ) => Promise<Uint8Array>

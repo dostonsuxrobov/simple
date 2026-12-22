@@ -706,7 +706,9 @@ export const importPsd: ImportPsd = async (bytes, options = {}) => {
       }
       layers = enforceLayerLimit(context, layers)
     }
-    return { width, height, ppi, layers, composite, issues: issues.items }
+    const guides = psd.imageResources?.gridAndGuidesInformation?.guides ?? []
+    const at = (direction: 'horizontal' | 'vertical') => guides.filter((guide) => guide.direction === direction).map((guide) => guide.location)
+    return { width, height, ppi, layers, composite, issues: issues.items, guides: { xs: at('vertical'), ys: at('horizontal') } }
   } catch (error) {
     throw friendlyReadError(error, budget.limit)
   }
@@ -783,7 +785,7 @@ function withPixels(target: PsdLayer, pixels: ExportedPixels | null): PsdLayer {
   }
 }
 
-type ExportDocument = Pick<DocumentState, 'width' | 'height' | 'ppi' | 'layers'>
+type ExportDocument = Pick<DocumentState, 'width' | 'height' | 'ppi' | 'layers'> & Partial<Pick<DocumentState, 'guides'>>
 
 function layerToPsd(doc: ExportDocument, index: number, canvas: IntRect): PsdLayer {
   const layer = doc.layers[index]
@@ -844,6 +846,15 @@ export const exportPsd: ExportPsd = async (doc, composite, options = {}) => {
     imageData: { width, height, data: composite.data },
     imageResources: {
       resolutionInfo: resolutionFromPpi(doc.ppi),
+      ...(doc.guides && (doc.guides.xs.length || doc.guides.ys.length) ? {
+        gridAndGuidesInformation: {
+          grid: { horizontal: 576, vertical: 576 },
+          guides: [
+            ...doc.guides.xs.map((location) => ({ location, direction: 'vertical' as const })),
+            ...doc.guides.ys.map((location) => ({ location, direction: 'horizontal' as const })),
+          ],
+        },
+      } : {}),
       versionInfo: { hasRealMergedData: true, writerName: 'Simple Image', readerName: 'Simple Image', fileVersion: 1 },
     },
     children,

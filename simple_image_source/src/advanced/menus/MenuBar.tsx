@@ -51,7 +51,7 @@ export const MENUS: readonly Menu[] = Object.freeze([
       cmd('edit.undo'), cmd('edit.redo'), cmd('edit.toggle-last'), SEP,
       cmd('edit.cut'), cmd('edit.copy'), cmd('edit.copy-merged'), cmd('edit.paste'), cmd('edit.paste-in-place'), cmd('edit.clear'), SEP,
       cmd('edit.fill-foreground'), cmd('edit.fill-background'), cmd('edit.fill-foreground-preserve'), SEP,
-      cmd('edit.free-transform'),
+      cmd('edit.free-transform'), cmd('edit.perspective'), cmd('edit.shear'),
     ],
   },
   {
@@ -66,7 +66,7 @@ export const MENUS: readonly Menu[] = Object.freeze([
         cmd('image.rotate-180'), cmd('image.rotate-cw'), cmd('image.rotate-ccw'), cmd('image.rotate-arbitrary'), SEP,
         cmd('image.flip-horizontal'), cmd('image.flip-vertical'),
       ]),
-      cmd('image.crop-to-selection'), cmd('image.trim'),
+      cmd('image.crop-to-selection'), cmd('image.crop-to-content'), cmd('image.trim'),
     ],
   },
   {
@@ -79,6 +79,11 @@ export const MENUS: readonly Menu[] = Object.freeze([
       sub('Layer Mask', [cmd('layer.add-mask'), cmd('layer.delete-mask'), cmd('layer.apply-mask'), cmd('layer.toggle-mask')]),
       cmd('layer.toggle-clipping'), cmd('layer.rasterize'), cmd('layer.from-background'), SEP,
       sub('Arrange', [cmd('layer.to-front'), cmd('layer.raise'), cmd('layer.lower'), cmd('layer.to-back')]),
+      sub('Align', [
+        cmd('layer.align-left'), cmd('layer.align-center'), cmd('layer.align-right'), SEP,
+        cmd('layer.align-top'), cmd('layer.align-middle'), cmd('layer.align-bottom'), SEP,
+        cmd('layer.distribute-horizontal'), cmd('layer.distribute-vertical'),
+      ]),
       SEP,
       cmd('layer.merge-down'), cmd('layer.merge-visible'), cmd('layer.stamp-visible'), cmd('layer.flatten'),
     ],
@@ -108,8 +113,10 @@ export const MENUS: readonly Menu[] = Object.freeze([
     id: 'view',
     label: 'View',
     items: [
+      cmd('help.search'), SEP,
       cmd('view.zoom-in'), cmd('view.zoom-out'), cmd('view.fit'), cmd('view.actual-pixels'), SEP,
       check('view.panel-layers'), check('view.panel-properties'), check('view.panel-history'), check('view.panel-color'), SEP,
+      check('view.rulers'), cmd('view.clear-guides'), SEP,
       cmd('view.toggle-panels'),
     ],
   },

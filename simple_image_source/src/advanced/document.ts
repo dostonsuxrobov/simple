@@ -22,6 +22,7 @@ import type {
   DocumentState,
   DocumentStore,
   EditTarget,
+  Guides,
   HistoryIcon,
   Layer,
   LayerCommon,
@@ -249,6 +250,15 @@ function sameLocks(a: LayerLocks, b: LayerLocks): boolean {
 }
 
 /** Keeps the active layer and edit target valid after any change. */
+export const NO_GUIDES: Guides = Object.freeze({ xs: Object.freeze([]), ys: Object.freeze([]) })
+const MAX_GUIDES = 100
+
+/** Guides inside the canvas, in order, each once. */
+function cleanGuides(guides: Guides, width: number, height: number): Guides {
+  const clean = (values: readonly number[], max: number) => [...new Set(values.filter((v) => Number.isFinite(v) && v >= 0 && v <= max))].sort((a, b) => a - b).slice(0, MAX_GUIDES)
+  return { xs: clean(guides.xs, width), ys: clean(guides.ys, height) }
+}
+
 function normalizeState(state: DocumentState): DocumentState {
   let { activeLayerId, editTarget, selection } = state
   let active = activeLayerId === null ? undefined : state.layers.find((layer) => layer.id === activeLayerId)
@@ -603,6 +613,7 @@ export interface DocumentStoreInit {
   /** Host revision of the opening state. Default host.currentRevision?.() ?? 0. */
   readonly revision?: number
   readonly selection?: Selection | null
+  readonly guides?: Guides
   /** Clock for coalescing (tests inject one). Default Date.now. */
   readonly now?: () => number
   readonly historyBudgetBytes?: number
@@ -661,6 +672,7 @@ export function createDocumentStore(init: DocumentStoreInit): AdvancedDocumentSt
     activeLayerId: init.activeLayerId === undefined ? layers[layers.length - 1]?.id ?? null : init.activeLayerId,
     editTarget: 'pixels',
     selection: init.selection ?? null,
+    guides: cleanGuides(init.guides ?? NO_GUIDES, init.width, init.height),
     revision: startRevision,
     pixelVersion: pixelCounter,
   })
@@ -788,6 +800,9 @@ export function createDocumentStore(init: DocumentStoreInit): AdvancedDocumentSt
         acc.dirty.add('all')
         return { ...s, width: info.width, height: info.height, ppi: info.ppi }
       }
+      case 'guides':
+        acc.selection = true
+        return { ...s, guides: direction === 'undo' ? op.before : op.after }
       default:
         throw corrupt('unknown operation')
     }
@@ -926,6 +941,13 @@ export function createDocumentStore(init: DocumentStoreInit): AdvancedDocumentSt
         ctx.state = { ...s, selection: next }
         ctx.selection = true
         if (next && Number.isFinite(next.version)) selectionVersion = Math.max(selectionVersion, next.version)
+      },
+      setGuides(guides: Guides): void {
+        check()
+        const s = ctx.state
+        const next = cleanGuides(guides, s.width, s.height)
+        if (JSON.stringify(next) === JSON.stringify(s.guides)) return
+        record({ kind: 'guides', before: s.guides, after: next })
       },
       editPixels(id: LayerId, target: EditTarget): PixelEditor {
         check()

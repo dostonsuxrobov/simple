@@ -31,20 +31,26 @@ import {
   Check,
   CircleDashed,
   Crop,
+  Droplet,
   Eraser,
   Hand,
   Italic,
   Lasso,
   LassoSelect,
   LoaderCircle,
+  Moon,
   Move,
   PaintBucket,
+  Palette,
   PanelRight,
   Pipette,
+  Pointer,
   Redo2,
   Shapes,
   SquareDashed,
   Stamp,
+  Sun,
+  Triangle,
   TriangleAlert,
   Type,
   Underline,
@@ -52,6 +58,7 @@ import {
   WandSparkles,
   X,
   ZoomIn,
+  Search,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import type { BlendMode, PixelBuffer, Point, Rgb8, Rgba8, SelectionOp } from '../imaging/types.ts'
@@ -61,6 +68,7 @@ import type {
   AdvancedHost,
   AdvancedInitialContent,
   EditorState,
+  Guides,
   Layer,
   LayerId,
   PsdFidelityIssue,
@@ -78,10 +86,12 @@ import type { AdvancedCompositor } from './compositor.ts'
 import { createCompositor } from './compositor.ts'
 import { formatBytes, setExternalBytes } from './memory.ts'
 import { zoomLabel } from './viewport.ts'
-import type { AdvancedToolController, FreeTransformController } from './tools/index.ts'
+import type { AdvancedToolController, FreeTransformController, TransformMode } from './tools/index.ts'
 import { TOOL_FACTORIES, TOOL_GROUPS, TOOL_META, createFreeTransform } from './tools/index.ts'
 import type { CanvasInput, CanvasSurface, ViewModel } from './CanvasView.tsx'
 import { CanvasView, createCanvasSurface, createViewModel } from './CanvasView.tsx'
+import { Rulers } from './Rulers.tsx'
+import { CommandSearch } from './CommandSearch.tsx'
 import { MenuBar } from './menus/MenuBar.tsx'
 import type { DialogController, PanelContext } from './panels/PanelHost.tsx'
 import { DialogHost, PanelHost, createDialogController, useEditorState, useHistoryState, usePixelVersion } from './panels/PanelHost.tsx'
@@ -153,6 +163,7 @@ interface InitialDocument {
   readonly ppi: number
   /** Bottom to top. */
   readonly layers: readonly Layer[]
+  readonly guides?: Guides
   readonly baseLabel: string
   readonly issues: readonly PsdFidelityIssue[]
   /** Bytes the host keeps outside the document (the Simple canvas). */
@@ -180,6 +191,8 @@ interface EditorSession {
   readonly hint: Cell<string | null>
   readonly hover: Cell<HoverInfo | null>
   readonly busy: Cell<boolean>
+  /** The command search ("/") is open. */
+  readonly searching: Cell<boolean>
   /** Bumps when the options bar must refresh outside the editor state (free-transform fields, crop session). */
   readonly optionsTick: Cell<number>
   readonly handle: EditorHandle
@@ -191,7 +204,7 @@ interface EditorSession {
 }
 
 /** Tools whose overlay is only a hover cursor (hidden when the pointer leaves the canvas). */
-const HOVER_ONLY_TOOLS: ReadonlySet<ToolId> = new Set<ToolId>(['brush', 'eraser', 'clone-stamp', 'spot-healing'])
+const HOVER_ONLY_TOOLS: ReadonlySet<ToolId> = new Set<ToolId>(['brush', 'eraser', 'clone-stamp', 'spot-healing', 'smudge', 'blur-brush', 'sharpen-brush', 'dodge', 'burn'])
 
 /** Keys a focused button, slider or list uses itself (never turned into editor shortcuts there). */
 const CONTROL_KEYS: ReadonlySet<string> = new Set(['Enter', ' ', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'])
@@ -250,7 +263,7 @@ async function decodePng(png: Uint8Array): Promise<PixelBuffer> {
 function readInitial(initial: AdvancedInitialContent): InitialDocument {
   if (initial.kind === 'document') {
     const document = initial.document
-    return { width: document.width, height: document.height, ppi: document.ppi, layers: document.layers, baseLabel: 'Open', issues: document.issues, externalBytes: 0 }
+    return { width: document.width, height: document.height, ppi: document.ppi, layers: document.layers, guides: document.guides, baseLabel: 'Open', issues: document.issues, externalBytes: 0 }
   }
   const canvas = initial.canvas
   if (!canvas.width || !canvas.height) throw new Error('The image is empty.')
@@ -314,6 +327,7 @@ function createEditorSession(host: AdvancedHost, initial: InitialDocument, isSus
     height: initial.height,
     ppi: initial.ppi,
     layers: initial.layers,
+    guides: initial.guides,
     host: liveHost,
     baseLabel: initial.baseLabel,
     revision: liveHost.currentRevision(),
@@ -333,6 +347,7 @@ function createEditorSession(host: AdvancedHost, initial: InitialDocument, isSus
   const hover = cell<HoverInfo | null>(null, (a, b) => a === b || Boolean(a && b && a.x === b.x && a.y === b.y && a.color?.r === b.color?.r && a.color?.g === b.color?.g && a.color?.b === b.color?.b && a.color?.a === b.color?.a))
   const busy = cell(false)
   const optionsTick = cell(0)
+  const searching = cell(false)
 
   // ----- tools ------------------------------------------------------------------------------
   const controllers = new Map<ToolId, AdvancedToolController>()
@@ -350,7 +365,8 @@ function createEditorSession(host: AdvancedHost, initial: InitialDocument, isSus
   const services: CommandServices = {
     activeTool: () => active,
     transformSession: () => (transformOpen() ? transform : null),
-    startTransform: () => startTransform(),
+    startTransform: (mode) => startTransform(mode),
+    openSearch: () => searching.set(true),
     openDialog: (request) => dialogs.open(request),
     canOpenDialog: (request) => dialogs.canOpen(request),
     clipboard: {
@@ -429,12 +445,13 @@ function createEditorSession(host: AdvancedHost, initial: InitialDocument, isSus
     view.requestOverlay()
   }
 
-  const startTransform = () => {
+  const startTransform = (mode: TransformMode = 'free') => {
     if (disposed || transformOpen()) return
     if (isSuspended()) return
     // Photoshop applies an open crop or text edit before transforming.
     if (active?.hasSession()) active.commitSession()
     const controller = createFreeTransform({
+      mode,
       onEnd: () => {
         if (transform !== controller) return
         transform = null
@@ -608,7 +625,8 @@ function createEditorSession(host: AdvancedHost, initial: InitialDocument, isSus
     // A tool letter selects the tool its toolbox slot shows (the one last used in that slot).
     if (command.startsWith('tool.')) {
       const id = command.slice(5)
-      if (isToolId(id)) command = `tool.${editor.slotTool(id)}` as EditorCommandId
+      // Tools of other keys can share the toolbox slot (S stays the Clone Stamp next to the healing brush).
+      if (isToolId(id) && TOOL_META[editor.slotTool(id)].key === TOOL_META[id].key) command = `tool.${editor.slotTool(id)}` as EditorCommandId
     }
     if (springKey && command.startsWith('tool.') && isToolId(command.slice(5))) endSpring()
     run(command)
@@ -775,6 +793,7 @@ function createEditorSession(host: AdvancedHost, initial: InitialDocument, isSus
     hint,
     hover,
     busy,
+    searching,
     optionsTick,
     handle,
     transform: () => (transformOpen() ? transform : null),
@@ -821,7 +840,7 @@ function createEditorSession(host: AdvancedHost, initial: InitialDocument, isSus
 // ---------------------------------------------------------------------------------------------
 
 const TOOL_ICONS: Readonly<Record<string, LucideIcon>> = Object.freeze({
-  Move, SquareDashed, CircleDashed, Lasso, LassoSelect, WandSparkles, Crop, Pipette, Bandage, Brush, Stamp, Eraser, Blend, PaintBucket, Type, Shapes, Hand, ZoomIn,
+  Move, SquareDashed, CircleDashed, Lasso, LassoSelect, WandSparkles, Palette, Pointer, Droplet, Triangle, Sun, Moon, Crop, Pipette, Bandage, Brush, Stamp, Eraser, Blend, PaintBucket, Type, Shapes, Hand, ZoomIn,
 })
 
 function ToolIcon({ tool }: { readonly tool: ToolId }) {
@@ -896,7 +915,7 @@ function Toolbox({ session, state, suspended }: { readonly session: EditorSessio
               <button
                 type="button"
                 className={`ae-tool ${activeSlot ? 'is-active' : ''} ${multi ? 'has-more' : ''}`}
-                title={multi ? `${toolTitle(shown)}. Right-click or hold for more tools; Shift+${TOOL_META[shown].key} switches.` : toolTitle(shown)}
+                title={multi ? `${toolTitle(shown)}. Right-click or hold for more tools${group.every((tool) => TOOL_META[tool].key === TOOL_META[shown].key) ? `; Shift+${TOOL_META[shown].key} switches` : ''}.` : toolTitle(shown)}
                 aria-label={TOOL_META[shown].label}
                 aria-pressed={activeSlot}
                 aria-haspopup={multi ? 'menu' : undefined}
@@ -1153,7 +1172,7 @@ function TransformOptions({ session, suspended }: { readonly session: EditorSess
   }
   return (
     <div className="ae-options-group" aria-label="Free transform">
-      <span className="ae-opt-title">Free Transform</span>
+      <span className="ae-opt-title">{controller.label}</span>
       <NumberOption label="X" value={info.x} min={-1e6} max={1e6} step={1} digits={1} unit="px" disabled={suspended} onChange={(x) => set({ x })} />
       <NumberOption label="Y" value={info.y} min={-1e6} max={1e6} step={1} digits={1} unit="px" disabled={suspended} onChange={(y) => set({ y })} />
       <NumberOption label="W" value={info.width} min={0.01} max={1e6} step={1} digits={1} unit="px" disabled={suspended} onChange={(width) => set({ width })} />
@@ -1221,6 +1240,19 @@ function ToolOptionsBar({ session, state, suspended }: { readonly session: Edito
         </>
       )
       break
+    case 'smudge':
+    case 'blur-brush':
+    case 'sharpen-brush':
+    case 'dodge':
+    case 'burn':
+      body = (
+        <>
+          <NumberOption label="Size" title="Brush size ([ and ])" value={options.retouch.size} min={1} max={1000} unit="px" disabled={disabled} onChange={(size) => session.editor.updateOptions('retouch', { size })} onDone={done} />
+          <NumberOption label="Hardness" value={options.retouch.hardness} min={0} max={1} scale={100} unit="%" disabled={disabled} onChange={(hardness) => session.editor.updateOptions('retouch', { hardness })} onDone={done} />
+          <NumberOption label="Strength" title="Strength (number keys)" value={options.retouch.opacity} min={0.01} max={1} scale={100} unit="%" disabled={disabled} onChange={(opacity) => session.editor.updateOptions('retouch', { opacity })} onDone={done} />
+        </>
+      )
+      break
     case 'marquee-rect':
     case 'marquee-ellipse':
       body = (
@@ -1255,12 +1287,13 @@ function ToolOptionsBar({ session, state, suspended }: { readonly session: Edito
       )
       break
     case 'magic-wand':
+    case 'select-color':
       body = (
         <>
           <SelectionOpButtons value={options.wand.op} disabled={disabled} onChange={(op) => session.editor.updateOptions('wand', { op })} />
           <NumberOption label="Tolerance" value={options.wand.tolerance} min={0} max={255} disabled={disabled} onChange={(tolerance) => session.editor.updateOptions('wand', { tolerance })} onDone={done} />
           <CheckOption label="Anti-alias" checked={options.wand.antiAlias} disabled={disabled} onChange={(antiAlias) => session.editor.updateOptions('wand', { antiAlias })} />
-          <CheckOption label="Contiguous" checked={options.wand.contiguous} disabled={disabled} onChange={(contiguous) => session.editor.updateOptions('wand', { contiguous })} />
+          {tool === 'magic-wand' && <CheckOption label="Contiguous" checked={options.wand.contiguous} disabled={disabled} onChange={(contiguous) => session.editor.updateOptions('wand', { contiguous })} />}
           <SelectOption label="Sample" value={options.wand.sample} options={SAMPLE_OPTIONS} disabled={disabled} onChange={(sample) => session.editor.updateOptions('wand', { sample })} />
         </>
       )
@@ -1441,6 +1474,7 @@ function HistoryButtons({ session, suspended }: { readonly session: EditorSessio
   const canRedo = history.cursor < history.entries.length - 1
   return (
     <div className="ae-history-buttons">
+      <button type="button" className="ae-icon-button" title={withShortcut('Find a command', 'help.search')} aria-label="Find a command" disabled={suspended} onMouseDown={(event) => event.preventDefault()} onClick={() => session.run('help.search')}><Search aria-hidden="true" /></button>
       <button type="button" className="ae-icon-button" title={withShortcut('Undo', 'edit.undo')} aria-label="Undo" disabled={suspended || !canUndo} onMouseDown={(event) => event.preventDefault()} onClick={() => session.run('edit.undo')}><Undo2 aria-hidden="true" /></button>
       <button type="button" className="ae-icon-button" title={withShortcut('Redo', 'edit.redo')} aria-label="Redo" disabled={suspended || !canRedo} onMouseDown={(event) => event.preventDefault()} onClick={() => session.run('edit.redo')}><Redo2 aria-hidden="true" /></button>
     </div>
@@ -1450,6 +1484,7 @@ function HistoryButtons({ session, suspended }: { readonly session: EditorSessio
 function EditorShell({ session, host, suspended }: { readonly session: EditorSession; readonly host: AdvancedHost; readonly suspended: boolean }) {
   const state = useEditorState(session.editor)
   const busy = useCell(session.busy)
+  const searching = useCell(session.searching)
   const narrow = useNarrow()
   const [dockOpen, setDockOpen] = useState(false)
   const anyPanel = state.panels.layers || state.panels.properties || state.panels.history || state.panels.color
@@ -1491,6 +1526,7 @@ function EditorShell({ session, host, suspended }: { readonly session: EditorSes
           shortcut={(command) => shortcutLabel(command)}
           isChecked={(command) => {
             const panels = session.editor.getState().panels
+            if (command === 'view.rulers') return session.editor.getState().rulers
             if (command === 'view.panel-layers') return panels.layers
             if (command === 'view.panel-properties') return panels.properties
             if (command === 'view.panel-history') return panels.history
@@ -1519,12 +1555,25 @@ function EditorShell({ session, host, suspended }: { readonly session: EditorSes
       <Toolbox session={session} state={state} suspended={suspended} />
       <main className="ae-canvas-area">
         <CanvasView store={session.store} compositor={session.compositor} view={session.view} surface={session.surface} input={session.input} suspended={suspended} busy={busy} />
+        {state.rulers && <Rulers store={session.store} view={session.view} disabled={suspended || busy} />}
         {dropping && <div className="ae-drop-target" aria-hidden="true"><span>Drop to add as a layer</span></div>}
       </main>
       {anyPanel && (!narrow || dockOpen) && (
         <PanelHost context={session.panelContext} suspended={suspended} overlay={narrow} onCloseOverlay={() => setDockOpen(false)} />
       )}
       <StatusBar session={session} />
+      {searching && !suspended && (
+        <CommandSearch
+          label={(command) => commandLabel(command, session.context)}
+          shortcut={shortcutLabel}
+          isEnabled={session.isEnabled}
+          run={session.run}
+          onClose={() => {
+            session.searching.set(false)
+            session.surface.focus()
+          }}
+        />
+      )}
       {/* Parameter dialogs cover the whole editor (the canvas stays visible for live previews). */}
       <DialogHost controller={session.dialogs} context={session.panelContext} suspended={suspended} />
     </div>

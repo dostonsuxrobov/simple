@@ -24,6 +24,7 @@ function load(relative) {
 const geo = load('advanced/toolGeometry.ts')
 const tools = load('advanced/tools/index.ts')
 const shared = load('advanced/tools/shared.ts')
+const retouch = load('advanced/tools/retouch.ts')
 const documentModule = load('advanced/document.ts')
 const tiles = load('advanced/tiles.ts')
 const composite = load('advanced/composite.ts')
@@ -360,6 +361,7 @@ const OPTIONS = Object.freeze({
   eraser: { size: 6, hardness: 1, opacity: 1, flow: 1, spacing: 0.25, smoothing: 0, pressureSize: false, pressureOpacity: false, blendMode: 'normal' },
   clone: { size: 6, hardness: 1, opacity: 1, flow: 1, spacing: 0.25, smoothing: 0, pressureSize: false, pressureOpacity: false, blendMode: 'normal', aligned: true, sample: 'current' },
   heal: { size: 6, hardness: 1, sample: 'current' },
+  retouch: { size: 8, hardness: 1, opacity: 1 },
   marquee: { op: 'replace', feather: 0, antiAlias: true, style: 'normal', ratio: { width: 1, height: 1 }, fixedSize: { width: 10, height: 10 } },
   lasso: { op: 'replace', feather: 0, antiAlias: false },
   wand: { op: 'replace', tolerance: 16, contiguous: true, antiAlias: false, sample: 'current' },
@@ -547,7 +549,7 @@ async function idle(tool) {
 
 test('registry: one factory per tool id, matching ids, groups cover every tool once', () => {
   const ids = Object.keys(tools.TOOL_META)
-  assert.equal(ids.length, 18)
+  assert.equal(ids.length, 24)
   for (const id of ids) {
     const controller = tools.TOOL_FACTORIES[id]()
     assert.equal(controller.id, id)
@@ -614,6 +616,114 @@ test('clone stamp: Alt+click sets the source (no step), a stroke copies source p
   assert.deepEqual(h.labels(), ['Clone Stamp'])
   const sourcePixel = Array.from(ramp().data.slice((20 * W + 12) * 4, (20 * W + 12) * 4 + 4))
   assert.deepEqual(h.pixel(h.background, 42, 20), sourcePixel, 'target shows the source 30 px to the left')
+})
+
+test('dodge, burn, blur and sharpen: one step per stroke, only under the brush, inside the selection, alpha kept', () => {
+  const edge = solid(W, H, { r: 100, g: 100, b: 100 })
+  for (let y = 0; y < H; y += 1) for (let x = 32; x < W; x += 1) edge.data.set([160, 160, 160, 255], (y * W + x) * 4)
+  for (const [id, label, check] of [
+    ['dodge', 'Dodge', (p) => p[0] > 110],
+    ['burn', 'Burn', (p) => p[0] < 90],
+    ['blur-brush', 'Blur', (p) => p[0] > 103 && p[0] < 157],
+    ['sharpen-brush', 'Sharpen', (p) => p[0] < 98],
+  ]) {
+    const background = documentModule.createRasterLayer({ name: 'Background', isBackground: true, surface: tiles.surfaceFromBuffer(edge) })
+    const h = makeHarness({ layers: [background], active: background.id })
+    const area = mask.createMaskBuffer(W, H)
+    for (let y = 0; y < 24; y += 1) for (let x = 0; x < W; x += 1) area.data[y * W + x] = 255
+    h.store.transact('Select', 'selection', (tx) => tx.setSelection(selectionModule.selectionFromMask(area, 1)), { affectsOutput: false })
+    const before = h.steps()
+    const tool = activate(h, id)
+    drag(tool, { x: 31.5, y: 4 }, { x: 31.5, y: 40 })
+    assert.deepEqual(h.labels().slice(before), [label])
+    const changed = h.pixel(background, 31, 12)
+    assert.ok(check(changed), `${id}: ${changed}`)
+    assert.equal(changed[3], 255)
+    assert.deepEqual(h.pixel(background, 31, 36), [100, 100, 100, 255], 'outside the selection')
+    assert.deepEqual(h.pixel(background, 5, 12), [100, 100, 100, 255], 'outside the brush')
+    assert.deepEqual(h.composite(31, 12), changed)
+    h.store.history.undo()
+    assert.deepEqual(h.pixel(background, 31, 12), [100, 100, 100, 255])
+    tool.deactivate()
+  }
+  assert.deepEqual([retouch.toneTable(1)[0], retouch.toneTable(1)[255], retouch.toneTable(-1)[0], retouch.toneTable(-1)[255]], [0, 255, 0, 255])
+})
+
+test('smudge drags colour along in one step and never leaves holes in the Background', () => {
+  const edge = solid(W, H, WHITE)
+  for (let y = 0; y < H; y += 1) for (let x = 0; x < 20; x += 1) edge.data.set([255, 0, 0, 255], (y * W + x) * 4)
+  const background = documentModule.createRasterLayer({ name: 'Background', isBackground: true, surface: tiles.surfaceFromBuffer(edge) })
+  const h = makeHarness({ layers: [background], active: background.id })
+  h.editor.updateOptions('retouch', { opacity: 0.8 })
+  const smudge = activate(h, 'smudge')
+  drag(smudge, { x: 14, y: 24 }, { x: 40, y: 24 })
+  assert.deepEqual(h.labels(), ['Smudge'])
+  const near20 = h.pixel(background, 24, 24)
+  assert.ok(near20[0] === 255 && near20[1] < 200 && near20[3] === 255, String(near20))
+  assert.deepEqual(h.pixel(background, 24, 40), [255, 255, 255, 255])
+  drag(smudge, { x: 2, y: 2 }, { x: -10, y: 2 })
+  assert.equal(h.pixel(background, 0, 2)[3], 255)
+  h.store.history.jumpTo(0)
+  assert.deepEqual(h.pixel(background, 24, 24), [255, 255, 255, 255])
+  smudge.deactivate()
+  // On a layer with transparency the paint fades out instead of turning dark.
+  const k = makeHarness()
+  k.editor.updateOptions('retouch', { opacity: 0.8 })
+  drag(activate(k, 'smudge'), { x: 16, y: 16 }, { x: 34, y: 16 })
+  const faded = k.pixel(k.layer, 34, 16)
+  assert.ok(faded[3] > 0 && faded[3] < 255 && faded[0] >= 253 && faded[1] <= 2, String(faded))
+})
+
+test('select by colour takes the colour everywhere, the wand only the touching area', async () => {
+  const two = solid(W, H, WHITE)
+  for (let y = 10; y < 20; y += 1) for (const x0 of [4, 40]) for (let x = x0; x < x0 + 10; x += 1) two.data.set([0, 0, 200, 255], (y * W + x) * 4)
+  const background = documentModule.createRasterLayer({ name: 'Background', isBackground: true, surface: tiles.surfaceFromBuffer(two) })
+  for (const [id, width] of [['select-color', 46], ['magic-wand', 10]]) {
+    const h = makeHarness({ layers: [background], active: background.id })
+    const tool = activate(h, id)
+    drag(tool, { x: 6, y: 12 }, { x: 6, y: 12 }, {}, 1)
+    await idle(tool)
+    assert.equal(h.store.getState().selection.bounds.width, width, id)
+    assert.equal(h.steps(), 1)
+    assert.equal(h.host.revision, 0)
+  }
+})
+
+test('perspective moves one corner, shear slants an edge; each is one step with its own name', async () => {
+  for (const [mode, from, to, check] of [
+    ['perspective', { x: 48, y: 40 }, { x: 58, y: 44 }, (h, id) => h.pixel(id, 50, 39)[3] > 0 && h.pixel(id, 50, 9)[3] === 0],
+    ['shear', { x: 28, y: 8 }, { x: 38, y: 8 }, (h, id) => h.pixel(id, 52, 9)[3] > 0 && h.pixel(id, 52, 38)[3] === 0 && h.pixel(id, 9, 9)[3] === 0],
+  ]) {
+    const big = documentModule.createRasterLayer({ name: 'Big', surface: tiles.surfaceFromBuffer(solid(40, 32, RED)), offsetX: 8, offsetY: 8 })
+    const h = makeHarness({ layers: [big], active: big.id })
+    const transform = tools.createFreeTransform({ mode })
+    transform.activate(h.ctx)
+    drag(transform, from, to)
+    transform.commitSession()
+    await idle(transform)
+    assert.deepEqual(h.labels(), [mode === 'perspective' ? 'Perspective' : 'Shear'])
+    assert.ok(check(h, big.id), mode)
+    h.store.history.undo()
+    assert.equal(h.pixel(big.id, 50, 39)[3], 0)
+  }
+})
+
+test('guides: undoable, never an edit of the picture, snapped to, moved and removed with the Move tool', () => {
+  const h = makeHarness()
+  h.store.transact('New Guide', 'move', (tx) => tx.setGuides({ xs: [40, 40, 999, 8], ys: [20] }))
+  assert.deepEqual(h.store.getState().guides, { xs: [8, 40], ys: [20] })
+  assert.equal(h.host.revision, 0)
+  h.editor.updateOptions('move', { snap: true })
+  assert.ok(shared.snapTargets(h.ctx, null).xs.includes(40))
+  const move = activate(h, 'move')
+  drag(move, { x: 40, y: 45 }, { x: 50, y: 45 })
+  assert.deepEqual(h.store.getState().guides.xs, [8, 50])
+  drag(move, { x: 30, y: 20 }, { x: 30, y: -30 })
+  assert.deepEqual(h.store.getState().guides, { xs: [8, 50], ys: [] })
+  assert.deepEqual(h.labels(), ['New Guide', 'Move Guide', 'Remove Guide'])
+  h.store.history.jumpTo(0)
+  assert.deepEqual(h.store.getState().guides, { xs: [], ys: [] })
+  move.deactivate()
 })
 
 test('spot healing: one step after the worker job, the spot is replaced by its surroundings', async () => {

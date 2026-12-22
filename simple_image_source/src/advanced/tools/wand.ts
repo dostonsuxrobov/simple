@@ -1,7 +1,8 @@
 // src/advanced/tools/wand.ts (WP5)
 // Magic Wand (W): click selects pixels similar to the clicked one (tolerance, contiguous, anti-alias;
 // sample the current layer or all layers). Selection modifiers as for the marquees. The flood fill runs in
-// the imaging worker. One history step; never marks the document modified.
+// the imaging worker. Select by Color is the same without "contiguous": the colour everywhere in the picture.
+// One history step; never marks the document modified.
 import type { ToolContext, ToolPointerEvent } from '../types.ts'
 import { nudgeDelta, selectionOpFromModifiers } from '../toolGeometry.ts'
 import type { AdvancedToolController } from './shared.ts'
@@ -15,17 +16,20 @@ import {
 } from './shared.ts'
 import { moveSelectionOutline } from './marquee.ts'
 
-export function createWandTool(): AdvancedToolController {
+export function createWandTool(kind: 'magic-wand' | 'select-color' = 'magic-wand'): AdvancedToolController {
+  const everywhere = kind === 'select-color'
   let ctx: ToolContext | null = null
   const jobs = createJobTracker(() => ctx?.setCursor(jobs.busy ? 'progress' : 'crosshair'))
 
   return {
-    id: 'magic-wand',
+    id: kind,
     activate(context: ToolContext): void {
       if (!isToolContext(context)) return
       ctx = context
       context.setCursor('crosshair')
-      context.setHint('Click to select similar colours. Shift adds, Alt subtracts. Tolerance is in the options bar.')
+      context.setHint(everywhere
+        ? 'Click a colour to select it everywhere in the picture. Shift adds, Alt subtracts. Tolerance is in the options bar.'
+        : 'Click to select similar colours. Shift adds, Alt subtracts. Tolerance is in the options bar.')
     },
     deactivate(): void {
       ctx?.setHint(null)
@@ -45,12 +49,12 @@ export function createWandTool(): AdvancedToolController {
         const mask = await context.imaging.run('flood', {
           src,
           seed: { x, y },
-          options: { tolerance: options.tolerance, contiguous: options.contiguous, antiAlias: options.antiAlias, compareAlpha: true },
+          options: { tolerance: options.tolerance, contiguous: !everywhere && options.contiguous, antiAlias: options.antiAlias, compareAlpha: true },
         })
         const now = context.store.getState()
         if (now.width !== state.width || now.height !== state.height) return
-        commitSelectionShape(context, 'Magic Wand', 'magic-wand', mask, op)
-      }).catch((error) => reportError(context, error, 'The Magic Wand could not make a selection.'))
+        commitSelectionShape(context, everywhere ? 'Select by Color' : 'Magic Wand', kind, mask, op)
+      }).catch((error) => reportError(context, error, 'The colour could not be selected.'))
     },
     pointerMove(): void {},
     pointerUp(): void {},

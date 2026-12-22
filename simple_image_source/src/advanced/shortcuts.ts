@@ -252,6 +252,13 @@ const COMMAND_SPECS: readonly Spec[] = [
 const EDITOR_SPECS: readonly Spec[] = [
   ...Array.from({ length: 10 }, (_, digit): Spec => [String(digit), `tool.opacity-${digit}` as EditorCommandId]),
   ...Array.from({ length: 10 }, (_, digit): Spec => [`shift+${digit}`, `tool.flow-${digit}` as EditorCommandId]),
+  ['shift+w', 'tool.cycle-wand'],
+  ['r', 'tool.smudge'],
+  ['shift+r', 'tool.cycle-retouch'],
+  ['ctrl+r', 'view.rulers'],
+  ['/', 'help.search'],
+  ['shift+/', 'help.search'],
+  ['ctrl+k', 'help.search'],
   ['f7', 'view.panel-layers'],
   ['f6', 'view.panel-color'],
 ]

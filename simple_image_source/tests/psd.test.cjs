@@ -363,6 +363,8 @@ test('documents built in the editor export with layer properties Photoshop under
   // Without a Background the bottom layer stays a normal (transparent-capable) layer.
   const floating = documentModule.createRasterLayer({ name: 'Layer 0', surface: tiles.surfaceFromBuffer(solid(40, 30, [9, 9, 9, 255])) })
   const plain = { width: 40, height: 30, ppi: 72, layers: [floating] }
+  const guided = await psd.importPsd(await psd.exportPsd({ ...plain, guides: { xs: [3, 7.5], ys: [2] } }, psd.flattenForExport(plain)))
+  assert.deepEqual(guided.guides, { xs: [3, 7.5], ys: [2] })
   const reopened = await psd.importPsd(await psd.exportPsd(plain, psd.flattenForExport(plain)))
   assert.equal(reopened.layers[0].isBackground, false)
   assert.equal(reopened.layers[0].name, 'Layer 0')

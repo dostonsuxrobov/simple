@@ -70,7 +70,8 @@ import {
 import { compositeRect } from './composite.ts'
 import { ensureMemory } from './memory.ts'
 import { stepZoom } from './viewport.ts'
-import { composeAffine, dropOrigin } from './toolGeometry.ts'
+import { composeAffine, dropOrigin, mapGuides } from './toolGeometry.ts'
+import type { TransformMode } from './tools/transform.ts'
 import type { AdvancedToolController, AutoLayer, JobTracker, PaintTarget } from './tools/shared.ts'
 import {
   activeLayerOf,
@@ -84,6 +85,7 @@ import {
   isAbortError,
   isBackgroundLayer,
   layerIndexOf,
+  layerOrigin,
   layerPixelBounds,
   liftFloating,
   messageOf,
@@ -128,12 +130,21 @@ export type Digit = typeof DIGITS[number]
 
 export type PanelCommandId = 'view.panel-layers' | 'view.panel-properties' | 'view.panel-history' | 'view.panel-color'
 
+export const ALIGN_EDGES = Object.freeze(['left', 'center', 'right', 'top', 'middle', 'bottom'] as const)
+export type AlignEdge = typeof ALIGN_EDGES[number]
+export type AlignCommandId = `layer.align-${AlignEdge}`
+
 /** Commands of this editor that the shared CommandId set has no ids for. */
 export type EditorOnlyCommandId =
   | `tool.opacity-${Digit}`
   | `tool.flow-${Digit}`
   | PanelCommandId
   | 'filter.sharpen-more'
+  | 'edit.perspective' | 'edit.shear'
+  | AlignCommandId | 'layer.distribute-horizontal' | 'layer.distribute-vertical'
+  | 'image.crop-to-content'
+  | 'tool.cycle-wand' | 'tool.cycle-retouch'
+  | 'view.rulers' | 'view.clear-guides' | 'help.search'
 
 export type EditorCommandId = CommandId | EditorOnlyCommandId
 
@@ -161,6 +172,12 @@ const STATIC_COMMANDS = [
   'session.commit', 'session.cancel',
   'view.panel-layers', 'view.panel-properties', 'view.panel-history', 'view.panel-color',
   'filter.sharpen-more',
+  'edit.perspective', 'edit.shear',
+  'layer.align-left', 'layer.align-center', 'layer.align-right', 'layer.align-top', 'layer.align-middle', 'layer.align-bottom',
+  'layer.distribute-horizontal', 'layer.distribute-vertical',
+  'image.crop-to-content',
+  'tool.cycle-wand', 'tool.cycle-retouch',
+  'view.rulers', 'view.clear-guides', 'help.search',
 ] as const satisfies readonly EditorCommandId[]
 
 /** Every command the editor knows (menus, shortcuts and tests enumerate it). */
@@ -209,7 +226,9 @@ export interface CommandServices {
   /** The free-transform controller while a Ctrl+T session is open, or null. */
   readonly transformSession?: () => AdvancedToolController | null
   /** Starts Free Transform on the active layer (the controller tells the user when it cannot). */
-  readonly startTransform?: () => void
+  readonly startTransform?: (mode?: TransformMode) => void
+  /** Opens the command search ("/"). */
+  readonly openSearch?: () => void
   /** Opens a parameter dialog; false when this build has no dialog for the request. */
   readonly openDialog?: (request: DialogRequest) => boolean
   readonly canOpenDialog?: (request: DialogRequest) => boolean
@@ -1115,6 +1134,59 @@ function setLayerOpacity(ctx: ToolContext, opacity: number): void {
   ctx.store.transact('Opacity Change', 'layer', (tx) => tx.updateLayer(active.id, { opacity }), { coalesceKey: `layer-opacity:${active.id}` })
 }
 
+/** Visible layers with content that may move, for Distribute. */
+function placeableLayers(state: DocumentState): { readonly layer: Layer; readonly bounds: IntRect }[] {
+  const out: { layer: Layer; bounds: IntRect }[] = []
+  for (const layer of state.layers) {
+    if (!layer.visible || layer.kind === 'adjustment' || layer.locks.position || isBackgroundLayer(layer)) continue
+    const bounds = layerPixelBounds(layer)
+    if (bounds) out.push({ layer, bounds })
+  }
+  return out
+}
+
+function shiftLayer(tx: Transaction, layer: Layer, dx: number, dy: number): void {
+  if (!dx && !dy) return
+  const origin = layerOrigin(layer)
+  tx.updateLayer(layer.id, { offset: { x: origin.x + dx, y: origin.y + dy } })
+}
+
+/** Lines the active layer up with the selection, or with the canvas without one. */
+export function alignLayer(ctx: ToolContext, edge: AlignEdge): boolean {
+  const state = ctx.store.getState()
+  const layer = activeLayerOf(state)
+  if (!layer || layer.kind === 'adjustment') return fail(ctx, 'Select a layer to align.')
+  if (layer.locks.position || isBackgroundLayer(layer)) return fail(ctx, `"${layer.name}" is locked in place.`)
+  const bounds = layerPixelBounds(layer)
+  if (!bounds) return fail(ctx, `"${layer.name}" is empty; there is nothing to align.`)
+  const to = state.selection ? state.selection.bounds : canvasRect(state)
+  const factor = edge === 'left' || edge === 'top' ? 0 : edge === 'right' || edge === 'bottom' ? 1 : 0.5
+  const horizontal = edge === 'left' || edge === 'center' || edge === 'right'
+  const dx = horizontal ? Math.round(to.x + (to.width - bounds.width) * factor) - bounds.x : 0
+  const dy = horizontal ? 0 : Math.round(to.y + (to.height - bounds.height) * factor) - bounds.y
+  if (dx || dy) ctx.store.transact('Align Layer', 'move', (tx) => shiftLayer(tx, layer, dx, dy))
+  return true
+}
+
+/** Spaces the visible layers evenly: the outermost two stay, the gaps between all of them become equal. */
+export function distributeLayers(ctx: ToolContext, axis: 'x' | 'y'): boolean {
+  const size = axis === 'x' ? 'width' : 'height'
+  const items = placeableLayers(ctx.store.getState()).sort((a, b) => (a.bounds[axis] + a.bounds[size] / 2) - (b.bounds[axis] + b.bounds[size] / 2))
+  if (items.length < 3) return fail(ctx, 'Distribute needs at least three visible layers that can move.')
+  const last = items[items.length - 1].bounds
+  const span = last[axis] + last[size] - items[0].bounds[axis]
+  const gap = (span - items.reduce((sum, item) => sum + item.bounds[size], 0)) / (items.length - 1)
+  ctx.store.transact('Distribute Layers', 'move', (tx) => {
+    let at = items[0].bounds[axis]
+    for (const { layer, bounds } of items) {
+      const move = Math.round(at) - bounds[axis]
+      shiftLayer(tx, layer, axis === 'x' ? move : 0, axis === 'y' ? move : 0)
+      at += bounds[size] + gap
+    }
+  })
+  return true
+}
+
 function newAdjustmentLayer(ctx: ToolContext, type: AdjustmentType): void {
   if (!roomForLayers(ctx)) return
   const state = ctx.store.getState()
@@ -1239,7 +1311,17 @@ export function turnCanvas(ctx: ToolContext, turn: CanvasTurn): boolean {
   const quarter = turn === 'cw' || turn === 'ccw'
   ctx.store.transact(TURN_LABELS[turn], 'image', (tx) => {
     for (const step of steps) step(tx)
+    const { guides } = tx.state
     tx.setCanvas(quarter ? height : width, quarter ? width : height)
+    const turned = { xs: [] as number[], ys: [] as number[] }
+    const place = (rect: IntRect) => {
+      const line = turnRect(rect, turn, width, height)
+      if (line.width === 0) turned.xs.push(line.x)
+      else turned.ys.push(line.y)
+    }
+    for (const x of guides.xs) place({ x, y: 0, width: 0, height })
+    for (const y of guides.ys) place({ x: 0, y, width, height: 0 })
+    tx.setGuides(turned)
     if (selection || tx.state.selection) tx.setSelection(selection)
   })
   return true
@@ -1276,7 +1358,9 @@ export function cropCanvasTo(ctx: ToolContext, rect: IntRect, label = 'Crop'): b
         if (current && (current.offsetX !== x || current.offsetY !== y)) tx.setMask(layer.id, { ...current, offsetX: x, offsetY: y })
       }
     }
+    const { guides } = tx.state
     tx.setCanvas(crop.width, crop.height)
+    tx.setGuides(mapGuides(guides, (x) => x - bx, (y) => y - by))
     tx.setSelection(null)
   })
   return true
@@ -1291,6 +1375,44 @@ async function trim(ctx: ToolContext): Promise<boolean> {
   if (!bounds) return fail(ctx, 'The image is completely transparent; there is nothing to keep.')
   if (bounds.width === state.width && bounds.height === state.height) return fail(ctx, 'The image has no transparent edges to trim.')
   return cropCanvasTo(ctx, bounds, 'Trim')
+}
+
+/** What differs from the plain border around it: the colour (or transparency) of the top-left corner counts as empty. */
+export function contentBoundsOf(flat: PixelBuffer, tolerance = 10): IntRect | null {
+  const { width, height, data } = flat
+  const corner = [data[0], data[1], data[2], data[3]]
+  const plain = (p: number) => (corner[3] === 0
+    ? data[p + 3] === 0
+    : Math.abs(data[p] - corner[0]) <= tolerance && Math.abs(data[p + 1] - corner[1]) <= tolerance && Math.abs(data[p + 2] - corner[2]) <= tolerance && Math.abs(data[p + 3] - corner[3]) <= tolerance)
+  const rowPlain = (y: number, x0: number, x1: number) => {
+    for (let p = (y * width + x0) * 4, end = (y * width + x1) * 4; p < end; p += 4) if (!plain(p)) return false
+    return true
+  }
+  const columnPlain = (x: number, y0: number, y1: number) => {
+    for (let y = y0; y < y1; y += 1) if (!plain((y * width + x) * 4)) return false
+    return true
+  }
+  let top = 0
+  while (top < height && rowPlain(top, 0, width)) top += 1
+  if (top === height) return null
+  let bottom = height
+  while (rowPlain(bottom - 1, 0, width)) bottom -= 1
+  let left = 0
+  while (columnPlain(left, top, bottom)) left += 1
+  let right = width
+  while (columnPlain(right - 1, top, bottom)) right -= 1
+  return { x: left, y: top, width: right - left, height: bottom - top }
+}
+
+/** Image > Crop to Content (GIMP): cuts the plain or transparent border off. */
+async function cropToContent(ctx: ToolContext): Promise<boolean> {
+  const state = ctx.store.getState()
+  const flat = await ctx.compositor.flatten()
+  if (ctx.store.getState() !== state) return false
+  const bounds = contentBoundsOf(flat)
+  if (!bounds) return fail(ctx, 'The picture is one plain colour; there is no content to crop to.')
+  if (bounds.width === state.width && bounds.height === state.height) return fail(ctx, 'The picture has no plain border to cut off.')
+  return cropCanvasTo(ctx, bounds, 'Crop to Content')
 }
 
 function anchorFactors(anchor: CanvasAnchor): { readonly fx: number; readonly fy: number } {
@@ -1349,7 +1471,9 @@ export function resizeCanvas(ctx: ToolContext, width: number, height: number, an
         if (current && (current.offsetX !== x || current.offsetY !== y)) tx.setMask(layer.id, { ...current, offsetX: x, offsetY: y })
       }
     }
+    const { guides } = tx.state
     tx.setCanvas(width, height)
+    tx.setGuides(mapGuides(guides, (x) => x + dx, (y) => y + dy))
   })
   return true
 }
@@ -1432,7 +1556,9 @@ export async function resizeImage(ctx: ToolContext, width: number, height: numbe
       }
       ctx.store.transact('Image Size', 'image', (tx) => {
         for (const step of steps) step(tx)
+        const { guides } = tx.state
         tx.setCanvas(width, height, ppi)
+        tx.setGuides(mapGuides(guides, (x) => x * sx, (y) => y * sy))
       })
       return true
     } catch (error) {
@@ -1511,6 +1637,8 @@ export async function rotateCanvas(ctx: ToolContext, degrees: number): Promise<b
       ctx.store.transact('Rotate Canvas', 'image', (tx) => {
         for (const step of steps) step(tx)
         tx.setCanvas(width, height)
+        // Straight guides mean nothing on a turned picture.
+        tx.setGuides({ xs: [], ys: [] })
       })
       return true
     } catch (error) {
@@ -1814,6 +1942,9 @@ function hasSessionNow(ctx: CommandContext): boolean {
 const doc = (run: Run, enabled?: CommandSpec['enabled']): CommandSpec => ({ run, enabled, document: true })
 const ui = (run: Run, enabled?: CommandSpec['enabled']): CommandSpec => ({ run, enabled })
 
+const alignCommand = (edge: AlignEdge): CommandSpec => doc((ctx) => alignLayer(ctx, edge),
+  (_ctx, state) => activeIs(state, (layer) => layer.kind !== 'adjustment' && !layer.locks.position && !isBackgroundLayer(layer)))
+
 const SPECS: Readonly<Record<(typeof STATIC_COMMANDS)[number], CommandSpec>> = {
   'edit.undo': ui((ctx) => {
     const session = sessionController(ctx)
@@ -1843,6 +1974,18 @@ const SPECS: Readonly<Record<(typeof STATIC_COMMANDS)[number], CommandSpec>> = {
     if (start) start()
     else fail(ctx, 'Free Transform is not available here.')
   }, (ctx, state) => Boolean(servicesOf(ctx).startTransform) && activeIs(state, (layer) => layer.kind !== 'adjustment')),
+  'edit.perspective': doc((ctx) => servicesOf(ctx).startTransform?.('perspective'),
+    (ctx, state) => Boolean(servicesOf(ctx).startTransform) && activeIs(state, (layer) => layer.kind === 'raster')),
+  'edit.shear': doc((ctx) => servicesOf(ctx).startTransform?.('shear'),
+    (ctx, state) => Boolean(servicesOf(ctx).startTransform) && activeIs(state, (layer) => layer.kind !== 'adjustment')),
+  'layer.align-left': alignCommand('left'),
+  'layer.align-center': alignCommand('center'),
+  'layer.align-right': alignCommand('right'),
+  'layer.align-top': alignCommand('top'),
+  'layer.align-middle': alignCommand('middle'),
+  'layer.align-bottom': alignCommand('bottom'),
+  'layer.distribute-horizontal': doc((ctx) => distributeLayers(ctx, 'x'), (_ctx, state) => placeableLayers(state).length >= 3),
+  'layer.distribute-vertical': doc((ctx) => distributeLayers(ctx, 'y'), (_ctx, state) => placeableLayers(state).length >= 3),
   'edit.swap-colors': ui((ctx) => {
     const { foreground, background } = ctx.editor.getState()
     ctx.editor.update({ foreground: background, background: foreground })
@@ -1948,6 +2091,7 @@ const SPECS: Readonly<Record<(typeof STATIC_COMMANDS)[number], CommandSpec>> = {
     cropCanvasTo(ctx, selection.bounds, 'Crop')
   }, (_ctx, state) => Boolean(state.selection)),
   'image.trim': doc((ctx) => trim(ctx), (_ctx, state) => !(isBackgroundLayer(state.layers[0]) && state.layers[0].visible)),
+  'image.crop-to-content': doc((ctx) => cropToContent(ctx)),
   'image.rotate-cw': doc((ctx) => turnCanvas(ctx, 'cw')),
   'image.rotate-ccw': doc((ctx) => turnCanvas(ctx, 'ccw')),
   'image.rotate-180': doc((ctx) => turnCanvas(ctx, '180')),
@@ -1974,6 +2118,10 @@ const SPECS: Readonly<Record<(typeof STATIC_COMMANDS)[number], CommandSpec>> = {
   'view.fit': ui((ctx) => ctx.view.fit()),
   'view.actual-pixels': ui((ctx) => ctx.view.actualPixels()),
   'view.toggle-panels': ui((ctx) => togglePanels(ctx)),
+  'view.rulers': ui((ctx) => ctx.editor.update({ rulers: !ctx.editor.getState().rulers })),
+  'view.clear-guides': doc((ctx) => ctx.store.transact('Clear Guides', 'layer', (tx) => tx.setGuides({ xs: [], ys: [] })),
+    (_ctx, state) => state.guides.xs.length + state.guides.ys.length > 0),
+  'help.search': ui((ctx) => servicesOf(ctx).openSearch?.(), (ctx) => Boolean(servicesOf(ctx).openSearch)),
   'view.panel-layers': ui((ctx) => togglePanel(ctx, 'layers')),
   'view.panel-properties': ui((ctx) => togglePanel(ctx, 'properties')),
   'view.panel-history': ui((ctx) => togglePanel(ctx, 'history')),
@@ -1987,6 +2135,8 @@ const SPECS: Readonly<Record<(typeof STATIC_COMMANDS)[number], CommandSpec>> = {
   'tool.cycle-marquee': ui((ctx) => cycleSlot(ctx, 0)),
   'tool.cycle-lasso': ui((ctx) => cycleSlot(ctx, 1)),
   'tool.cycle-gradient': ui((ctx) => cycleSlot(ctx, 2)),
+  'tool.cycle-wand': ui((ctx) => cycleSlot(ctx, 3)),
+  'tool.cycle-retouch': ui((ctx) => cycleSlot(ctx, 4)),
   'tool.cycle-shape': ui((ctx) => cycleShape(ctx)),
 
   'session.commit': ui((ctx) => sessionController(ctx)?.commitSession(), (ctx) => hasSessionNow(ctx)),
@@ -2057,6 +2207,12 @@ export async function runCommandAsync(id: EditorCommandId, context: CommandConte
     return
   }
   try {
+    // A layer still being scaled or turned with the Move tool's handles gets that applied first.
+    const session = spec.document ? sessionController(context) : null
+    if (session?.id === 'move') {
+      session.commitSession()
+      await session.whenIdle?.()
+    }
     await spec.run(context)
   } catch (error) {
     report(context, error, 'That could not be done.')
@@ -2086,6 +2242,16 @@ const LABELS: Readonly<Partial<Record<EditorCommandId, string>>> = Object.freeze
   'edit.fill-background': 'Fill with Background Color',
   'edit.fill-foreground-preserve': 'Fill Foreground, Preserve Transparency',
   'edit.free-transform': 'Free Transform',
+  'edit.perspective': 'Perspective',
+  'edit.shear': 'Shear',
+  'layer.align-left': 'Align Left',
+  'layer.align-center': 'Align Center',
+  'layer.align-right': 'Align Right',
+  'layer.align-top': 'Align Top',
+  'layer.align-middle': 'Align Middle',
+  'layer.align-bottom': 'Align Bottom',
+  'layer.distribute-horizontal': 'Distribute Horizontally',
+  'layer.distribute-vertical': 'Distribute Vertically',
   'edit.swap-colors': 'Swap Colors',
   'edit.default-colors': 'Default Colors',
   'select.all': 'All',
@@ -2122,6 +2288,7 @@ const LABELS: Readonly<Partial<Record<EditorCommandId, string>>> = Object.freeze
   'image.canvas-size': 'Canvas Size…',
   'image.crop-to-selection': 'Crop to Selection',
   'image.trim': 'Trim Transparent Pixels',
+  'image.crop-to-content': 'Crop to Content',
   'image.rotate-cw': '90° Clockwise',
   'image.rotate-ccw': '90° Counter Clockwise',
   'image.rotate-180': '180°',
@@ -2139,6 +2306,9 @@ const LABELS: Readonly<Partial<Record<EditorCommandId, string>>> = Object.freeze
   'view.fit': 'Fit on Screen',
   'view.actual-pixels': '100%',
   'view.toggle-panels': 'Show / Hide Panels',
+  'view.rulers': 'Rulers',
+  'view.clear-guides': 'Clear Guides',
+  'help.search': 'Find a Command…',
   'view.panel-layers': 'Layers',
   'view.panel-properties': 'Properties',
   'view.panel-history': 'History',
@@ -2151,6 +2321,8 @@ const LABELS: Readonly<Partial<Record<EditorCommandId, string>>> = Object.freeze
   'tool.cycle-lasso': 'Next Lasso Tool',
   'tool.cycle-gradient': 'Gradient / Paint Bucket',
   'tool.cycle-shape': 'Next Shape',
+  'tool.cycle-wand': 'Magic Wand / Select by Color',
+  'tool.cycle-retouch': 'Next Retouching Brush',
   'session.commit': 'Commit',
   'session.cancel': 'Cancel',
 })

@@ -1093,6 +1093,12 @@ export function snapScalePoint(handle: TransformHandle, pointer: Point, moved: P
   }
 }
 
+/** Guides after the canvas changed: `toX` and `toY` map document coordinates. */
+export function mapGuides(guides: SnapLines, toX: (x: number) => number, toY: (y: number) => number): SnapLines {
+  const round = (v: number) => Math.round(v * 2) / 2
+  return { xs: guides.xs.map((x) => round(toX(x))), ys: guides.ys.map((y) => round(toY(y))) }
+}
+
 /** Corner opposite a handle (the point that stays put while scaling); edges keep the opposite edge. */
 export function oppositeHandle(handle: TransformHandle): TransformHandle {
   const flip: Readonly<Record<string, string>> = { n: 's', s: 'n', e: 'w', w: 'e' }

@@ -41,6 +41,12 @@ import {
   Type as TypeIcon,
   WandSparkles,
   ZoomIn,
+  Droplet,
+  Moon,
+  Palette,
+  Pointer,
+  Sun,
+  Triangle,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import type { PixelBuffer } from '../../imaging/types.ts'
@@ -84,6 +90,12 @@ const HISTORY_ICONS: Readonly<Record<string, LucideIcon>> = Object.freeze({
   brush: Brush,
   'clone-stamp': Stamp,
   eraser: Eraser,
+  'select-color': Palette,
+  smudge: Pointer,
+  'blur-brush': Droplet,
+  'sharpen-brush': Triangle,
+  dodge: Sun,
+  burn: Moon,
   gradient: Blend,
   'paint-bucket': PaintBucket,
   shape: Shapes,

@@ -17,6 +17,7 @@ import { affineToHomography } from '../../imaging/transform.ts'
 import { surfaceFromBuffer } from '../tiles.ts'
 import type { ClickStamp, CropBox, CropHandle } from '../toolGeometry.ts'
 import {
+  mapGuides,
   CROP_HANDLES,
   composeAffine,
   cropAspectRatio,
@@ -159,7 +160,9 @@ export function createCropTool(): AdvancedToolController {
           }
         }
       }
+      const { guides } = tx.state
       tx.setCanvas(rect.width, rect.height)
+      tx.setGuides(mapGuides(guides, (x) => x - rect.x, (y) => y - rect.y))
       tx.setSelection(null)
     })
   }
@@ -217,6 +220,8 @@ export function createCropTool(): AdvancedToolController {
         if (plan.mask) tx.replaceSurface(layer.id, 'mask', plan.mask.surface, plan.mask.offset)
       }
       tx.setCanvas(width, height)
+      // Straight guides mean nothing on a turned picture.
+      tx.setGuides({ xs: [], ys: [] })
       tx.setSelection(null)
     })
   }

@@ -33,6 +33,7 @@ import {
   isBackgroundLayer,
   isToolContext,
   layerIndexOf,
+  layerOrigin,
   layerPixelBounds,
   liftFloating,
   movedLayerPreview,
@@ -80,22 +81,30 @@ interface FloatDrag {
   readonly previewer: FloatingPreviewer
 }
 
-/** Document position of a layer (its pixels' origin; an adjustment layer's mask). */
-function layerOrigin(layer: Layer): Point {
-  if (layer.kind === 'raster') return { x: layer.offsetX, y: layer.offsetY }
-  if (layer.kind === 'text' || layer.kind === 'shape') return { x: layer.raster.offsetX, y: layer.raster.offsetY }
-  return layer.mask ? { x: layer.mask.offsetX, y: layer.mask.offsetY } : { x: 0, y: 0 }
-}
-
 function lockedMessage(layer: Layer): string {
   return isBackgroundLayer(layer)
     ? `"${layer.name}" is locked in place. Convert it to a normal layer (Layer > Layer from Background), or select an area to move pixels.`
     : `"${layer.name}" is locked in place. Unlock its position in the Layers panel first.`
 }
 
+interface GuideDrag {
+  readonly kind: 'guide'
+  readonly start: Point
+  readonly axis: 'xs' | 'ys'
+  readonly from: number
+  at: number
+}
+
 /** Layers a drag cannot move: the Background and position-locked ones. */
 function fixedLayer(layer: Layer): boolean {
   return layer.locks.position || isBackgroundLayer(layer)
+}
+
+/** The picture everything else sits on: a fixed layer, or the bottom one when it fills the canvas. */
+function backdrop(state: DocumentState, layer: Layer): boolean {
+  if (fixedLayer(layer)) return true
+  const bounds = layer === state.layers[0] ? layerPixelBounds(layer) : null
+  return bounds !== null && bounds.x <= 0 && bounds.y <= 0 && bounds.x + bounds.width >= state.width && bounds.y + bounds.height >= state.height
 }
 
 function directHit(ctx: ToolContext, frame: TransformFrame, point: Point): ReturnType<typeof hitTestDirect> {
@@ -108,7 +117,7 @@ function outlineOf(view: ViewTransform, r: IntRect): Point[] {
 
 export function createMoveTool(): AdvancedToolController {
   let ctx: ToolContext | null = null
-  let drag: LayerDrag | FloatDrag | null = null
+  let drag: LayerDrag | FloatDrag | GuideDrag | null = null
   let floating: { pixels: FloatingPixels; offset: Point } | null = null
   let transform: FreeTransformController | null = null
   /** The layer a click would pick (outlined), while it is not the active one. */
@@ -123,7 +132,7 @@ export function createMoveTool(): AdvancedToolController {
   const pickAt = (state: DocumentState, point: Point): Layer | null => {
     const hit = topmostLayerAt(state, point)
     const active = activeLayerOf(state)
-    if (!active || !active.visible || hit === active || (hit && !fixedLayer(hit))) return hit
+    if (!active || !active.visible || hit === active || (hit && !backdrop(state, hit))) return hit
     const bounds = fixedLayer(active) ? null : layerPixelBounds(active)
     const inside = bounds && point.x >= bounds.x && point.y >= bounds.y && point.x < bounds.x + bounds.width && point.y < bounds.y + bounds.height
     return inside ? active : hit
@@ -133,11 +142,33 @@ export function createMoveTool(): AdvancedToolController {
     if (!ctx) return
     const state = ctx.store.getState()
     const hit = event && optionsOf(ctx).move.autoSelect !== event.ctrl ? pickAt(state, event.doc) : null
-    const layer = hit && hit.id !== state.activeLayerId && !isBackgroundLayer(hit) ? hit : null
+    const layer = hit && hit.id !== state.activeLayerId && !backdrop(state, hit) ? hit : null
     if (layer === (hover?.layer ?? null)) return
     const bounds = layer ? layerPixelBounds(layer) : null
     hover = layer && bounds ? { layer, bounds } : null
     ctx.view.requestOverlay()
+  }
+
+  /** The ruler guide under the pointer. */
+  const guideAt = (point: Point): GuideDrag | null => {
+    if (!ctx) return null
+    const { guides } = ctx.store.getState()
+    const reach = screenToDocDistance(ctx, 4)
+    for (const axis of ['xs', 'ys'] as const) {
+      const value = axis === 'xs' ? point.x : point.y
+      const from = guides[axis].find((line) => Math.abs(line - value) <= reach)
+      if (from !== undefined) return { kind: 'guide', start: { x: point.x, y: point.y }, axis, from, at: from }
+    }
+    return null
+  }
+
+  /** Puts a dragged guide down; outside the canvas it is removed. */
+  const dropGuide = (d: GuideDrag) => {
+    if (!ctx || d.at === d.from) return
+    ctx.store.transact(d.at < 0 || d.at > ctx.store.getState()[d.axis === 'xs' ? 'width' : 'height'] ? 'Remove Guide' : 'Move Guide', 'move', (tx) => {
+      const { guides } = tx.state
+      tx.setGuides({ ...guides, [d.axis]: [...guides[d.axis].filter((line) => line !== d.from), d.at] })
+    })
   }
 
   const clearPreview = () => {
@@ -323,6 +354,11 @@ export function createMoveTool(): AdvancedToolController {
       hover = null
       try {
         if (startTransform(event)) return
+        const guide = guideAt(event.doc)
+        if (guide) {
+          drag = guide
+          return
+        }
         const context = ctx
         let state = context.store.getState()
         if (optionsOf(context).move.autoSelect !== event.ctrl) {
@@ -396,12 +432,20 @@ export function createMoveTool(): AdvancedToolController {
         const frame = controlsFrame()
         const hit = frame ? directHit(ctx, frame, event.doc) : null
         if (frame && hit?.kind === 'handle') ctx.setCursor(handleCursor(transformHandlePoint(frame, hit.handle), { x: frame.source.x + frame.source.width / 2, y: frame.source.y + frame.source.height / 2 }))
-        else ctx.setCursor(hit?.kind === 'rotate' ? ROTATE_CURSOR : 'move')
+        else {
+          const guide = hit?.kind === 'rotate' ? null : guideAt(event.doc)
+          ctx.setCursor(hit?.kind === 'rotate' ? ROTATE_CURSOR : guide ? (guide.axis === 'xs' ? 'ew-resize' : 'ns-resize') : 'move')
+        }
         setHover(event.buttons === 0 && hit?.kind !== 'handle' && hit?.kind !== 'rotate' ? event : null)
         return
       }
       if (event.buttons === 0) {
         cancelDrag()
+        return
+      }
+      if (drag.kind === 'guide') {
+        drag.at = Math.round(drag.axis === 'xs' ? event.doc.x : event.doc.y)
+        ctx.view.requestOverlay()
         return
       }
       let delta = { x: event.doc.x - drag.start.x, y: event.doc.y - drag.start.y }
@@ -443,7 +487,8 @@ export function createMoveTool(): AdvancedToolController {
       clearPreview()
       const context = ctx
       try {
-        if (current.kind === 'layer') commitLayerMove(current)
+        if (current.kind === 'guide') dropGuide(current)
+        else if (current.kind === 'layer') commitLayerMove(current)
         else if (current.dx || current.dy) mergeFloating({ x: current.base.x + current.dx, y: current.base.y + current.dy }, 'Move')
       } catch (error) {
         reportError(context, error, 'The move could not be applied.')
@@ -499,6 +544,10 @@ export function createMoveTool(): AdvancedToolController {
     drawOverlay(context: CanvasRenderingContext2D, view: ViewTransform): void {
       if (transform) {
         transform.drawOverlay(context, view)
+        return
+      }
+      if (drag?.kind === 'guide') {
+        drawSnapGuides(context, view, ctx ? ctx.store.getState() : { width: 0, height: 0 }, drag.axis === 'xs' ? { xs: [drag.at], ys: [] } : { xs: [], ys: [drag.at] })
         return
       }
       if (drag) {
