@@ -97,6 +97,78 @@ export async function normalizeImageBytes(input, options = {}) {
   return { bytes: result.bytes, type, converted: true, from: detected };
 }
 
+/**
+ * Browser renderer for a cropped or turned picture: the pixels as the page shows
+ * them. JPEG stays JPEG when no corner becomes transparent.
+ */
+export async function browserPictureRenderer(bytes, type, { crop, rotation, aspect }) {
+  const blob = new Blob([bytes], { type });
+  const bitmap = type === "image/svg+xml" ? await loadSvg(blob) : await createImageBitmap(blob);
+  try {
+    const left = bitmap.width * (crop?.left || 0);
+    const top = bitmap.height * (crop?.top || 0);
+    const sourceWidth = Math.max(1, bitmap.width * (1 - (crop?.left || 0) - (crop?.right || 0)));
+    const sourceHeight = Math.max(1, bitmap.height * (1 - (crop?.top || 0) - (crop?.bottom || 0)));
+    // The page may stretch the picture; turn it in its shown proportions.
+    const width = Math.max(sourceWidth, sourceHeight * aspect);
+    const height = width / aspect;
+    const angle = (rotation || 0) * Math.PI / 180;
+    const outer = { width: Math.abs(width * Math.cos(angle)) + Math.abs(height * Math.sin(angle)), height: Math.abs(width * Math.sin(angle)) + Math.abs(height * Math.cos(angle)) };
+    const size = fittedSize(outer.width, outer.height);
+    const canvas = new OffscreenCanvas(size.width, size.height);
+    const context = canvas.getContext("2d");
+    context.imageSmoothingQuality = "high";
+    context.scale(size.width / outer.width, size.height / outer.height);
+    context.translate(outer.width / 2, outer.height / 2);
+    context.rotate(angle);
+    context.drawImage(bitmap, left, top, sourceWidth, sourceHeight, -width / 2, -height / 2, width, height);
+    const opaque = type === "image/jpeg" && Math.abs(Math.sin(2 * angle)) < 1e-6;
+    const encoded = await canvas.convertToBlob(opaque ? { type: "image/jpeg", quality: 0.92 } : { type: "image/png" });
+    return { bytes: new Uint8Array(await encoded.arrayBuffer()), type: encoded.type };
+  } finally {
+    bitmap.close?.();
+  }
+}
+
+/**
+ * Copy a document model with cropped and turned pictures drawn as they look on
+ * the page, for formats that hold neither property. Without this the export would
+ * show the whole picture again, with the parts the user cut off.
+ */
+export async function renderEditedPictures(document, { resolve, register, render = browserPictureRenderer }) {
+  const copy = structuredClone(document);
+  const result = { document: copy, rendered: 0, failed: 0, warnings: [] };
+  async function visit(value) {
+    if (!value || typeof value !== "object") return;
+    const crop = value.crop && ["left", "top", "right", "bottom"].some((side) => Number(value.crop[side]) > 0) ? value.crop : null;
+    const rotation = ((Number(value.rotation) || 0) % 360 + 360) % 360;
+    if (value.kind === "image" && typeof value.src === "string" && value.src && (crop || rotation)) {
+      const width = Math.max(1, Number(value.widthPx) || 320);
+      const height = Math.max(1, Number(value.heightPx) || 240);
+      try {
+        const { bytes, type } = await bytesFrom(await resolve(value.src));
+        const drawn = await render(bytes, sniffImageType(bytes) || type, { crop, rotation, aspect: width / height });
+        const angle = rotation * Math.PI / 180;
+        value.src = await register(drawn.bytes, drawn.type);
+        value.widthPx = Math.abs(width * Math.cos(angle)) + Math.abs(height * Math.sin(angle));
+        value.heightPx = Math.abs(width * Math.sin(angle)) + Math.abs(height * Math.cos(angle));
+        delete value.crop;
+        delete value.rotation;
+        delete value.mediaId;
+        result.rendered += 1;
+      } catch {
+        // Never fall back to the uncut picture.
+        if (crop) value.src = "";
+        result.failed += 1;
+      }
+    }
+    for (const child of Object.values(value)) if (child && typeof child === "object") await visit(child);
+  }
+  await visit(copy);
+  if (result.failed) result.warnings.push(`${result.failed} cropped or rotated ${result.failed === 1 ? "picture" : "pictures"} could not be drawn; a cropped picture is left out and a rotated one is shown upright.`);
+  return result;
+}
+
 async function bytesFrom(resolved) {
   if (resolved instanceof Uint8Array) return { bytes: resolved, type: "" };
   if (resolved instanceof ArrayBuffer) return { bytes: new Uint8Array(resolved), type: "" };

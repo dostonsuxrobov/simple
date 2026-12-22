@@ -120,7 +120,7 @@ const SPECIAL_WORDS: Record<string, string> = {
 // Destinations whose content is never document text.
 const SKIPPED_DESTINATIONS = new Set([
   "filetbl", "revtbl", "rsidtbl", "generator", "xmlnstbl", "themedata", "colorschememapping", "latentstyles", "datastore", "defchp",
-  "defpap", "pgdsctbl", "nonshppict", "headerl", "headerf", "footerl", "footerf", "bkmkstart", "bkmkend", "objdata", "xe", "tc", "tcn",
+  "defpap", "pgdsctbl", "nonshppict", "objdata", "xe", "tc", "tcn",
   "atnid", "atnauthor", "annotation", "atnref", "atrfstart", "atrfend", "atndate", "atnparent", "protusertbl", "docvar", "userprops",
   "mmathPr", "pgptbl", "nesttableprops", "template", "fchars", "lchars", "ftnsep", "ftnsepc", "ftncn", "aftnsep", "aftnsepc", "aftncn",
   "wgrffmtfilter", "passwordhash", "background", "fldinst", "pntext", "listtext", "blipuid", "picprop", "shpinst", "sp", "sn", "sv",
@@ -181,15 +181,30 @@ interface State {
   link: string | null;
 }
 
+interface CellBorder {
+  style: "single" | "double" | "dashed" | "dotted" | "none";
+  width: number;
+  color: number;
+}
+
 interface CellDef {
   right: number;
   hMerge: "first" | "cont" | null;
   vMerge: "first" | "cont" | null;
   shading: number;
+  borders: Partial<Record<CellSide, CellBorder>>;
 }
+
+type BandKind = "header" | "footer" | "headerFirst" | "footerFirst" | "headerEven" | "footerEven";
+type CellSide = "top" | "right" | "bottom" | "left";
+const CELL_SIDES: Record<string, CellSide> = { clbrdrt: "top", clbrdrr: "right", clbrdrb: "bottom", clbrdrl: "left" };
+const BORDER_STYLES: Record<string, CellBorder["style"]> = { brdrs: "single", brdrth: "single", brdrdb: "double", brdrdash: "dashed", brdrdashsm: "dashed", brdrdashd: "dashed", brdrdot: "dotted", brdrnone: "none", brdrnil: "none" };
+const newCell = (): CellDef => ({ right: 0, hMerge: null, vMerge: null, shading: 0, borders: {} });
 
 interface RowDef {
   left: number;
+  /** A header row, repeated on every page. */
+  header: boolean;
   cells: CellDef[];
 }
 
@@ -234,16 +249,19 @@ class RtfReader {
   private skip = 0;
   private pendingBreak = false;
   private noteCount = 0;
-  private rowDef: RowDef = { left: 0, cells: [] };
-  private cellDraft: CellDef = { right: 0, hMerge: null, vMerge: null, shading: 0 };
+  private rowDef: RowDef = { left: 0, header: false, cells: [] };
+  private cellDraft: CellDef = newCell();
+  /** The cell border whose line style, width and colour come next. */
+  private border: CellBorder | null = null;
   private pnSerial = 0;
   private listText = "";
   private lastPnKey: string | null = null;
   private lastWasPn = false;
-  private hasHeader = false;
+  private readonly bands = new Set<BandKind>();
+  private bandSection = 0;
+  laterBands = false;
   /** Reading the page header or footer. */
   private inBand = false;
-  private hasFooter = false;
   counts = { unsupportedPictures: 0, nestedTables: 0 };
 
   initialState(): State {
@@ -440,8 +458,23 @@ class RtfReader {
     }
   }
 
+  /** Whether the open paragraph holds more than bookmark edges, which stand for no paragraph of their own. */
+  private hasInline(): boolean {
+    return this.sink.inline.some((node) => node.type !== "element" || node.attrs["data-simple-bookmark"] === undefined);
+  }
+
+  /** Moves bookmark edges left without text into the paragraph before them. */
+  private settleMarks(blocks: DomElement[]) {
+    const last = blocks[blocks.length - 1];
+    if (!this.sink.inline.length || this.hasInline() || !last || last.name === "table") return;
+    for (const node of this.sink.inline) appendChild(last, node);
+    this.sink.inline = [];
+    this.sink.inlineKey = null;
+  }
+
   private endCell(state: State) {
     this.flush();
+    this.settleMarks(this.sink.cellBlocks);
     if (this.sink.inline.length || !this.sink.cellBlocks.length) this.endParagraph(state, true);
     this.sink.cells.push({ blocks: this.sink.cellBlocks });
     this.sink.cellBlocks = [];
@@ -450,12 +483,12 @@ class RtfReader {
   private endRow() {
     this.flush();
     const sink = this.sink;
-    if (sink.inline.length || sink.cellBlocks.length) {
+    if (this.hasInline() || sink.cellBlocks.length) {
       // Text after the last \cell belongs to a cell of its own.
       sink.cells.push({ blocks: sink.cellBlocks });
       sink.cellBlocks = [];
     }
-    if (sink.cells.length) sink.rows.push({ cells: sink.cells, def: { left: this.rowDef.left, cells: this.rowDef.cells.map((cell) => ({ ...cell })) } });
+    if (sink.cells.length) sink.rows.push({ cells: sink.cells, def: { left: this.rowDef.left, header: this.rowDef.header, cells: this.rowDef.cells.map((cell) => ({ ...cell })) } });
     sink.cells = [];
   }
 
@@ -470,6 +503,7 @@ class RtfReader {
 
   finishSink(state: State) {
     this.flush();
+    this.settleMarks(this.sink.blocks);
     if (this.sink.inline.length) this.endParagraph({ ...state, para: { ...state.para, inTable: false } });
     this.flushTable();
   }
@@ -537,6 +571,13 @@ class RtfReader {
       case "field": this.field(group, parent); return true;
       case "footnote": this.footnote(group, parent); return true;
       case "header": case "headerr": case "footer": case "footerr": this.band(group, parent, word.startsWith("header") ? "header" : "footer"); return true;
+      case "headerf": this.band(group, parent, "headerFirst"); return true;
+      case "footerf": this.band(group, parent, "footerFirst"); return true;
+      case "headerl": this.band(group, parent, "headerEven"); return true;
+      case "footerl": this.band(group, parent, "footerEven"); return true;
+      case "bkmkstart": case "bkmkend":
+        this.pushInline(createElement("span", { "data-simple-bookmark": `${word === "bkmkstart" ? "start" : "end"}:${this.groupText({ t: "g", items: group.items.slice(index + 1) }).trim()}` }));
+        return true;
       case "upr": {
         const unicode = group.items.find((item): item is RtfGroup => item.t === "g" && item.items.some((inner) => inner.t === "w" && inner.word === "ud"));
         if (unicode) this.walkItems(unicode.items.slice(unicode.items.findIndex((inner) => inner.t === "w" && inner.word === "ud") + 1), parent);
@@ -630,10 +671,10 @@ class RtfReader {
       case "cbpat": para.shading = param ?? 0; return;
       // Breaks.
       case "par": this.endParagraph(state); return;
-      case "sect": this.endParagraph(state); this.pendingBreak = true; return;
+      case "sect": this.endParagraph(state); this.pendingBreak = true; this.bandSection += 1; return;
       case "page":
         this.flush();
-        if (this.sink.inline.length) this.endParagraph(state);
+        if (this.hasInline()) this.endParagraph(state);
         this.pendingBreak = true;
         return;
       case "column": this.emitText("\v", state); return;
@@ -643,7 +684,13 @@ class RtfReader {
       case "nestrow": return;
       case "lastrow": return;
       // Table definitions.
-      case "trowd": this.rowDef = { left: 0, cells: [] }; this.cellDraft = { right: 0, hMerge: null, vMerge: null, shading: 0 }; return;
+      case "trowd": this.rowDef = { left: 0, header: false, cells: [] }; this.cellDraft = newCell(); this.border = null; return;
+      case "trhdr": this.rowDef.header = true; return;
+      case "clbrdrt": case "clbrdrr": case "clbrdrb": case "clbrdrl":
+        this.border = this.cellDraft.borders[CELL_SIDES[word]] = { style: "single", width: 15, color: 0 };
+        return;
+      case "brdrw": if (this.border) this.border.width = param ?? 15; return;
+      case "brdrcf": if (this.border) this.border.color = param ?? 0; return;
       case "trleft": this.rowDef.left = param ?? 0; return;
       case "clmgf": this.cellDraft.hMerge = "first"; return;
       case "clmrg": this.cellDraft.hMerge = "cont"; return;
@@ -652,7 +699,8 @@ class RtfReader {
       case "clcbpat": this.cellDraft.shading = param ?? 0; return;
       case "cellx":
         this.rowDef.cells.push({ ...this.cellDraft, right: param ?? 0 });
-        this.cellDraft = { right: 0, hMerge: null, vMerge: null, shading: 0 };
+        this.cellDraft = newCell();
+        this.border = null;
         return;
       // Document.
       case "ansicpg": if (param && CODEPAGE_LABELS[param]) this.codepage = param; return;
@@ -670,6 +718,7 @@ class RtfReader {
         return;
       case "chftn": case "chdate": case "chtime": case "chatn": return;
       default: {
+        if (BORDER_STYLES[word] && this.border) this.border.style = BORDER_STYLES[word];
         const special = SPECIAL_WORDS[word];
         if (special) this.emitText(special, state);
       }
@@ -869,7 +918,9 @@ class RtfReader {
     }
     if (!result) return;
     const state = this.clone(parent);
-    if (hyperlink && /^(?:https?|mailto|tel|ftp):/i.test(hyperlink[1])) state.link = hyperlink[1];
+    const local = /^\s*HYPERLINK\b.*\\l\s+"?([^"\s]+)"?/i.exec(instructionText)?.[1];
+    if (hyperlink && /^(?:https?|mailto|tel|ftp):/i.test(hyperlink[1])) state.link = local && !hyperlink[1].includes("#") ? `${hyperlink[1]}#${local}` : hyperlink[1];
+    else if (local) state.link = `#${local}`;
     // A picture inserted through INCLUDEPICTURE lives in the result; everything else too.
     this.walkGroup(result, state);
   }
@@ -892,8 +943,9 @@ class RtfReader {
     this.extra.push(body);
   }
 
-  private band(group: RtfGroup, parent: State, kind: "header" | "footer") {
-    if ((kind === "header" && this.hasHeader) || (kind === "footer" && this.hasFooter)) return;
+  private band(group: RtfGroup, parent: State, kind: BandKind) {
+    if (this.bandSection > 0) this.laterBands = true;
+    if (this.bandSection > 0 || this.bands.has(kind)) return;
     this.flush();
     const saved = this.sink;
     const savedBreak = this.pendingBreak;
@@ -908,8 +960,7 @@ class RtfReader {
     this.sink = saved;
     this.pendingBreak = savedBreak;
     if (!blocks.some((block) => blockHasText(block))) return;
-    if (kind === "header") this.hasHeader = true;
-    else this.hasFooter = true;
+    this.bands.add(kind);
     this.extra.push(createElement("div", { "data-simple-band": kind }, blocks));
   }
 
@@ -1080,7 +1131,7 @@ function buildTable(rows: Array<{ cells: CellContent[]; def: RowDef }>, colors: 
     const placed: Placed[] = [];
     let start = columnOf(left);
     cells.forEach((cell, cellIndex) => {
-      const cellDef = def.cells[cellIndex] ?? { right: rights[cellIndex], hMerge: null, vMerge: null, shading: 0 };
+      const cellDef = def.cells[cellIndex] ?? { ...newCell(), right: rights[cellIndex] };
       const end = Math.max(start + 1, columnOf(rights[cellIndex]));
       if (cellDef.hMerge === "cont" && placed.length) {
         const previous = placed[placed.length - 1];
@@ -1091,7 +1142,10 @@ function buildTable(rows: Array<{ cells: CellContent[]; def: RowDef }>, colors: 
       const css: Record<string, string> = {};
       const shading = cellDef.shading > 0 ? colors[cellDef.shading] : null;
       if (shading) css["background-color"] = shading;
-      const element = createElement("td", {}, cell.blocks, css);
+      // A side without a line is left out; the editor would draw "none" as a thin line.
+      const borders = Object.fromEntries(Object.entries(cellDef.borders).filter(([, border]) => border.style !== "none")
+        .map(([side, border]) => [side, { style: border.style, widthPx: Math.max(0.33, twipsToPx(border.width)), color: colors[border.color] ?? "#000000" }]));
+      const element = createElement("td", { "data-simple-borders": JSON.stringify(borders) }, cell.blocks, css);
       placed.push({ element, column: start, span: end - start, vMerge: cellDef.vMerge });
       start = end;
     });
@@ -1103,8 +1157,8 @@ function buildTable(rows: Array<{ cells: CellContent[]; def: RowDef }>, colors: 
   for (let i = 1; i < grid.length; i += 1) appendChild(colgroup, createElement("col", { width: String(Math.max(1, twipsToPx(grid[i] - grid[i - 1]))) }));
   appendChild(table, colgroup);
   const owners = new Map<number, Placed>();
-  for (const placed of placedRows) {
-    const row = createElement("tr");
+  for (const [rowIndex, placed] of placedRows.entries()) {
+    const row = createElement("tr", rows[rowIndex].def.header ? { "data-simple-repeat-header": "" } : {});
     for (const cell of placed) {
       if (cell.vMerge === "cont" && owners.has(cell.column)) {
         const owner = owners.get(cell.column)!;
@@ -1135,6 +1189,7 @@ export function rtfToTree(source: string): { root: DomElement; lists: Record<str
   for (const extra of reader.extra) appendChild(root, extra);
   const warnings: string[] = [];
   if (reader.counts.unsupportedPictures) warnings.push(reader.counts.unsupportedPictures === 1 ? "A picture in WMF, EMF or another older format is shown as a placeholder." : `${reader.counts.unsupportedPictures} pictures in WMF, EMF or other older formats are shown as placeholders.`);
+  if (reader.laterBands) warnings.push("The document changes its headers and footers between sections; Simple uses those of the first section for the whole document.");
   if (reader.counts.nestedTables) warnings.push("Tables inside table cells were flattened into the outer table.");
   return { root, lists: reader.explicitLists, title: reader.title, section: reader.finish(), warnings };
 }

@@ -71,6 +71,36 @@ test('document pictures are normalized on a copy, once per source, with failures
   assert.match(result.warnings[0], /1 picture could not be converted/)
 })
 
+test('cropped and rotated pictures are drawn as the page shows them before an export that cannot crop', async () => {
+  const { renderEditedPictures } = await import('../src/exporters/images.js')
+  const image = (id, extra) => ({ kind: 'image', id, revision: 1, src: 'blob:png', widthPx: 200, heightPx: 100, align: 'left', ...extra })
+  const crop = { left: 0.5, top: 0, right: 0, bottom: 0 }
+  const document = {
+    section: { pageWidthPx: 816, pageHeightPx: 1056, header: [image('h', { rotation: -90 })] },
+    blocks: [image('plain', { rotation: 0, crop: { left: 0, top: 0, right: 0, bottom: 0 } }), image('cut', { crop }), image('broken', { src: 'blob:broken', crop }), image('turned', { src: 'blob:broken', rotation: 10 })],
+  }
+  const before = JSON.stringify(document)
+  const calls = []
+  const result = await renderEditedPictures(document, {
+    resolve: async () => PNG,
+    register: (_bytes, type) => `blob:drawn-${type}`,
+    render: async (bytes, type, edits) => {
+      if (calls.push(edits) > 2) throw new Error('decode failed')
+      return { bytes, type }
+    },
+  })
+  assert.equal(JSON.stringify(document), before, 'the live document is not changed')
+  assert.deepEqual(calls.slice(0, 2), [{ crop: null, rotation: 270, aspect: 2 }, { crop, rotation: 0, aspect: 2 }])
+  const header = result.document.section.header[0]
+  assert.deepEqual([header.src, Math.round(header.widthPx), Math.round(header.heightPx), header.rotation], ['blob:drawn-image/png', 100, 200, undefined])
+  const [plain, cut, broken, turned] = result.document.blocks
+  assert.equal(plain.src, 'blob:png')
+  assert.deepEqual([cut.src, cut.crop], ['blob:drawn-image/png', undefined])
+  assert.equal(broken.src, '', 'the parts that were cut off never come back')
+  assert.equal(turned.src, 'blob:broken')
+  assert.match(result.warnings[0], /^2 cropped or rotated pictures could not be drawn/)
+})
+
 test('a failed Office page view never blocks printing or PDF export (doc-io-fidelity-6)', async () => {
   const { createLayoutPdfSource } = await import('../src/exporters/layout-pdf.js')
   const layoutPdf = new Uint8Array([1, 2, 3])

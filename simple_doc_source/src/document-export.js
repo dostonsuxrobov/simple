@@ -30,7 +30,7 @@ function safeFontFamily(value) {
 
 function safeLink(value) {
   const link = String(value || "").trim();
-  if (link.startsWith("#") && /^#[\w.-]+$/.test(link)) return link;
+  if (link.startsWith("#") && /^#[\p{L}\p{N}_.-]+$/u.test(link)) return link;
   try {
     const parsed = new URL(link);
     return ["http:", "https:", "mailto:"].includes(parsed.protocol) ? parsed.toString() : null;
@@ -46,7 +46,7 @@ function safeImageSource(value) {
 
 function safeAnchorId(value) {
   const id = String(value || "").trim();
-  return /^[\w.-]{1,200}$/.test(id) ? id : null;
+  return /^[\p{L}\p{N}_.-]{1,200}$/u.test(id) ? id : null;
 }
 
 function bytesToBase64(bytes) {

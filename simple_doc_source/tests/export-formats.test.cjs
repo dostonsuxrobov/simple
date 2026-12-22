@@ -252,6 +252,11 @@ for (const format of ['odt', 'rtf']) {
     assert.deepEqual(table.colFractions.map((value) => Math.round(value * 100)), [50, 25, 25])
     assert.deepEqual(table.rows.map((row) => row.cells.map((cell) => [cell.colSpan ?? 1, cell.rowSpan ?? 1])), [[[2, 1], [1, 1]], [[1, 2], [1, 1], [1, 1]], [[1, 1], [1, 1]]])
     assert.equal(table.rows[0].cells[0].shading, '#d9e2f3')
+    assert.deepEqual(table.rows.map((row) => row.props?.repeatHeader ?? false), [true, false, false], 'the header row still repeats')
+    // Only the red double line was set on this cell; its other sides stay without a line.
+    assert.deepEqual(table.rows[1].cells[0].borders, { top: { color: '#ff0000', widthPx: 2, style: 'double' } })
+    assert.equal(find('Visit').runs.find((item) => item.text === 'the heading').style.link, '#target')
+    assert.deepEqual(doc.bookmarks.target, { start: { blockId: find('Heading One').id, offset: 0 }, end: { blockId: find('Heading One').id, offset: 7 } })
     const picture = doc.blocks.find((block) => block.kind === 'image')
     assert.deepEqual([picture.widthPx, picture.heightPx, picture.align], [120, 60, 'center'])
     assert.ok(find('SHAPE_TEXT') && find('E=mc'), 'shape and equation text stay')
@@ -261,6 +266,51 @@ for (const format of ['odt', 'rtf']) {
     assert.deepEqual(doc.section.footer.map(text), ['Page {page} of {pages}'], 'page numbers stay live')
     assert.deepEqual([doc.section.pageWidthPx, doc.section.pageHeightPx], [816, 1056])
     for (const side of ['top', 'right', 'bottom', 'left']) assert.ok(Math.abs(doc.section.marginPx[side] - 96) < 0.1, `${side} margin ${doc.section.marginPx[side]}`)
+  })
+}
+
+for (const format of ['odt', 'rtf']) {
+  if (format === 'odt') test('ODT bookmarks with spaces keep their links', async () => {
+    const { documentToOdt } = await import('../src/exporters/odt.js')
+    const { importOdt } = await import('../src/importers/index.ts')
+    const source = { section: { pageWidthPx: 816, pageHeightPx: 1056, marginPx: margins }, bookmarks: { MARK: { start: { blockId: 'a', offset: 0 }, end: { blockId: 'a', offset: 2 } } }, blocks: [paragraph('a', [run('to '), run('it', { link: '#MARK' })])] }
+    const zip = await JSZip.loadAsync(await documentToOdt(source, {}))
+    zip.file('content.xml', (await zip.file('content.xml').async('string')).replaceAll('text:name="MARK"', 'text:name="My mark"').replace('"#MARK"', '"#My%20mark"'))
+    const { document: doc } = await importOdt(await zip.generateAsync({ type: 'uint8array' }), {})
+    assert.equal(doc.blocks[0].runs.at(-1).style.link, '#My_mark')
+    assert.equal(doc.bookmarks.My_mark.end.offset, 2)
+  })
+
+  test(`${format.toUpperCase()} keeps bookmarks with any letters, first and even page headers, and emoji beside a bookmark`, async () => {
+    const { importOdt, importRtf } = await import('../src/importers/index.ts')
+    const write = format === 'odt' ? (await import('../src/exporters/odt.js')).documentToOdt : (await import('../src/exporters/rtf.js')).documentToRtfBytes
+    const source = {
+      section: { pageWidthPx: 816, pageHeightPx: 1056, marginPx: margins, header: [paragraph('h', 'EVERY')], headerFirst: [paragraph('hf', 'FIRST')], headerEven: [paragraph('he', 'EVEN')] },
+      bookmarks: { 'Überblick_日本': { start: { blockId: 'a', offset: 1 }, end: { blockId: 'b', offset: 2 } }, end: { start: { blockId: 'last', offset: 4 }, end: { blockId: 'last', offset: 4 } } },
+      blocks: [
+        paragraph('a', [run('go '), run('there', { link: '#Überblick_日本', underlineStyle: 'double', underline: true })]),
+        // The bookmark ends between the two halves of the emoji.
+        paragraph('b', 'é😀 stays'),
+        { kind: 'table', id: 't', revision: 1, rows: [{ cells: [{ id: 'c', borders: {}, blocks: [{ kind: 'table', id: 'n', revision: 1, rows: [{ cells: [{ id: 'nc', blocks: [paragraph('np', 'INNER')] }] }] }, paragraph('cp', 'OUTER')] }] }] },
+        paragraph('last', 'tail'),
+      ],
+    }
+    const warnings = []
+    const bytes = await write(source, { warnings })
+    const { document: doc } = await (format === 'odt' ? importOdt : importRtf)(bytes, {})
+    const text = (block) => block.runs.map((item) => item.text).join('')
+    const find = (value) => doc.blocks.find((block) => block.kind === 'paragraph' && text(block).includes(value))
+    assert.ok(find('é😀 stays'))
+    assert.equal(find('go ').runs.find((item) => item.text === 'there').style.link, '#Überblick_日本')
+    assert.deepEqual(doc.bookmarks['Überblick_日本'].start, { blockId: find('go ').id, offset: 1 })
+    assert.equal(doc.bookmarks['Überblick_日本'].end.blockId, find('stays').id)
+    assert.deepEqual(doc.bookmarks.end.end, { blockId: find('tail').id, offset: 4 })
+    assert.equal(doc.blocks.filter((block) => block.kind === 'paragraph').length, 3, 'a bookmark adds no paragraph')
+    assert.deepEqual(['header', 'headerFirst', 'headerEven'].map((kind) => doc.section[kind].map(text).join('')), ['EVERY', 'FIRST', 'EVEN'])
+    assert.deepEqual(doc.blocks.find((block) => block.kind === 'table').rows[0].cells[0].borders, {})
+    if (format === 'rtf') assert.match(warnings.join(' '), /1 table inside a table cell is plain text/)
+    else assert.deepEqual(warnings, [])
+    if (format === 'rtf') assert.match(Buffer.from(bytes).toString('latin1'), /\\uldb/)
   })
 }
 
@@ -287,7 +337,7 @@ test('RTF and ODT exports of a copy of Complex document.docx open as valid files
 
     const rtfWarnings = []
     const rtf = documentToRtf(document, { title: 'Complex document', warnings: rtfWarnings })
-    assert.deepEqual(rtfWarnings, [])
+    assert.deepEqual(rtfWarnings, ['1 picture with text around it stands on a separate line in the RTF file.'])
     assert.match(rtf, /^\{\\rtf1/)
     assert.ok(rtfDepthBalanced(rtf))
     assert.doesNotThrow(() => validateExportContent('rtf', Buffer.from(rtf, 'latin1')))

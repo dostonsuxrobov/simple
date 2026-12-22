@@ -73,6 +73,9 @@ const BLOCKS = new Set([
 const PARAGRAPH_BLOCKS = new Set(["p", "h1", "h2", "h3", "h4", "h5", "h6", "dt", "dd"]);
 const BULLET_MARKERS = /^[•·◦▪■□○●‣⁃∙\-–—*o§Øü✓✔➢➤►▸→]$/;
 
+const BAND_KINDS = ["header", "footer", "headerFirst", "footerFirst", "headerEven", "footerEven"] as const;
+type BandKind = typeof BAND_KINDS[number];
+
 interface ListItemState {
   listId: string;
   level: number;
@@ -98,12 +101,22 @@ interface OpenParagraph {
   char: CharStyle;
   spacePending: boolean;
   pre: boolean;
+  marks: BookmarkMark[];
+}
+
+/** The start or end of a bookmark at a text offset of the open paragraph. */
+interface BookmarkMark {
+  name: string;
+  edge: "start" | "end";
+  offset: number;
 }
 
 class Story {
   blocks: Block[] = [];
   open: OpenParagraph | null = null;
   produced = 0;
+  /** Bookmarks of an empty paragraph an object replaced; they move to the next paragraph. */
+  carriedMarks: BookmarkMark[] = [];
 }
 
 const clampInt = (value: string | undefined, min: number, max: number): number | null => {
@@ -116,6 +129,20 @@ export function safeHref(value: string | undefined): string | null {
   const href = (value ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim();
   if (/^(?:https?|mailto|tel|ftp):/i.test(href) && href.length <= 4096) return href;
   return null;
+}
+
+/** A link to a bookmark of the same document. */
+function localHref(value: string | undefined): string | null {
+  return /^#[\p{L}\p{N}_.-]{1,200}$/u.test(value ?? "") ? value! : null;
+}
+
+/** Cell borders a trusted front-end passes as JSON: side -> {color, widthPx, style}. */
+function cellBorders(value: string | undefined): TableCell["borders"] | undefined {
+  try {
+    return value ? JSON.parse(value) as TableCell["borders"] : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** List format from a marker such as "1.", "b)", "iv." or "•". */
@@ -223,7 +250,8 @@ class Mapper {
   private readonly footnotes: Record<string, Paragraph[]> = {};
   private inNote = false;
   private noteCount = 0;
-  private readonly bands: Partial<Record<"header" | "footer", Block[]>> = {};
+  private readonly bands: Partial<Record<BandKind, Block[]>> = {};
+  private readonly bookmarks: Record<string, { start: { blockId: string; offset: number }; end: { blockId: string; offset: number } }> = {};
   private counts = { remoteImages: 0, localImages: 0, badImages: 0, nestedTooDeep: 0, droppedNoteObjects: 0 };
 
   private readonly root: DomElement;
@@ -404,7 +432,7 @@ class Mapper {
         style.contextualSpacing = true;
       }
     }
-    story.open = { style, runs: [], char: { ...ctx.char }, spacePending: true, pre: ctx.pre };
+    story.open = { style, runs: [], char: { ...ctx.char }, spacePending: true, pre: ctx.pre, marks: story.carriedMarks.splice(0) };
     story.produced += 1;
     return story.open;
   }
@@ -432,7 +460,22 @@ class Mapper {
       }
     }
     const kept = runs.filter((run) => run.text.length > 0);
-    story.blocks.push({ kind: "paragraph", id: this.ids("p"), revision: 0, runs: kept.length ? kept : [{ text: "", style: open.char }], style: open.style });
+    const id = this.ids("p");
+    const length = kept.reduce((sum, run) => sum + run.text.length, 0);
+    for (const mark of open.marks) {
+      const position = { blockId: id, offset: Math.min(length, mark.offset) };
+      if (mark.edge === "start" && !this.bookmarks[mark.name]) this.bookmarks[mark.name] = { start: position, end: position };
+      else if (mark.edge === "end" && this.bookmarks[mark.name]) this.bookmarks[mark.name].end = position;
+    }
+    story.blocks.push({ kind: "paragraph", id, revision: 0, runs: kept.length ? kept : [{ text: "", style: open.char }], style: open.style });
+  }
+
+  /** A bookmark edge a trusted front-end reports as "start:name" or "end:name". */
+  private bookmark(value: string, ctx: Ctx) {
+    const [, edge, name] = /^(start|end):(\S{1,200})$/.exec(value) ?? [];
+    if (!name) return;
+    const open = this.ensure(ctx);
+    open.marks.push({ name, edge: edge as BookmarkMark["edge"], offset: open.runs.reduce((sum, run) => sum + run.text.length, 0) });
   }
 
   /** Closes the open paragraph for an object (picture, table); drops it when it is empty. */
@@ -440,6 +483,7 @@ class Mapper {
     const open = this.story.open;
     if (open && !open.style.list && !open.style.pageBreakBefore && open.runs.every((run) => !run.text.replace(/[ \v]/g, ""))) {
       this.story.open = null;
+      this.story.carriedMarks.push(...open.marks.map((mark) => ({ ...mark, offset: 0 })));
       return;
     }
     this.close();
@@ -520,6 +564,10 @@ class Mapper {
       this.band(element, next);
       return;
     }
+    if (this.trusted && element.attrs["data-simple-bookmark"]) {
+      this.bookmark(element.attrs["data-simple-bookmark"], ctx);
+      return;
+    }
     switch (name) {
       case "br":
         if (breaksBefore(css) || breaksAfter(css)) {
@@ -564,7 +612,7 @@ class Mapper {
   }
 
   private band(element: DomElement, ctx: Ctx) {
-    const kind = element.attrs["data-simple-band"] === "footer" ? "footer" : "header";
+    const kind = BAND_KINDS.find((name) => name === element.attrs["data-simple-band"]) ?? "header";
     const story = new Story();
     this.stories.push(story);
     const bandCtx = this.baseContext({ before: 0, after: 0 });
@@ -895,7 +943,7 @@ class Mapper {
         break;
       }
       case "a": {
-        const href = safeHref(element.attrs.href);
+        const href = safeHref(element.attrs.href) ?? (this.trusted ? localHref(element.attrs.href) : null);
         if (href) {
           char.link = href;
           char.color = LINK_COLOR;
@@ -1044,6 +1092,8 @@ class Mapper {
         if (rowSpan > 1) cell.rowSpan = rowSpan;
         const shading = backgroundColor(cellCss) ?? parseColor(cellElement.attrs.bgcolor) ?? backgroundColor(rowCss) ?? parseColor(rowElement.attrs.bgcolor);
         if (shading) cell.shading = shading;
+        const borders = this.trusted ? cellBorders(cellElement.attrs["data-simple-borders"]) : undefined;
+        if (borders) cell.borders = borders;
         if (rowIndex === 0) {
           const raw = (cellCss.width ?? cellElement.attrs.width ?? "").trim();
           const unit = raw.endsWith("%") ? "%" : raw ? "px" : null;
@@ -1055,7 +1105,11 @@ class Mapper {
         }
         cells.push(cell);
       }
-      if (cells.length) rows.push({ cells });
+      if (cells.length) {
+        const row: TableBlock["rows"][number] & { props?: { repeatHeader: boolean } } = { cells };
+        if (this.trusted && rowElement.attrs["data-simple-repeat-header"] !== undefined) row.props = { repeatHeader: true };
+        rows.push(row);
+      }
     });
     if (!rows.length) {
       if (breaksAfter(css)) this.pendingBreak = true;
@@ -1086,9 +1140,9 @@ class Mapper {
     const body = this.stories[0];
     const baseCtx = this.baseContext();
     const section: Partial<Document["section"]> = { ...this.options.section };
-    if (this.bands.header?.length) section.header = this.bands.header;
-    if (this.bands.footer?.length) section.footer = this.bands.footer;
+    for (const kind of BAND_KINDS) if (this.bands[kind]?.length) section[kind] = this.bands[kind];
     const document = assembleDocument({ blocks: body.blocks, lists: this.usedLists(body.blocks), footnotes: this.footnotes, section, emptyParagraph: () => this.emptyParagraph(baseCtx) });
+    if (Object.keys(this.bookmarks).length) document.bookmarks = this.bookmarks;
     const { remoteImages, localImages, badImages, nestedTooDeep, droppedNoteObjects } = this.counts;
     const plural = (count: number, one: string, many: string) => count === 1 ? one : many.replace("#", String(count));
     const shown = this.options.imagePlaceholders !== false;

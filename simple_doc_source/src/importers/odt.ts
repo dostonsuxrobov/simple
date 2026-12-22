@@ -9,7 +9,7 @@
 import JSZip from "jszip";
 import { domToDocument } from "./dom-to-model.ts";
 import type { ExplicitListLevel } from "./dom-to-model.ts";
-import { parseLength } from "./css.ts";
+import { parseColor, parseLength } from "./css.ts";
 import { bytesToDataUrl, MAX_IMAGE_BYTES, sniffImageType } from "./images.ts";
 import { appendChild, childElements, createElement, findElements, parseMarkup, textContent } from "./markup.ts";
 import type { DomElement, DomNode } from "./markup.ts";
@@ -52,6 +52,32 @@ function odfLengthPx(value: string | undefined): number | null {
   return value ? parseLength(value, 16) : null;
 }
 
+// Word bookmarks hold no spaces; the name and the links to it change alike.
+const bookmarkName = (name: string) => name.trim().replace(/[^\p{L}\p{N}_.-]+/gu, "_");
+const bookmarkEdge = (edge: "start" | "end", node: DomElement) => createElement("span", { "data-simple-bookmark": `${edge}:${bookmarkName(node.attrs["text:name"] ?? "")}` });
+
+function linkTarget(href = ""): string {
+  if (!href.startsWith("#")) return href;
+  let name = href.slice(1);
+  try { name = decodeURIComponent(name); } catch { /* a literal "%" */ }
+  return `#${bookmarkName(name)}`;
+}
+
+/** The borders of a table cell ("0.75pt solid #000000" per side, or one value for all). */
+function cellBorders(cell: Record<string, string>): string {
+  const borders: Record<string, { color: string; widthPx: number; style: string }> = {};
+  for (const side of ["top", "right", "bottom", "left"]) {
+    const value = (cell[`fo:border-${side}`] ?? cell["fo:border"] ?? "none").trim();
+    // A side without a line is left out; the editor would draw "none" as a thin line.
+    const parts = value.split(/\s+/);
+    const width = parts.map((part) => (/^[\d.]/.test(part) ? parseLength(part, 16) : null)).find((px) => px !== null) ?? 1;
+    const line = parts.find((part) => /^[a-z-]+$/i.test(part)) ?? "solid";
+    if (line === "none" || line === "hidden") continue;
+    borders[side] = { color: parseColor(parts.find((part) => part.startsWith("#"))) ?? "#000000", widthPx: Math.round(Math.max(0.33, width) * 100) / 100, style: ({ double: "double", dashed: "dashed", dotted: "dotted" } as Record<string, string>)[line] ?? "single" };
+  }
+  return JSON.stringify(borders);
+}
+
 class OdtReader {
   private readonly styles = new Map<string, StyleEntry>();
   private readonly defaults = new Map<string, StyleEntry>();
@@ -68,6 +94,7 @@ class OdtReader {
   /** Reading the page header or footer. */
   private inBand = false;
   firstMasterPage: string | null = null;
+  readonly usedMasterPages = new Set<string>();
 
   constructor(pictures: Map<string, Uint8Array>) {
     this.pictures = pictures;
@@ -251,6 +278,8 @@ class OdtReader {
       const entry = this.styles.get(`paragraph:${element.attrs["text:style-name"]}`);
       this.firstMasterPage = entry?.masterPage ?? "";
     }
+    const masterPage = this.styles.get(`paragraph:${element.attrs["text:style-name"]}`)?.masterPage;
+    if (masterPage) this.usedMasterPages.add(masterPage);
     let level: number | null = null;
     if (element.name === "text:h") level = Number(element.attrs["text:outline-level"] ?? style.outlineLevel ?? 1);
     else if (style.outlineLevel && /heading/i.test(style.name)) level = style.outlineLevel;
@@ -294,7 +323,7 @@ class OdtReader {
     const table = createElement("table");
     const colgroup = createElement("colgroup");
     const rows: DomElement[] = [];
-    const visit = (parent: DomElement) => {
+    const visit = (parent: DomElement, header = false) => {
       for (const child of parent.children) {
         if (child.type !== "element") continue;
         if (child.name === "table:table-column") {
@@ -305,10 +334,11 @@ class OdtReader {
         } else if (child.name === "table:table-row") {
           const repeat = Math.min(MAX_REPEAT, Math.max(1, Number(child.attrs["table:number-rows-repeated"] ?? 1)));
           const row = this.row(child);
+          if (header) row.attrs["data-simple-repeat-header"] = "";
           rows.push(row);
           // Repeated rows are usually empty filler; keep at most a few copies.
           for (let i = 1; i < Math.min(repeat, 3); i += 1) rows.push(this.row(child));
-        } else if (/^table:table-(?:header-rows|rows|row-group|columns|column-group|header-columns)$/.test(child.name)) visit(child);
+        } else if (/^table:table-(?:header-rows|rows|row-group|columns|column-group|header-columns)$/.test(child.name)) visit(child, header || child.name === "table:table-header-rows");
       }
     };
     visit(element);
@@ -327,7 +357,7 @@ class OdtReader {
         const css: Record<string, string> = {};
         const background = style.cell["fo:background-color"];
         if (background && background !== "transparent") css["background-color"] = background;
-        const attrs: Record<string, string> = {};
+        const attrs: Record<string, string> = { "data-simple-borders": cellBorders(style.cell) };
         if (cell.attrs["table:number-columns-spanned"] && cell.attrs["table:number-columns-spanned"] !== "1") attrs.colspan = cell.attrs["table:number-columns-spanned"];
         if (cell.attrs["table:number-rows-spanned"] && cell.attrs["table:number-rows-spanned"] !== "1") attrs.rowspan = cell.attrs["table:number-rows-spanned"];
         const td = createElement("td", attrs, [], css);
@@ -350,7 +380,7 @@ class OdtReader {
         return [span];
       }
       case "text:a": {
-        const link = createElement("a", { href: node.attrs["xlink:href"] ?? "" });
+        const link = createElement("a", { href: linkTarget(node.attrs["xlink:href"]) });
         for (const child of node.children) for (const inner of this.inline(child)) appendChild(link, inner);
         return [link];
       }
@@ -361,14 +391,17 @@ class OdtReader {
       case "text:page-number": case "text:page-count":
         if (this.inBand) return [{ type: "text", text: node.name === "text:page-number" ? "{page}" : "{pages}" }];
         return node.children.flatMap((child) => this.inline(child));
-      case "text:soft-page-break": case "text:bookmark": case "text:bookmark-start": case "text:bookmark-end": case "text:reference-mark":
+      case "text:bookmark": return [bookmarkEdge("start", node), bookmarkEdge("end", node)];
+      case "text:bookmark-start": return [bookmarkEdge("start", node)];
+      case "text:bookmark-end": return [bookmarkEdge("end", node)];
+      case "text:soft-page-break": case "text:reference-mark":
       case "text:reference-mark-start": case "text:reference-mark-end": case "office:annotation": case "office:annotation-end": case "text:change":
       case "text:change-start": case "text:change-end": case "text:alphabetical-index-mark": case "text:toc-mark": case "text:user-index-mark":
         return [];
       case "text:note": return this.note(node);
       case "draw:frame": return this.frame(node);
       case "draw:a": {
-        const link = createElement("a", { href: node.attrs["xlink:href"] ?? "" });
+        const link = createElement("a", { href: linkTarget(node.attrs["xlink:href"]) });
         for (const child of node.children) for (const inner of this.inline(child)) appendChild(link, inner);
         return [link];
       }
@@ -433,12 +466,12 @@ class OdtReader {
     return [];
   }
 
-  band(root: DomElement, masterName: string | null, kind: "header" | "footer"): DomElement | null {
+  band(root: DomElement, masterName: string | null, element: string, page: string): DomElement | null {
     const masters = findElements(root, (element) => element.name === "style:master-page");
     const master = masters.find((element) => element.attrs["style:name"] === masterName) ?? masters.find((element) => element.attrs["style:name"] === "Standard") ?? masters[0];
-    const band = master ? childElements(master, `style:${kind}`)[0] : undefined;
+    const band = master ? childElements(master, `style:${element}`)[0] : undefined;
     if (!band || band.attrs["style:display"] === "false") return null;
-    const container = createElement("div", { "data-simple-band": kind });
+    const container = createElement("div", { "data-simple-band": page });
     this.inBand = true;
     this.convertChildren(band, container);
     this.inBand = false;
@@ -543,12 +576,15 @@ export async function importOdt(input: Uint8Array | ArrayBuffer, options: Import
   reader.convertChildren(text, root);
   const masterName = reader.firstMasterPage || null;
   for (const kind of ["header", "footer"] as const) {
-    const band = reader.band(stylesRoot, masterName, kind);
-    if (band) appendChild(root, band);
+    for (const [element, page] of [[kind, kind], [`${kind}-first`, `${kind}First`], [`${kind}-left`, `${kind}Even`]]) {
+      const band = reader.band(stylesRoot, masterName, element, page);
+      if (band) appendChild(root, band);
+    }
   }
   for (const note of reader.notes) appendChild(root, note);
   const mapped = domToDocument(root, { ...options, trusted: true, authorStyles: false, lists: reader.lists, section: reader.pageSection(stylesRoot, masterName) });
   const warnings = [...mapped.warnings];
+  if (reader.usedMasterPages.size > 1) warnings.push("The document changes its page setup or its headers and footers; Simple uses those of the first page for the whole document.");
   if (reader.missingPictures) warnings.push(reader.missingPictures === 1 ? "A picture or embedded object could not be read and is shown as a placeholder." : `${reader.missingPictures} pictures or embedded objects could not be read and are shown as placeholders.`);
   const result: ImportResult = { document: mapped.document, format: "odt", warnings };
   const metaRoot = meta === content ? contentRoot : meta ? parseMarkup(meta, { xml: true }) : null;

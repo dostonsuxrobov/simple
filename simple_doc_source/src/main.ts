@@ -26,7 +26,7 @@ import {
   type ReviewSummary,
 } from "./ui-guards.js";
 import { carryPackageParts, prepareDocxForEditor } from "./docx-package.ts";
-import { normalizeDocumentImages } from "./exporters/images.js";
+import { normalizeDocumentImages, renderEditedPictures } from "./exporters/images.js";
 import { importDocument, type ImportFormat } from "./importers/index.ts";
 import { imageNaturalSize, sniffImageType } from "./importers/images.ts";
 import {
@@ -1658,14 +1658,32 @@ const EXPORT_LABELS: Record<DocumentExportFormat, string> = {
   rtf: "Rich Text",
 };
 
+/** The document ready for a format without cropping and rotation: pictures embedded as the page shows them. */
+async function documentForExport(model: WordDocument): Promise<{ document: WordDocument; warnings: string[] }> {
+  const urls: string[] = [];
+  try {
+    const edited = await renderEditedPictures(model, {
+      resolve: async (source) => (await fetch(source)).blob(),
+      register: (bytes, type) => {
+        const url = URL.createObjectURL(new Blob([toArrayBuffer(bytes)], { type }));
+        urls.push(url);
+        return url;
+      },
+    });
+    return { document: await prepareDocumentForExport(edited.document), warnings: edited.warnings };
+  } finally {
+    urls.forEach((url) => URL.revokeObjectURL(url));
+  }
+}
+
 /** ODT or RTF bytes, with pictures these formats cannot hold converted in a copy. */
 async function nativeExport(format: "odt" | "rtf", model: WordDocument): Promise<PdfResult> {
   // Both writers are only needed here, so they load with the first such export.
   const write = format === "odt" ? (await import("./exporters/odt.js")).documentToOdt : (await import("./exporters/rtf.js")).documentToRtfBytes;
   const pictures = await documentForPdf(model);
   try {
-    const document = await prepareDocumentForExport(pictures.document ?? model);
-    const warnings = [...pictures.warnings];
+    const { document, warnings: edits } = await documentForExport(pictures.document ?? model);
+    const warnings = [...pictures.warnings, ...edits];
     const data = await write(document, { title: documentName, warnings });
     return { data: new Uint8Array(data), warnings };
   } finally {
@@ -1707,8 +1725,9 @@ async function exportDocument(format: DocumentExportFormat) {
       data = native.data;
       warnings.push(...native.warnings);
     } else {
-      const document = format === "txt" ? handle.getDocument() : await prepareDocumentForExport(handle.getDocument());
-      const serialized = serializeDocumentWithWarnings(document, format, documentName);
+      const prepared = format === "txt" ? { document: handle.getDocument(), warnings: [] } : await documentForExport(handle.getDocument());
+      warnings.push(...prepared.warnings);
+      const serialized = serializeDocumentWithWarnings(prepared.document, format, documentName);
       data = new TextEncoder().encode(serialized.text);
       warnings.push(...serialized.warnings);
     }

@@ -100,7 +100,7 @@ function createContext(document, options) {
   return {
     document,
     warnings: options.warnings || [],
-    counts: { images: 0, objects: 0, shapes: 0, equations: 0 },
+    counts: { images: 0, objects: 0, shapes: 0, equations: 0, nestedTables: 0, floating: 0 },
     lists: createListState(document),
     listIndex: new Map(),
     font(value) {
@@ -125,7 +125,12 @@ function characterCodes(style, context) {
   codes.push(`\\fs${Number.isFinite(size) && size > 0 ? Math.max(2, Math.round(size * 1.5)) : 22}`);
   if (style?.bold) codes.push("\\b");
   if (style?.italic) codes.push("\\i");
-  if (style?.underline) codes.push("\\ul");
+  if (style?.underline) {
+    const kind = String(style.underlineStyle || "single");
+    codes.push(/^wav/i.test(kind) ? "\\ulwave" : /double/i.test(kind) ? "\\uldb" : /dotDotDash/i.test(kind) ? "\\uldashdd" : /dotDash/i.test(kind) ? "\\uldashd" : /dash/i.test(kind) ? "\\uldash" : /dot/i.test(kind) ? "\\uld" : /thick|heavy/i.test(kind) ? "\\ulth" : "\\ul");
+    const underlineColor = context.color(style.underlineColor);
+    if (underlineColor) codes.push(`\\ulc${underlineColor}`);
+  }
   if (style?.strikethrough) codes.push("\\strike");
   if (style?.caps) codes.push("\\caps");
   if (style?.smallCaps) codes.push("\\scaps");
@@ -166,9 +171,9 @@ function noteRtf(reference, run, context) {
 function bookmarkMarkers(context, blockId) {
   const markers = [];
   for (const [name, range] of Object.entries(context.document.bookmarks || {})) {
-    if (!/^[\w.-]{1,40}$/.test(name)) continue;
-    if (range?.start?.blockId === blockId) markers.push({ offset: Math.max(0, Number(range.start.offset) || 0), rtf: `{\\*\\bkmkstart ${name}}` });
-    if (range?.end?.blockId === blockId) markers.push({ offset: Math.max(0, Number(range.end.offset) || 0), rtf: `{\\*\\bkmkend ${name}}`, end: true });
+    if (!/^[\p{L}\p{N}_.-]{1,40}$/u.test(name)) continue;
+    if (range?.start?.blockId === blockId) markers.push({ offset: Math.max(0, Number(range.start.offset) || 0), rtf: `{\\*\\bkmkstart ${rtfText(name)}}` });
+    if (range?.end?.blockId === blockId) markers.push({ offset: Math.max(0, Number(range.end.offset) || 0), rtf: `{\\*\\bkmkend ${rtfText(name)}}`, end: true });
   }
   return markers.sort((left, right) => left.offset - right.offset || Number(left.end) - Number(right.end));
 }
@@ -326,6 +331,7 @@ function paragraphRtf(paragraph, context, options = {}) {
 }
 
 function imageRtf(block, context, options = {}) {
+  if (block.wrap === "square") context.counts.floating += 1;
   const decoded = decodeDataImage(block.src);
   const ending = options.cellEnd ? "\\cell" : "\\par";
   const align = { center: "\\qc", right: "\\qr" }[block.align] || "\\ql";
@@ -397,6 +403,7 @@ function blockRtf(block, context, options = {}) {
   if (block.kind === "table") {
     if (options.inTable) {
       // Nested tables are flattened to tab-separated rows inside the cell.
+      context.counts.nestedTables += 1;
       const rows = (block.rows || []).map((row) => ({ kind: "paragraph", id: "", style: {}, runs: [{ text: (row.cells || []).map((cell) => (cell.blocks || []).map((child) => (child.runs || []).map((run) => run.text || "").join("")).join(" ")).join("\t"), style: {} }] }));
       return rows.map((row, index) => paragraphRtf(row, context, { ...options, cellEnd: options.cellEnd && index === rows.length - 1 })).join("");
     }
@@ -483,6 +490,8 @@ export function documentToRtf(document, options = {}) {
   ].filter(Boolean).join("\n");
   if (context.counts.images) context.warnings.push(`${context.counts.images} ${context.counts.images === 1 ? "picture is" : "pictures are"} not PNG or JPEG and ${context.counts.images === 1 ? "is" : "are"} shown as a placeholder in the RTF file.`);
   if (context.counts.objects) context.warnings.push(`${context.counts.objects} ${context.counts.objects === 1 ? "object" : "objects"} that RTF cannot represent ${context.counts.objects === 1 ? "is" : "are"} shown as a placeholder.`);
+  if (context.counts.nestedTables) context.warnings.push(`${context.counts.nestedTables} ${context.counts.nestedTables === 1 ? "table" : "tables"} inside a table cell ${context.counts.nestedTables === 1 ? "is" : "are"} plain text with tabs in the RTF file, without pictures and formatting.`);
+  if (context.counts.floating) context.warnings.push(`${context.counts.floating} ${context.counts.floating === 1 ? "picture" : "pictures"} with text around ${context.counts.floating === 1 ? "it stands" : "them stand"} on a separate line in the RTF file.`);
   if (context.counts.shapes) context.warnings.push(`${context.counts.shapes} ${context.counts.shapes === 1 ? "shape or text box keeps" : "shapes and text boxes keep"} only the text in the RTF file.`);
   if (context.counts.equations) context.warnings.push(`${context.counts.equations} ${context.counts.equations === 1 ? "equation is" : "equations are"} plain text in the RTF file.`);
   return `${header}\n${body}}\n`;

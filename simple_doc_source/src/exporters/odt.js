@@ -76,7 +76,11 @@ function textProperties(style) {
   if (Number.isFinite(size) && size > 0) properties.push(`fo:font-size="${points(size)}" style:font-size-asian="${points(size)}" style:font-size-complex="${points(size)}"`);
   if (style?.bold) properties.push('fo:font-weight="bold" style:font-weight-asian="bold" style:font-weight-complex="bold"');
   if (style?.italic) properties.push('fo:font-style="italic" style:font-style-asian="italic" style:font-style-complex="italic"');
-  if (style?.underline) properties.push('style:text-underline-style="solid" style:text-underline-width="auto" style:text-underline-color="font-color"');
+  if (style?.underline) {
+    const kind = String(style.underlineStyle || "single");
+    const line = /^wav/i.test(kind) ? "wave" : /dotDotDash/i.test(kind) ? "dot-dot-dash" : /dotDash/i.test(kind) ? "dot-dash" : /dashLong/i.test(kind) ? "long-dash" : /dash/i.test(kind) ? "dash" : /dot/i.test(kind) ? "dotted" : "solid";
+    properties.push(`style:text-underline-style="${line}"${/double/i.test(kind) ? ' style:text-underline-type="double"' : ""} style:text-underline-width="${/thick|heavy/i.test(kind) ? "bold" : "auto"}" style:text-underline-color="${hexColor(style.underlineColor) || "font-color"}"`);
+  }
   if (style?.strikethrough) properties.push('style:text-line-through-style="solid" style:text-line-through-type="single"');
   const color = hexColor(style?.color);
   if (color) properties.push(`fo:color="${color}"`);
@@ -99,7 +103,7 @@ function createContext(document, options) {
   const context = {
     document,
     warnings: options.warnings || [],
-    counts: { images: 0, objects: 0, shapes: 0, equations: 0 },
+    counts: { images: 0, objects: 0, shapes: 0, equations: 0, floating: 0 },
     lists: createListState(document),
     textStyles: styleRegistry("T"),
     paragraphStyles: styleRegistry("P"),
@@ -165,7 +169,7 @@ function noteXml(reference, context) {
 function bookmarksAt(context, blockId) {
   const marks = [];
   for (const [name, range] of Object.entries(context.document.bookmarks || {})) {
-    if (!/^[\w.-]{1,200}$/.test(name)) continue;
+    if (!/^[\p{L}\p{N}_.-]{1,200}$/u.test(name)) continue;
     if (range?.start?.blockId === blockId) marks.push({ offset: Math.max(0, Number(range.start.offset) || 0), xml: `<text:bookmark-start text:name="${xmlEscape(name)}"/>`, start: true });
     if (range?.end?.blockId === blockId) marks.push({ offset: Math.max(0, Number(range.end.offset) || 0), xml: `<text:bookmark-end text:name="${xmlEscape(name)}"/>` });
   }
@@ -190,7 +194,9 @@ function inlineXml(paragraph, context, options = {}) {
     } else {
       let start = 0;
       while (mark < marks.length && marks[mark].offset < offset + text.length) {
-        const at = marks[mark].offset - offset;
+        let at = marks[mark].offset - offset;
+        // Never cut a character outside the basic plane in half.
+        if (/^[\u{dc00}-\u{dfff}]/u.test(text.slice(at))) at -= 1;
         if (at > start) pieces.push({ run, text: text.slice(start, at) });
         pieces.push({ raw: marks[mark++].xml });
         start = Math.max(start, at);
@@ -256,6 +262,7 @@ function paragraphXml(paragraph, context, options = {}) {
 }
 
 function imageXml(block, context, options = {}) {
+  if (block.wrap === "square") context.counts.floating += 1;
   const media = context.addMedia(block.src);
   const alignStyle = { center: "center", right: "end" }[block.align] || "start";
   const paragraphStyle = paragraphStyleName({ style: { align: { center: "center", right: "right" }[block.align] || "left" } }, context, options);
@@ -500,6 +507,7 @@ export function documentToOdtParts(document, options = {}) {
   const manifest = `<?xml version="1.0" encoding="UTF-8"?>\n<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3">${manifestEntries.join("")}</manifest:manifest>`;
   if (context.counts.images) context.warnings.push(`${context.counts.images} ${context.counts.images === 1 ? "picture" : "pictures"} could not be embedded and ${context.counts.images === 1 ? "is" : "are"} shown as a placeholder in the ODT file.`);
   if (context.counts.objects) context.warnings.push(`${context.counts.objects} ${context.counts.objects === 1 ? "object" : "objects"} that ODT cannot represent ${context.counts.objects === 1 ? "is" : "are"} shown as a placeholder.`);
+  if (context.counts.floating) context.warnings.push(`${context.counts.floating} ${context.counts.floating === 1 ? "picture" : "pictures"} with text around ${context.counts.floating === 1 ? "it stands" : "them stand"} on a separate line in the ODT file.`);
   if (context.counts.shapes) context.warnings.push(`${context.counts.shapes} ${context.counts.shapes === 1 ? "shape or text box keeps" : "shapes and text boxes keep"} only the text in the ODT file.`);
   if (context.counts.equations) context.warnings.push(`${context.counts.equations} ${context.counts.equations === 1 ? "equation is" : "equations are"} plain text in the ODT file.`);
   return { "content.xml": content, "styles.xml": styles, "meta.xml": meta, "META-INF/manifest.xml": manifest, media: context.media };
