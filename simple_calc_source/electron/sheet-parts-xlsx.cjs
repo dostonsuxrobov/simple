@@ -14,6 +14,7 @@ const WorksheetXform = require('exceljs/lib/xlsx/xform/sheet/worksheet-xform')
 const CellXform = require('exceljs/lib/xlsx/xform/sheet/cell-xform')
 const RowBreaksXform = require('exceljs/lib/xlsx/xform/sheet/row-breaks-xform')
 const TextXform = require('exceljs/lib/xlsx/xform/strings/text-xform')
+const Worksheet = require('exceljs/lib/doc/worksheet')
 const DefinedNames = require('exceljs/lib/doc/defined-names')
 const Enums = require('exceljs/lib/doc/enums')
 const { parseXml, workbookSheetParts, readRelationships, relsPathFor, renderRelationships } = require('./chart-xlsx.cjs')
@@ -25,6 +26,7 @@ const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2}(?:\.\d+)
 const ISO_TIME = /^T?(\d{2}):(\d{2})(?::(\d{2}(?:\.\d+)?))?$/
 const NUMBER = /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/
 const DAY = 86_400_000
+const MAX_MERGED_CELLS = 50_000
 
 let patched = false
 const namesModel = Object.getOwnPropertyDescriptor(DefinedNames.prototype, 'model')
@@ -52,6 +54,28 @@ function installSheetPartPatches() {
     get() { return [...(this.listed || []), ...namesModel.get.call(this)] },
     set(value) { this.matrixMap = {}; this.listed = Array.isArray(value) ? value : [] },
   })
+
+  // ExcelJS creates every cell of a merged range: out of memory for a merged column. For a large
+  // range only the cells that exist are marked as merged.
+  const mergeCells = Worksheet.prototype._mergeCellsInternal
+  Worksheet.prototype._mergeCellsInternal = function mergeLargeRange(range, ignoreStyle) {
+    if ((range.bottom - range.top + 1) * (range.right - range.left + 1) <= MAX_MERGED_CELLS) return mergeCells.call(this, range, ignoreStyle)
+    if (Object.values(this._merges).some((merge) => merge && merge.intersects(range))) throw new Error('Cannot merge already merged cells')
+    const master = this.getCell(range.top, range.left)
+    for (const row of this._rows) {
+      if (!row || row.number < range.top || row.number > range.bottom) continue
+      for (const cell of row._cells) {
+        if (cell && cell !== master && cell.col >= range.left && cell.col <= range.right) cell.merge(master, ignoreStyle)
+      }
+    }
+    this._merges[master.address] = range
+  }
+  // The file lists the merged ranges themselves, not what the cells that exist add up to.
+  const prepareSheet = WorksheetXform.prototype.prepare
+  WorksheetXform.prototype.prepare = function prepareWithMerges(model, options) {
+    prepareSheet.call(this, model, options)
+    if (Array.isArray(model.merges)) model.mergeCells = model.merges.filter((range) => /^([A-Z]+\d+):(?!\1$)/.test(range))
+  }
 
   const parseClose = CellXform.prototype.parseClose
   CellXform.prototype.parseClose = function parseCellClose(name) {

@@ -106,7 +106,23 @@ async function dateFormattedResults() {
   }
 }
 
+// A merged column (and a merged rest of the sheet) opens and saves without a cell for each row.
+async function largeMerges() {
+  const cells = { A1: { value: 'title', style: { border: { top: { style: 'thin' } } } }, C1: { value: 'column' }, C9: { style: { fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFF0000' } } } } }
+  const workbook = { version: 1, name: 'merged.xlsx', activeSheetId: 's', metadata: {}, sheets: [{ id: 's', name: 'S', state: 'visible', rowCount: 100, colCount: 20, cells, merges: ['A1:B2', 'C1:C1048576', 'E1:XFD1048576'], colWidths: {}, rowHeights: {} }] }
+  let bytes = await serializeWorkbook(workbook, 'xlsx')
+  for (let round = 0; round < 2; round += 1) {
+    const { payload, mergeBase } = await importWorkbookBytes('merged.xlsx', bytes)
+    const [sheet] = payload.workbook.sheets
+    assert.deepEqual([...sheet.merges].sort(), ['A1:B2', 'C1:C1048576', 'E1:XFD1048576'])
+    assert.equal(sheet.cells.C1.value, 'column')
+    assert.ok(Object.keys(sheet.cells).length < 20)
+    bytes = await serializeWorkbook(payload.workbook, 'xlsx', { baseBytes: mergeBase, sourceFormat: 'xlsx' })
+  }
+}
+
 async function main() {
+  await largeMerges()
   await largeNames()
   await dateFormattedResults()
   const source = await fixture()

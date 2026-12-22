@@ -2781,14 +2781,6 @@ function applyExcelJSCalcProperties(excelWorkbook, model) {
 }
 
 function clearExcelJSWorksheetCells(worksheet) {
-  const merges = worksheet.model && Array.isArray(worksheet.model.merges) ? worksheet.model.merges.slice() : []
-  for (const merge of merges) {
-    try {
-      worksheet.unMergeCells(merge)
-    } catch {
-      // A malformed source merge must not block saving the editable cell grid.
-    }
-  }
   worksheet._rows = []
   worksheet._columns = null
   worksheet._keys = {}
@@ -3317,9 +3309,10 @@ function mergedOuterBorder(sheet, decoded) {
   const masterAddress = addressAt(decoded.s.r, decoded.s.c)
   const masterBorder = normalizeBorder(sheet.cells && sheet.cells[masterAddress] && sheet.cells[masterAddress].style && sheet.cells[masterAddress].style.border) || {}
   const border = { ...masterBorder }
-  const firstSide = (side, positions) => {
-    for (const [row, col] of positions) {
-      const address = addressAt(row, col)
+  // A merged column has a million cells on its sides: they are visited, not listed.
+  const firstSide = (side, first, last, at) => {
+    for (let index = first; index <= last; index += 1) {
+      const address = at(index)
       const candidate = normalizeBorderSide(
         sheet.cells && sheet.cells[address] && sheet.cells[address].style && sheet.cells[address].style.border && sheet.cells[address].style.border[side],
       )
@@ -3327,12 +3320,10 @@ function mergedOuterBorder(sheet, decoded) {
     }
     return undefined
   }
-  const columns = Array.from({ length: decoded.e.c - decoded.s.c + 1 }, (_, offset) => decoded.s.c + offset)
-  const rows = Array.from({ length: decoded.e.r - decoded.s.r + 1 }, (_, offset) => decoded.s.r + offset)
-  const top = firstSide('top', columns.map((col) => [decoded.s.r, col]))
-  const bottom = firstSide('bottom', columns.map((col) => [decoded.e.r, col]))
-  const left = firstSide('left', rows.map((row) => [row, decoded.s.c]))
-  const right = firstSide('right', rows.map((row) => [row, decoded.e.c]))
+  const top = firstSide('top', decoded.s.c, decoded.e.c, (col) => addressAt(decoded.s.r, col))
+  const bottom = firstSide('bottom', decoded.s.c, decoded.e.c, (col) => addressAt(decoded.e.r, col))
+  const left = firstSide('left', decoded.s.r, decoded.e.r, (row) => addressAt(row, decoded.s.c))
+  const right = firstSide('right', decoded.s.r, decoded.e.r, (row) => addressAt(row, decoded.e.c))
   if (top) border.top = top
   if (bottom) border.bottom = bottom
   if (left) border.left = left
