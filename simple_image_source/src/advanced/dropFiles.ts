@@ -107,6 +107,21 @@ async function decodePdf(bytes: Uint8Array, name: string, canvas: Size, add: (im
   return added === PDF_LAYER_PAGES && result.pageCount > added ? `Only the first ${added} of ${result.pageCount} pages of ${name} were added` : null
 }
 
+/** Whether the file moves (GIF, animated PNG, WebP or AVIF); a layer holds one frame of it. */
+async function isAnimated(file: Blob): Promise<boolean> {
+  if (!/^image\/(gif|a?png|webp|avif)$/.test(file.type) || typeof ImageDecoder === 'undefined') return false
+  let decoder: ImageDecoder | null = null
+  try {
+    decoder = new ImageDecoder({ data: await file.arrayBuffer(), type: file.type === 'image/apng' ? 'image/png' : file.type })
+    await decoder.tracks.ready
+    return Array.from(decoder.tracks).some((track) => track.animated)
+  } catch {
+    return false
+  } finally {
+    decoder?.close()
+  }
+}
+
 const decodeInBrowser: DropDecoder = async (source, canvas, add) => {
   if (typeof source === 'string') {
     if (/^data:image\//i.test(source)) return decodeAddress(source, 'Image', canvas, add)
@@ -126,7 +141,8 @@ const decodeInBrowser: DropDecoder = async (source, canvas, add) => {
   const url = URL.createObjectURL(blob)
   try {
     const orientation = extension === 'webp' || source.type === 'image/webp' ? webpOrientation(new Uint8Array(await source.arrayBuffer())) : 1
-    return await decodeAddress(url, source.name, canvas, add, orientation)
+    const remark = await decodeAddress(url, source.name, canvas, add, orientation)
+    return remark ?? (await isAnimated(source) ? `${source.name} is animated; only its first frame was added` : null)
   } finally {
     URL.revokeObjectURL(url)
   }
