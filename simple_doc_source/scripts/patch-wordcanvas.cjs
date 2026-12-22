@@ -374,6 +374,83 @@ function simpleBandMedia(media, index) {
     pending.set(file, `${marker}\n${helper}\n${source}`);
   }
 }
+// The importer dropped run shading and picture descriptions, and the writer dropped every
+// highlight colour outside Word's sixteen. Shading alone is the highlight the page shows;
+// under a highlight it is kept in simpleShading. Both go back into the file as w:shd.
+{
+  const readText = String.raw`
+function simplePictureText(container) {
+  const properties = container?.children?.find(c => c?.tagName === 'wp:docPr')?.attributes;
+  const text = {...properties?.descr ? {altText: properties.descr} : {}, ...properties?.title ? {altTitle: properties.title} : {}};
+  return Object.keys(text).length ? {simpleText: text} : {};
+}
+function simpleReadShading(style, fill) {
+  if (!fill) return;
+  style.simpleShading = fill;
+  if (!style.highlightColor) style.highlightColor = fill;
+}
+`;
+  const writeText = String.raw`
+function simplePictureText(image) {
+  return {...image.altText ? {descr: image.altText} : {}, ...image.altTitle ? {title: image.altTitle} : {}};
+}
+`;
+  const writeShading = String.raw`
+function simpleShading(style, name, el) {
+  const own = !name || style.simpleShading === style.highlightColor;
+  const hex = /^#([0-9a-f]{6})$/i.exec((own ? style.highlightColor : style.simpleShading) ?? '')?.[1];
+  return (own && hex ? '' : name ? el('w:highlight', {'w:val': name}) : '') + '|' + (hex ? el('w:shd', {'w:val': 'clear', 'w:color': 'auto', 'w:fill': hex.toUpperCase()}) : '');
+}
+`;
+  const parts = (style, name, el, target) => `for (const part of simpleShading(${style}, ${name}, ${el}).split('|')) if (part) ${target}.push(part);`;
+  for (const [relative, helper, edits] of [
+    ['dist-node/chunk-S3H2FFFI.js', readText, [
+      ['...simpleDrawingMetadata(container, blip) }', '...simpleDrawingMetadata(container, blip), ...simplePictureText(container) }'],
+      ['...simpleImageMetadata(inline),', '...simpleImageMetadata(inline),\n      ...inline.simpleText,'],
+      ['  const vertAlign = bagVal(bag, "w:vertAlign");', '  const simpleFill = decodeShdFill(bag.get("w:shd"));\n  if (simpleFill) props.simpleFill = simpleFill;\n  const vertAlign = bagVal(bag, "w:vertAlign");'],
+      ['  if (props.vertAlign === "superscript") style.verticalAlign', '  simpleReadShading(style, props.simpleFill);\n  if (props.vertAlign === "superscript") style.verticalAlign'],
+    ]],
+    ['dist-lib/pipeline-CsMT0pHL.js', readText, [
+      ['...simpleDrawingMetadata(o, c) }', '...simpleDrawingMetadata(o, c), ...simplePictureText(o) }'],
+      ['...simpleImageMetadata(a),', '...simpleImageMetadata(a),\n      ...a.simpleText,'],
+      ['  const g = Et(e, "w:vertAlign");', '  const simpleFill = Ht(e.get("w:shd"));\n  simpleFill && (n.simpleFill = simpleFill);\n  const g = Et(e, "w:vertAlign");'],
+      ['  if (e.vertAlign === "superscript" ? t.verticalAlign', '  simpleReadShading(t, e.simpleFill);\n  if (e.vertAlign === "superscript" ? t.verticalAlign'],
+    ]],
+    ['dist-lib/assets/worker-D0pm0kNa.js', readText, [
+      ['...simpleDrawingMetadata(o, a) }', '...simpleDrawingMetadata(o, a), ...simplePictureText(o) }'],
+      ['...simpleImageMetadata(c),', '...simpleImageMetadata(c),\n      ...c.simpleText,'],
+      ['  const m = Lt(t, "w:vertAlign");', '  const simpleFill = Yt(t.get("w:shd"));\n  simpleFill && (n.simpleFill = simpleFill);\n  const m = Lt(t, "w:vertAlign");'],
+      ['  if (t.vertAlign === "superscript" ? e.verticalAlign', '  simpleReadShading(e, t.simpleFill);\n  if (t.vertAlign === "superscript" ? e.verticalAlign'],
+      ['e.highlightColor === t.highlightColor &&', 'e.highlightColor === t.highlightColor && e.simpleShading === t.simpleShading &&'],
+    ]],
+    ['dist-lib/paintStyle-DWikWrWv.js', '', [['t.highlightColor === e.highlightColor &&', 't.highlightColor === e.highlightColor && t.simpleShading === e.simpleShading &&']]],
+    ['dist-node/chunk-ZXV67P52.js', '', [['a.highlightColor === b.highlightColor &&', 'a.highlightColor === b.highlightColor && a.simpleShading === b.simpleShading &&']]],
+    ['dist-node/chunk-ZPYUGX2X.js', writeShading, [
+      ['    if (name) children.push(el("w:highlight", { "w:val": name }));', '    ' + parts('s', 'name', 'el', 'children')],
+      ['    if (name) out.push(el("w:highlight", { "w:val": name }));', '    ' + parts('c', 'name', 'el', 'out')],
+    ]],
+    ['dist-lib/styleProps-BKvK527Q.js', writeShading, [
+      ['    o && e.push(t("w:highlight", { "w:val": o }));', '    ' + parts('i', 'o', 't', 'e')],
+      ['    n && e.push(t("w:highlight", { "w:val": n }));', '    ' + parts('i', 'n', 't', 'e')],
+    ]],
+    ['dist-node/export.js', writeText, [['el("wp:docPr", { id: ctx.nextId(), name: "image" })', 'el("wp:docPr", { id: ctx.nextId(), name: "image", ...simplePictureText(img) })', 2]]],
+    ['dist-lib/pipeline-BEYkJ78H.js', writeText, [['T("wp:docPr", { id: t.nextId(), name: "image" })', 'T("wp:docPr", { id: t.nextId(), name: "image", ...simplePictureText(e) })', 2]]],
+    ['dist-lib/assets/worker-DueeItgB.js', writeText + writeShading, [
+      ['t("wp:docPr", { id: A.nextId(), name: "image" })', 't("wp:docPr", { id: A.nextId(), name: "image", ...simplePictureText(B) })', 2],
+      ['    E && A.push(t("w:highlight", { "w:val": E }));', '    ' + parts('B', 'E', 't', 'A')],
+      ['    Q && A.push(t("w:highlight", { "w:val": Q }));', '    ' + parts('B', 'Q', 't', 'A')],
+    ]],
+  ]) {
+    const file = path.join(base, relative), marker = '// SIMPLE_WORDCANVAS_RUN_AND_PICTURE_DETAILS_V1';
+    let source = pending.get(file) ?? fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+    if (source.includes(marker)) continue;
+    for (const [before, after, count = 1] of edits) {
+      if (source.split(before).length !== count + 1) throw new Error(`${relative}: run shading or picture descriptions changed upstream. No files written.`);
+      source = source.split(before).join(after);
+    }
+    pending.set(file, `${marker}\n${helper}\n${source}`);
+  }
+}
 {
   const file = path.join(base, 'dist-lib/editorApp-vN1g1Ew1.js'), marker = '// SIMPLE_WORDCANVAS_PASTE_COLORS_V1';
   let source = pending.get(file) ?? fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');

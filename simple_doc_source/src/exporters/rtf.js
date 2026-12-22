@@ -343,7 +343,9 @@ function imageRtf(block, context, options = {}) {
   const width = Math.max(1, Number(block.widthPx) || 320);
   const height = Math.max(1, Number(block.heightPx) || 240);
   const intrinsic = pixelSize(decoded.bytes, decoded.type) || { width, height };
-  return `${pard} {\\pict\\${decoded.type === "png" ? "pngblip" : "jpegblip"}\\picw${intrinsic.width}\\pich${intrinsic.height}\\picwgoal${twips(width)}\\pichgoal${twips(height)}\n${hex(decoded.bytes)}\n}${ending}\n`;
+  const description = String(block.altText || block.altTitle || "").trim();
+  const properties = description ? `{\\*\\picprop{\\sp{\\sn wzDescription}{\\sv ${rtfText(description)}}}}` : "";
+  return `${pard} {\\pict${properties}\\${decoded.type === "png" ? "pngblip" : "jpegblip"}\\picw${intrinsic.width}\\pich${intrinsic.height}\\picwgoal${twips(width)}\\pichgoal${twips(height)}\n${hex(decoded.bytes)}\n}${ending}\n`;
 }
 
 function tableRtf(table, context, options = {}) {

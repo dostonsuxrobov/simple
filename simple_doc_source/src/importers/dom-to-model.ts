@@ -1030,6 +1030,11 @@ class Mapper {
       align,
     };
     if (float === "left" || float === "right") block.wrap = "square";
+    const described = block as ImageBlockModel & { altText?: string; altTitle?: string };
+    const alt = (element.attrs.alt ?? "").trim();
+    // "Document image" is what Simple's own exports say about a picture without a description.
+    if (alt && alt !== "Document image") described.altText = alt.slice(0, 2000);
+    if (element.attrs.title?.trim()) described.altTitle = element.attrs.title.trim().slice(0, 2000);
     this.pushBlock(block, ctx);
   }
 

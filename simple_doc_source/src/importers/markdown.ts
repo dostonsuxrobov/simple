@@ -18,6 +18,7 @@ const DEFINITION = /^ {0,3}\[\^([^\]\s]+)\]:[ \t]?(.*)$/;
 const TASK_ITEM = /^(\s*(?:[-*+]|\d{1,9}[.)])\s+)\[([ xX])\](?=\s)/;
 
 let renderer: MarkdownIt | null = null;
+type InlineTokens = Parameters<NonNullable<MarkdownIt["renderer"]["rules"][string]>>[0] | null;
 
 const escapeAttribute = (value: string) => value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
@@ -37,6 +38,13 @@ function markdown(): MarkdownIt {
     return true;
   });
   md.renderer.rules.simple_footnote_ref = (tokens, index) => `<sup data-simple-footnote="${escapeAttribute(String(tokens[index].meta?.label ?? ""))}">*</sup>`;
+  // The default rule leaves escaped characters and entities out of a picture's description.
+  const image = md.renderer.rules.image!;
+  md.renderer.rules.image = (tokens, index, options, env, self) => {
+    const plain = (children: InlineTokens): string => (children ?? []).map((child) => child.children?.length ? plain(child.children) : child.type.endsWith("break") ? " " : child.content).join("");
+    const html = image(tokens, index, options, env, self);
+    return html.replace(/ alt="[^"]*"/, () => ` alt="${escapeAttribute(plain(tokens[index].children))}"`);
+  };
   renderer = md;
   return md;
 }

@@ -7,6 +7,7 @@ declare module "markdown-it" {
     content: string;
     meta: any;
     attrs: Array<[string, string]> | null;
+    children: Token[] | null;
   }
 
   interface StateInline {

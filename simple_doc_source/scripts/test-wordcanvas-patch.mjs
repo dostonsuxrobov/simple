@@ -278,7 +278,7 @@ console.log('SIMPLE_HOOKS source, docchange events, dialog bridge, correction tr
 
 // Idempotency, version guard and stale-revision guard of the patcher itself.
 const patcher = fileURLToPath(new URL('./patch-wordcanvas.cjs', import.meta.url));
-const patcherInputs = ['package.json', 'dist-node/chunk-S3H2FFFI.js', 'dist-lib/pipeline-CsMT0pHL.js', 'dist-lib/assets/worker-D0pm0kNa.js', 'dist-node/chunk-CSJ442BN.js', 'dist-lib/engine-BwNLlumM.js', 'dist-lib/assets/worker-DueeItgB.js', 'dist-lib/pipeline-BEYkJ78H.js', 'dist-node/export.js', 'dist-lib/editorApp-vN1g1Ew1.js', 'dist-node/fonts/NotoSansSC-Regular.ttf'];
+const patcherInputs = ['package.json', 'dist-node/chunk-S3H2FFFI.js', 'dist-lib/pipeline-CsMT0pHL.js', 'dist-lib/assets/worker-D0pm0kNa.js', 'dist-node/chunk-CSJ442BN.js', 'dist-lib/engine-BwNLlumM.js', 'dist-lib/assets/worker-DueeItgB.js', 'dist-lib/pipeline-BEYkJ78H.js', 'dist-node/export.js', 'dist-lib/editorApp-vN1g1Ew1.js', 'dist-node/chunk-ZPYUGX2X.js', 'dist-node/chunk-ZXV67P52.js', 'dist-lib/styleProps-BKvK527Q.js', 'dist-lib/paintStyle-DWikWrWv.js', 'dist-node/fonts/NotoSansSC-Regular.ttf'];
 const digests = async (dir) => Object.fromEntries(await Promise.all(patcherInputs.map(async (file) => [file, createHash('sha256').update(await readFile(path.join(dir, file))).digest('hex')])));
 const runPatcher = (packageRoot) => spawnSync(process.execPath, [patcher], { encoding: 'utf8', env: { ...process.env, ...(packageRoot ? { SIMPLE_WORDCANVAS_PACKAGE_DIR: packageRoot } : {}) } });
 const installedDigests = await digests(packageDir);
@@ -318,7 +318,7 @@ try {
     const pristine = await stage('pristine', path.resolve(process.env.SIMPLE_WORDCANVAS_PRISTINE_DIR));
     const first = runPatcher(pristine);
     assert.equal(first.status, 0, first.stderr);
-    assert.match(first.stdout, /patched 9 modules/);
+    assert.match(first.stdout, /patched 13 modules/);
     const second = runPatcher(pristine);
     assert.equal(second.status, 0, second.stderr);
     assert.match(second.stdout, /already applied/);

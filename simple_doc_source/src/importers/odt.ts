@@ -450,6 +450,10 @@ class OdtReader {
       const attrs: Record<string, string> = { src };
       if (width) attrs.width = String(Math.round(width));
       if (height) attrs.height = String(Math.round(height));
+      const description = childElements(element, "svg:desc")[0];
+      const title = childElements(element, "svg:title")[0];
+      if (description) attrs.alt = textContent(description);
+      if (title) attrs.title = textContent(title);
       return [createElement("img", attrs)];
     }
     const box = childElements(element, "draw:text-box")[0];

@@ -274,7 +274,7 @@ function imageXml(block, context, options = {}) {
   const index = ++context.drawCount;
   const width = inches(Math.max(1, Number(block.widthPx) || 320));
   const height = inches(Math.max(1, Number(block.heightPx) || 240));
-  return `<text:p text:style-name="${paragraphStyle}"><draw:frame draw:style-name="${graphic}" draw:name="Image${index}" text:anchor-type="as-char" svg:width="${width}" svg:height="${height}" draw:z-index="${index}"><draw:image xlink:href="${media.path}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad" draw:mime-type="${media.type}"/><svg:desc>Document image</svg:desc></draw:frame></text:p>`;
+  return `<text:p text:style-name="${paragraphStyle}"><draw:frame draw:style-name="${graphic}" draw:name="Image${index}" text:anchor-type="as-char" svg:width="${width}" svg:height="${height}" draw:z-index="${index}"><draw:image xlink:href="${media.path}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad" draw:mime-type="${media.type}"/>${block.altTitle ? `<svg:title>${xmlEscape(block.altTitle)}</svg:title>` : ""}${block.altText ? `<svg:desc>${xmlEscape(block.altText)}</svg:desc>` : ""}</draw:frame></text:p>`;
 }
 
 function borderValue(border) {

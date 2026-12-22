@@ -972,8 +972,10 @@ class RtfReader {
     let scaleY = 100;
     let hex = "";
     let binary: string | null = null;
+    let description = "";
     for (const item of group.items) {
-      if (item.t === "w") {
+      if (item.t === "g" && firstWord(item) === "picprop") description = this.pictureProperty(item, "wzDescription");
+      else if (item.t === "w") {
         switch (item.word) {
           case "pngblip": type = "image/png"; break;
           case "jpegblip": type = "image/jpeg"; break;
@@ -1001,7 +1003,20 @@ class RtfReader {
       width = natural?.width ?? 320;
       height = natural?.height ?? 240;
     }
-    this.pushInline(createElement("img", { src: bytesToDataUrl(bytes, sniffed), width: String(Math.round(width)), height: String(Math.round(height)) }));
+    this.pushInline(createElement("img", { src: bytesToDataUrl(bytes, sniffed), width: String(Math.round(width)), height: String(Math.round(height)), ...(description ? { alt: description } : {}) }));
+  }
+
+  /** The value of a drawing property: {\sp{\sn name}{\sv value}}. */
+  private pictureProperty(group: RtfGroup, name: string): string {
+    for (const property of group.items) {
+      if (property.t !== "g" || firstWord(property) !== "sp") continue;
+      const part = (word: string) => {
+        const found = property.items.find((item): item is Extract<RtfItem, { t: "g" }> => item.t === "g" && firstWord(item) === word);
+        return found ? this.groupText(found).trim() : "";
+      };
+      if (part("sn") === name) return part("sv");
+    }
+    return "";
   }
 
   finish(): Partial<Document["section"]> | undefined {

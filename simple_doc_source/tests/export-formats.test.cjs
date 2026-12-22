@@ -314,6 +314,42 @@ for (const format of ['odt', 'rtf']) {
   })
 }
 
+test('picture descriptions reach ODT, RTF, web page and Markdown files and come back', async () => {
+  const { importOdt, importRtf, importDocument } = await import('../src/importers/index.ts')
+  const { serializeDocumentWithWarnings } = await import('../src/document-export.js')
+  const picture = (id, extra) => ({ kind: 'image', id, revision: 1, src: `data:image/png;base64,${PNG.toString('base64')}`, widthPx: 20, heightPx: 10, align: 'left', ...extra })
+  const altText = 'Größe [a] {b} & <c> "d" *e* 😀'
+  const source = { section: { pageWidthPx: 816, pageHeightPx: 1056, marginPx: margins }, blocks: [paragraph('a', 'text'), picture('p1', { altText }), picture('p2', {}), picture('p3', { altText: 'third', altTitle: 'Title' }), paragraph('z', 'end')] }
+  const described = (doc) => doc.blocks.filter((block) => block.kind === 'image').map((block) => block.altText)
+  const odt = await importOdt(await (await import('../src/exporters/odt.js')).documentToOdt(source, {}), {})
+  assert.deepEqual(described(odt.document), [altText, undefined, 'third'])
+  assert.equal(odt.document.blocks.filter((block) => block.kind === 'image')[2].altTitle, 'Title')
+  const rtf = await importRtf((await import('../src/exporters/rtf.js')).documentToRtfBytes(source, {}), {})
+  assert.deepEqual(described(rtf.document), [altText, undefined, 'third'])
+  for (const format of ['html', 'md']) {
+    const { text } = serializeDocumentWithWarnings(source, format, 'Pictures')
+    const back = await importDocument(new TextEncoder().encode(text), { format })
+    assert.deepEqual(described(back.document), [altText, undefined, 'third'], format)
+  }
+})
+
+test('a DOCX save keeps picture descriptions, run shading and highlight colours outside the Word palette', async () => {
+  const { runImport } = await import('@forevka/wordcanvas/import')
+  const { runExport } = await import('@forevka/wordcanvas/export')
+  const picture = { kind: 'image', id: 'p', revision: 1, src: `data:image/png;base64,${PNG.toString('base64')}`, widthPx: 20, heightPx: 10, align: 'left', altText: 'A "b" & <c>', altTitle: 'T' }
+  const source = { section: { pageWidthPx: 816, pageHeightPx: 1056, marginPx: margins }, blocks: [
+    paragraph('a', [run('custom', { highlightColor: '#ffeb3b' }), run('named', { highlightColor: '#ffff00' }), run('both', { highlightColor: '#ffff00', simpleShading: '#ffcc00' }), run('none')]), picture, paragraph('z', 'end')] }
+  const { bytes } = await runExport(source, 'docx', { [picture.src]: PNG })
+  const xml = await (await JSZip.loadAsync(bytes)).file('word/document.xml').async('string')
+  assert.match(xml, /<w:highlight w:val="yellow"\/>(?:(?!<\/w:rPr>).)*<w:shd w:val="clear" w:color="auto" w:fill="FFCC00"\/>/)
+  const { doc } = runImport(bytes, undefined, { collectMediaBytes: true })
+  assert.deepEqual(doc.blocks[0].runs.map((item) => [item.text, item.style.highlightColor, item.style.simpleShading]), [
+    ['custom', '#ffeb3b', '#ffeb3b'], ['named', '#ffff00', undefined], ['both', '#ffff00', '#ffcc00'], ['none', undefined, undefined],
+  ])
+  const image = doc.blocks.find((block) => block.kind === 'image')
+  assert.deepEqual([image.altText, image.altTitle], ['A "b" & <c>', 'T'])
+})
+
 test('RTF and ODT exports of a copy of Complex document.docx open as valid files', async (t) => {
   const sample = await complexDocumentCopy()
   if (!sample) { t.skip('Simple test examples/Complex document.docx is not available'); return }

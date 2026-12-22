@@ -345,6 +345,11 @@ function paragraphHtml(paragraph, context) {
   return `<${tag}${styles.length ? ` style="${styles.join(";")}"` : ""}>${markerHtml}${content}</${tag}>`;
 }
 
+/** The description of a picture for people who cannot see it. */
+function pictureText(block) {
+  return String(block.altText || block.altTitle || "").replace(/\s+/g, " ").trim();
+}
+
 function imagePlaceholder(context) {
   if (context?.warnings) context.warnings.missingImages += 1;
   return '<p class="unsupported">[Image not available in this export]</p>';
@@ -358,7 +363,7 @@ function blocksHtml(blocks, context) {
       if (!source) return imagePlaceholder(context);
       const width = safeNumber(block.widthPx, 320, 1, 10_000);
       const height = safeNumber(block.heightPx, 240, 1, 10_000);
-      return `<figure style="text-align:${["left", "center", "right"].includes(block.align) ? block.align : "center"}"><img src="${source}" alt="Document image" width="${width}" height="${height}"></figure>`;
+      return `<figure style="text-align:${["left", "center", "right"].includes(block.align) ? block.align : "center"}"><img src="${source}" alt="${escapeHtml(pictureText(block) || "Document image")}"${block.altText && block.altTitle ? ` title="${escapeHtml(block.altTitle)}"` : ""} width="${width}" height="${height}"></figure>`;
     }
     if (block.kind === "table") {
       const headerRow = block.condOverrides?.firstRow === true;
@@ -636,7 +641,7 @@ function tableCellMarkdown(cell, context) {
       if (text.trim() || marker) parts.push(`${marker ? `${escapeMarkdownInline(marker.text, { table: true })} ` : ""}${text.trim()}`);
     } else if (block.kind === "image") {
       const source = safeImageSource(block.src);
-      if (source) parts.push(`![Document image](${source})`);
+      if (source) parts.push(`![${escapeMarkdownInline(pictureText(block) || "Document image", { table: true })}](${source})`);
       else {
         context.warnings.missingImages += 1;
         parts.push("*[Image not available in this export]*");
@@ -692,7 +697,7 @@ function markdownBlocks(blocks, context, options = {}) {
       if (table) push(table);
     } else if (block.kind === "image") {
       const source = safeImageSource(block.src);
-      if (source) push(`![Document image](${source})`);
+      if (source) push(`![${escapeMarkdownInline(pictureText(block) || "Document image")}](${source})`);
       else {
         context.warnings.missingImages += 1;
         push("*[Image not available in this export]*");

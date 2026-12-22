@@ -116,6 +116,12 @@ Ctrl+Backspace and Ctrl+Delete delete to the previous or next word boundary as o
 
 The DOCX writer carries one more adapter, `SIMPLE_WORDCANVAS_BAND_MEDIA_V1`: pictures in headers and footers are written as `media/band{n}-image{m}`. Without it they took the names of body pictures and replaced them in the saved file.
 
+`SIMPLE_WORDCANVAS_RUN_AND_PICTURE_DETAILS_V1` (reader, writer and run-style comparison, ten files):
+
+- run shading (`w:shd`) is read. Alone it becomes the highlight the page shows; under a highlight it is kept as `style.simpleShading`, and both are written back;
+- a highlight colour outside Word's named palette is written as run shading instead of being dropped;
+- picture descriptions and titles (`wp:docPr`) are read into `altText` and `altTitle` of the image block and written back.
+
 ### Verification
 
 `node scripts/test-wordcanvas-patch.mjs` (part of `npm test`) checks that the installed module carries the current fingerprint and every hook edit exactly once, and that no engine `prompt()` call remains. It runs the injected helpers against the engine's real model functions, covering:
