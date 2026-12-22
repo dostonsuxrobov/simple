@@ -101,6 +101,12 @@ function serializableBytes(value) {
   return bytes
 }
 
+/** “x” U+0078 — the code point identifies characters that show as blank. */
+function describeCharacter(character) {
+  const code = `U+${character.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}`
+  return /^[\p{L}\p{N}\p{P}\p{S}]$/u.test(character) ? `“${character}” ${code}` : code
+}
+
 function safeBaseName(filePath) {
   return path.basename(filePath, path.extname(filePath))
     .replace(/[<>:"/\\|?*\u0000-\u001f]/g, ' ')
@@ -1193,13 +1199,14 @@ async function flattenOverlaysDetailed(data, overlays = [], formValues = {}, doc
       }
       const missing = [...new Set(Array.from(text))].filter((character) => font.missing.has(character))
       if (missing.length) {
+        const shown = missing.map(describeCharacter).join(', ')
         failures.push(problem('MISSING_GLYPHS',
-          `Text on page ${overlay.pageIndex + 1} contains ${missing.length === 1 ? 'a character' : 'characters'} (${missing.join(' ')}) that no installed font can draw; ${missing.length === 1 ? 'it was' : 'they were'} replaced by “�”.`,
+          `Text on page ${overlay.pageIndex + 1} contains ${missing.length === 1 ? 'a character' : 'characters'} (${shown}) that no installed font can draw; ${missing.length === 1 ? 'it was' : 'they were'} replaced by “�”.`,
           {
             overlayId: overlay.id,
             pageIndex: overlay.pageIndex,
             chars: missing,
-            blockingMessage: `Text on page ${overlay.pageIndex + 1} contains ${missing.length === 1 ? 'a character' : 'characters'} (${missing.join(' ')}) that no installed font can draw. Remove ${missing.length === 1 ? 'it' : 'them'} and save again.`,
+            blockingMessage: `Text on page ${overlay.pageIndex + 1} contains ${missing.length === 1 ? 'a character' : 'characters'} (${shown}) that no installed font can draw. Remove ${missing.length === 1 ? 'it' : 'them'} and save again.`,
           }))
       }
     }

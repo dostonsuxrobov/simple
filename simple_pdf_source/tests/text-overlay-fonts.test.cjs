@@ -93,3 +93,20 @@ test('an edit whose original text cannot be found is reported with its box; othe
   assert.deepEqual(items.map((item) => item.str).filter(Boolean), ['Kept text'])
   await assert.rejects(invoke('pdf:flatten-overlays', await blankPage(), overlays, {}, {}), /TEXT_SOURCE_NOT_FOUND: Nothing was saved: The original text “Not on this page” on page 1 could not be located/)
 })
+
+test('a thin or narrow space no font has is drawn as a plain space, not reported', async () => {
+  const { PDFDocument: Doc, StandardFonts } = require('pdf-lib')
+  const { FontRuns } = require('../electron/font-fallback.cjs')
+  const doc = await Doc.create()
+  const helvetica = await doc.embedFont(StandardFonts.Helvetica)
+  const library = { fallbackFor: async () => null }
+  const runs = await new FontRuns(helvetica).cover(library, '10 km away')
+  assert.deepEqual(runs.missingCharacters, [])
+  assert.deepEqual(runs.runs('10 km away').map((run) => run.text), ['10 km away'])
+})
+
+test('the missing-character message names an invisible character by its code point', async () => {
+  const { invoke } = loadMain()
+  const result = await invoke('pdf:flatten-overlays', await blankPage(), [addedText('rare', 'A\u{10FFFD}B', 500)], {}, { report: true })
+  assert.match(result.failures[0].blockingMessage, /\(U\+10FFFD\)/)
+})

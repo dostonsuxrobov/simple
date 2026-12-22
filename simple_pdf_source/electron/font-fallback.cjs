@@ -12,6 +12,7 @@
  */
 const fs = require('node:fs/promises')
 const path = require('node:path')
+const { execFile } = require('node:child_process')
 const { embedPdfFont } = require('./font-embedding.cjs')
 
 let fontkitModule
@@ -59,6 +60,74 @@ const FALLBACK_FACES = [
 const KANA = /[\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9f]/u
 const HANGUL = /[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]/u
 const COMBINING_MARK = /\p{M}/u
+// Thin, narrow no-break, em\u2026 spaces. When no font has one, a plain space is
+// drawn instead: the text looks the same and nothing is lost.
+const SPACE_SEPARATOR = /\p{Zs}/u
+const PLAIN_SPACE = Symbol('plain space')
+
+// Off Windows the faces above are not installed. fontconfig lists the
+// system fonts that have a character; these families are preferred, in order.
+const SYSTEM_FAMILY_ORDER = [
+  'dejavu sans', 'noto sans', 'liberation sans', 'noto sans cjk', 'noto sans symbols',
+  'noto sans symbols2', 'noto sans math', 'freesans', 'noto emoji', 'symbola', 'unifont',
+]
+const EMBEDDABLE_FONT_FILE = /\.(ttf|otf|ttc)$/i
+// Colour bitmap fonts have no outlines: their glyphs would save as nothing.
+const BITMAP_FONT_FILE = /color.?emoji|twemoji|emojione/i
+const systemFaceCache = new Map()
+
+function systemFacesFor(codePoint) {
+  if (process.platform === 'win32') return Promise.resolve([])
+  if (!systemFaceCache.has(codePoint)) {
+    systemFaceCache.set(codePoint, new Promise((resolve) => {
+      execFile('fc-list', [`:charset=${codePoint.toString(16)}`, '--format', '%{file}\t%{family[0]}\t%{style[0]}\n'],
+        { timeout: 5000, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
+          if (error) return resolve([])
+          resolve(String(stdout).split('\n').map((line) => {
+            const [file, family = '', style = ''] = line.split('\t')
+            return { file, family: family.toLowerCase(), style: style.toLowerCase() }
+          }).filter((face) => face.file && path.isAbsolute(face.file)
+            && EMBEDDABLE_FONT_FILE.test(face.file) && !BITMAP_FONT_FILE.test(face.file)))
+        })
+    }))
+  }
+  return systemFaceCache.get(codePoint)
+}
+
+/** System font files that have `codePoint`, best match for `style` first. */
+async function systemFaceFiles(codePoint, style = {}) {
+  const faces = await systemFacesFor(codePoint)
+  const familyRank = (family) => {
+    const index = SYSTEM_FAMILY_ORDER.findIndex((name) => family === name || family.startsWith(`${name} `))
+    const rank = index < 0 ? SYSTEM_FAMILY_ORDER.length : index
+    // Monospaced, serif and condensed faces only when nothing else has it.
+    return /mono|serif|condensed|narrow/.test(family) && !family.includes('sans serif') ? rank + 100 : rank
+  }
+  const styleMismatch = (value) => {
+    const bold = /bold|black|heavy|semibold|demibold/.test(value)
+    const italic = /italic|oblique/.test(value)
+    const other = /light|thin|medium|extra/.test(value) && !bold
+    return (bold !== Boolean(style.bold)) * 2 + (italic !== Boolean(style.italic)) * 2 + other
+  }
+  return faces
+    .map((face) => ({ ...face, score: styleMismatch(face.style) * 1000 + familyRank(face.family) }))
+    .sort((a, b) => a.score - b.score || a.file.localeCompare(b.file))
+    .map((face) => face.file)
+}
+
+/**
+ * System font files for a single-font widget: those with every non-ASCII
+ * character first, then those with the rarest one (for a best partial match).
+ */
+async function systemFilesCoveringAll(codePoints, style = {}) {
+  const wanted = [...new Set(codePoints)].filter((codePoint) => codePoint >= 0x80)
+  if (process.platform === 'win32' || !wanted.length) return []
+  const lists = await Promise.all(wanted.map((codePoint) => systemFaceFiles(codePoint, style)))
+  const rarest = lists.reduce((shortest, list) => (list.length && list.length < shortest.length ? list : shortest), lists.find((list) => list.length) || [])
+  const sets = lists.map((list) => new Set(list))
+  const full = lists[0].filter((file) => sets.every((set) => set.has(file)))
+  return [...new Set([...full, ...rarest])]
+}
 
 function scriptHints(text) {
   const value = String(text || '')
@@ -234,6 +303,12 @@ class FontLibrary {
       const font = await this.embedFace(loaded)
       if (font) return font
     }
+    for (const file of await systemFaceFiles(codePoint, style)) {
+      const loaded = await loadFaceFile(file)
+      if (!loaded || !loaded.font.hasGlyphForCodePoint(codePoint)) continue
+      const font = await this.embedFace(loaded)
+      if (font) return font
+    }
     return null
   }
 
@@ -250,7 +325,11 @@ class FontLibrary {
     const codePoints = all.filter((codePoint) => codePoint < 0xf0000)
     const complete = codePoints.length === all.length
     let best = null
-    const candidates = [...preferred, ...orderedFaces(scriptHints(text))]
+    const candidates = [
+      ...preferred,
+      ...orderedFaces(scriptHints(text)),
+      ...(await systemFilesCoveringAll(codePoints, style)).map((file) => ({ systemFile: file })),
+    ]
     for (const candidate of candidates) {
       if (candidate?.pdfFont) {
         // A base-14 font cannot even encode characters outside its set.
@@ -260,7 +339,9 @@ class FontLibrary {
         if (!best || covered > best.covered) best = { covered, font: candidate.pdfFont }
         continue
       }
-      const loaded = candidate?.filePath ? candidate : await loadFace(candidate, style)
+      const loaded = candidate?.filePath
+        ? candidate
+        : candidate?.systemFile ? await loadFaceFile(candidate.systemFile) : await loadFace(candidate, style)
       if (!loaded) continue
       const covered = codePoints.filter((codePoint) => loaded.font.hasGlyphForCodePoint(codePoint)).length
       if (covered === codePoints.length) {
@@ -308,6 +389,10 @@ class FontRuns {
         continue
       }
       const fallback = await library.fallbackFor(codePoint, style, hints)
+      if (!fallback && SPACE_SEPARATOR.test(character)) {
+        this.assigned.set(codePoint, PLAIN_SPACE)
+        continue
+      }
       this.assigned.set(codePoint, fallback || null)
       if (!fallback) this.missing.add(character)
     }
@@ -352,6 +437,10 @@ class FontRuns {
       }
       let font = this.assigned.has(codePoint) ? this.assigned.get(codePoint) : this.primary
       if (font === undefined) font = this.primary
+      if (font === PLAIN_SPACE) {
+        append(current?.font && fontCovers(current.font, 0x20) ? current.font : this.primary, ' ')
+        continue
+      }
       if (font === null) {
         if (!this.replacement) continue
         append(this.replacement, '\ufffd')

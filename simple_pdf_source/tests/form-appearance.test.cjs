@@ -88,7 +88,7 @@ test('Cyrillic, Uzbek and CJK values are saved with a font that can draw them', 
   assert.equal(cjk.ok, true)
   assert.equal((await savedFormValues(cjk.data)).Address, '你好 世界')
   const cjkFonts = (await appearanceOf(cjk.data, 'Address')).baseFonts
-  assert.ok(cjkFonts.some((name) => /YaHei|Gothic|SimSun|JhengHei|Malgun/i.test(name)), `a CJK font is embedded: ${cjkFonts}`)
+  assert.ok(cjkFonts.some((name) => /YaHei|Gothic|SimSun|JhengHei|Malgun|CJK|WenQuanYi|Droid/i.test(name)), `a CJK font is embedded: ${cjkFonts}`)
 })
 
 test('a character no installed font has keeps the value and asks viewers to draw it', async () => {

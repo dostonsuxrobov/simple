@@ -54,8 +54,11 @@ app.setName('simple')
 // about 100 MB in each (measured: 104 MB with it, 20 MB without). Text, grids
 // and pages draw just as well in software, so only the workspaces that push
 // pixels (image compositing, video decoding) keep it. SIMPLE_FORCE_GPU=1
-// turns it back on everywhere.
-if (!GPU_MODES.has(mode) && process.env.SIMPLE_FORCE_GPU !== '1') app.disableHardwareAcceleration()
+// turns it back on everywhere. Linux Wayland keeps it too: there (GNOME,
+// NVIDIA) a software-rendered window never receives frames, so
+// requestAnimationFrame stalls and PDF pages are never drawn.
+const linuxWayland = process.platform === 'linux' && (process.env.XDG_SESSION_TYPE === 'wayland' || Boolean(process.env.WAYLAND_DISPLAY))
+if (!GPU_MODES.has(mode) && !linuxWayland && process.env.SIMPLE_FORCE_GPU !== '1') app.disableHardwareAcceleration()
 
 // Dragging a file out of the app (a PDF page into a folder, for example):
 // on Linux, Chromium offers every dragged file under the desktop portal's

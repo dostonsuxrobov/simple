@@ -9,6 +9,7 @@
   "type": "commonjs",
   "scripts": {
     "sync": "node scripts/sync-build.cjs",
+    "install:linux": "node scripts/install-linux.cjs",
     "sync:shared": "node scripts/sync-shared.cjs",
     "check:shared": "node scripts/sync-shared.cjs --check",
     "build": "npm run sync && npm test && node scripts/prepare-portable-build.cjs && electron-builder --win portable --x64",

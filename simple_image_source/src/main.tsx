@@ -1824,6 +1824,10 @@ function App() {
   const startCropDrag = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 || !event.isPrimary || isPanEvent(event.nativeEvent)) return
     if (!cropRect) return
+    // No native text selection: it silently selects the handles and grid lines, and a later press inside
+    // that (invisible) selection starts a native drag-and-drop, which cancels the pointer stream mid-drag.
+    event.preventDefault()
+    window.getSelection()?.removeAllRanges()
     event.currentTarget.setPointerCapture(event.pointerId)
     const element = event.target as HTMLElement
     const handle = (element.dataset.handle as CropHandle | undefined) || (element.closest('.crop-box') ? 'move' : 'new')
@@ -2480,7 +2484,7 @@ function App() {
                 />
               )}
               {tool === 'crop' && cropRect && !leveling && (
-                <div className="crop-layer" onPointerDown={startCropDrag} onPointerMove={moveCropDrag} onPointerUp={finishCropDrag} onPointerCancel={finishCropDrag}>
+                <div className="crop-layer" onPointerDown={startCropDrag} onPointerMove={moveCropDrag} onPointerUp={finishCropDrag} onPointerCancel={finishCropDrag} onDragStart={(event) => event.preventDefault()}>
                   <div className="crop-box" style={cropStyle}>
                     <span className="crop-grid vertical one" /><span className="crop-grid vertical two" />
                     <span className="crop-grid horizontal one" /><span className="crop-grid horizontal two" />
