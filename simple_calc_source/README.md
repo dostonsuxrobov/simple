@@ -1,6 +1,6 @@
 # simple_calc
 
-`simple_calc` is a minimal, local-first spreadsheet editor for Windows. It opens modern and legacy workbook formats, keeps formulas as formulas, and keeps the original supported file format on Save. New workbooks use `.xlsx`. For modern Excel packages, saving is source-backed so workbook structures supported by the rich reader are retained instead of rebuilding every edited file from a blank workbook.
+`simple_calc` is a minimal, local-first spreadsheet editor for Windows and Linux. It opens modern and legacy workbook formats, keeps formulas as formulas, and keeps the original supported file format on Save. New workbooks use `.xlsx`. For modern Excel packages, saving is source-backed so workbook structures supported by the rich reader are retained instead of rebuilding every edited file from a blank workbook.
 
 ## What works
 
@@ -16,9 +16,11 @@
 - Pattern-aware fill handle for number/date/text series, repeated data, and shifted formulas
 - Live `Ctrl+F` search with next/previous navigation and a selectable bottom-right Sum/Average/Minimum/Maximum/Count summary
 - External TSV clipboard exchange, drag-and-drop opening, recent files, undo/redo, and zoom
-- Two-pane live print preview for the active sheet, selected cells, or all visible sheets, with exact paper pages, automatic page breaks, paper, orientation, margin, scaling, gridline, and heading controls
+- Two-pane live print preview for the active sheet, selected cells, or all visible sheets, with exact paper pages, automatic page breaks, paper, orientation, margin, scaling, gridline, and heading controls; choose the printer, copies and collation, or Save as PDF
 - A top-level Export As dialog for independent XLSX, XLS, ODS, CSV, TSV, PDF, and standalone HTML copies; exporting never replaces the open workbook or clears its unsaved state
-- Atomic local saves through an isolated Electron bridge
+- Atomic local saves through an isolated Electron bridge: a crash during a save leaves the original file whole, two windows cannot overwrite each other's save, and closing the window waits for a running save
+- Crash recovery: while a workbook has unsaved edits, a private copy is kept on this computer. After a crash the start screen offers to restore or discard it. A restored workbook never overwrites a file that changed in the meantime
+- Opening, saving and print layout run on a worker thread, so the window stays responsive with large files; the thread ends when it has been idle for a while
 
 ### Spreadsheet features
 
@@ -66,7 +68,7 @@ No local editor can promise lossless conversion between every Excel, Google Shee
 
 Unchanged original-format copies preserve the source bytes, including legacy and macro-enabled sources. Save checks for external file changes before replacing the source. Edits made while a save is running remain marked unsaved. Imported default row heights and column widths are honored; compact line boxes, zoom-scaled insets, and predictable fallback fonts keep ordinary numbers readable without changing the source font size or chosen top/middle/bottom alignment. Intentionally undersized rows remain undersized; double-click the row boundary to AutoFit.
 
-Native XLS saving and rich ODS opening/saving need LibreOffice. Discovery checks `SIMPLE_LIBREOFFICE_PATH`, `%LOCALAPPDATA%\simple\office-runtime\program\soffice.exe`, adjacent portable runtime folders, and installed LibreOffice paths. Each conversion uses an isolated profile with macros and external updates disabled and a 60-second timeout. If the engine is unavailable or validation fails, the original file is left untouched and an actionable error is shown. ODS operations can take about 11 seconds per conversion on the tested machine; XLSX remains the faster working format.
+Native XLS saving and rich ODS opening/saving need LibreOffice. Discovery is shared with the other Simple apps (`electron/simple-io/office-engine.cjs`) and checks, in this order: `SIMPLE_LIBREOFFICE_PATH`; on Windows, the per-user runtime in `%LOCALAPPDATA%\simple\office-runtime` (only with its `simple-runtime.json` manifest), adjacent portable runtime folders and `Program Files`; on Linux, `soffice` or `libreoffice` on `PATH`, `/usr/lib/libreoffice`, `/usr/lib64/libreoffice`, `/snap/bin` and `/opt/libreoffice*`. `SIMPLE_FORCE_NO_OFFICE=1` turns the engine off. Each conversion uses an isolated profile with macros and external updates disabled and a 60-second timeout that ends the whole process tree. If the engine is unavailable or validation fails, the original file is left untouched and an actionable error is shown. ODS operations can take about 11 seconds per conversion on the tested machine; XLSX remains the faster working format.
 
 Additional reliability checks: `npm run test:readability` runs the actual Electron grid at 50%, 100%, 150%, and 200% zoom and verifies source dimensions/alignments through an XLSX round trip. `npm run test:native-xls-save` needs the Office runtime and exercises editing plus the toolbar Save action on a disposable XLS copy, formulas, styles, exact unchanged bytes, and external-change protection.
 
@@ -98,7 +100,7 @@ Print heading behavior follows Microsoft's [PrintTitleRows definition](https://l
 
 - `Ctrl+O` open
 - `Ctrl+S` save; `Ctrl+Shift+S` save as
-- `Ctrl+P` opens the live page preview and sends the verified layout directly to the default Windows printer
+- `Ctrl+P` opens the live page preview and sends the verified layout directly to the chosen printer (the system default unless you pick another)
 - `Ctrl+Z` / `Ctrl+Y` undo / redo
 - `Ctrl+C` / `Ctrl+X` / `Ctrl+V` copy / cut / paste
 - `Ctrl+B` / `Ctrl+I` / `Ctrl+U` formatting
@@ -125,12 +127,14 @@ npm install
 npm run dev
 ```
 
-Production builds:
+Windows builds:
 
 ```powershell
 npm run build:dir       # unpacked Windows app
 npm run build           # portable executable
 npm run build:installer # NSIS installer with file associations
 ```
+
+On Linux the whole suite is installed from the `simple` folder with `npm run install:linux`.
 
 The app uses the official SheetJS CE 0.20.3 package for broad format decoding and ExcelJS for richer modern workbook handling. Workbook data remains on the local machine.
