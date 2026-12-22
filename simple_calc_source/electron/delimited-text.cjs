@@ -587,6 +587,80 @@ function columnName(index) {
   return result
 }
 
+const FORMULA_FUNCTION_RE = /^(?:_xl(?:fn|ws|udf)\.)*[A-Za-z][A-Za-z0-9_.]*(?=\()/
+const FORMULA_REFERENCE_RE = /^(?:(?:'(?:[^']|'')+'|[A-Za-z_][\w.]*)!)?(?:\$?[A-Za-z]{1,3}\$?[1-9]\d{0,6}(?::\$?[A-Za-z]{1,3}\$?[1-9]\d{0,6}|#)?|\$?[A-Za-z]{1,3}:\$?[A-Za-z]{1,3}|\$?[1-9]\d{0,6}:\$?[1-9]\d{0,6})(?![\w.(!])/
+const FORMULA_NUMBER_RE = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?(?![\w.])/
+const FORMULA_ERROR_RE = /^#(?:NULL!|DIV\/0!|VALUE!|REF!|NAME\?|NUM!|N\/A|SPILL!|CALC!)/i
+const FORMULA_OPERATOR_RE = /^(?:<>|<=|>=|[-+*/^&=<>])/
+
+function validReference(text) {
+  for (const part of text.slice(text.lastIndexOf('!') + 1).replace(/[$#]/g, '').split(':')) {
+    const [, letters, digits] = /^([A-Za-z]*)(\d*)$/.exec(part)
+    let column = 0
+    for (const character of letters.toUpperCase()) column = column * 26 + character.charCodeAt(0) - 64
+    if (column > MAX_COLS || Number(digits) > MAX_ROWS) return false
+  }
+  return true
+}
+
+/**
+ * Whether a field that starts with "=" can be a formula: numbers, text, references, function
+ * calls and operators in a readable order. A delimited file defines no names, so "=====",
+ * "=> next" and "=hello" are text.
+ */
+function isFormulaText(body) {
+  if (body.length > 8_192) return false
+  let rest = body.trim()
+  let expectOperand = true
+  // What each open bracket is: a function call, a group or an array.
+  const open = []
+  const skip = (length) => { rest = rest.slice(length).trimStart() }
+  while (rest) {
+    if (expectOperand) {
+      if (/^[-+@]/.test(rest)) { skip(1); continue }
+      if (rest[0] === '(') { open.push('('); skip(1); continue }
+      if (rest[0] === '{') { open.push('{'); skip(1); continue }
+      const top = open[open.length - 1]
+      // Omitted arguments: IF(A1,,2) and NOW().
+      if (top === 'f' && (rest[0] === ',' || rest[0] === ')')) {
+        if (rest[0] === ')') { open.pop(); expectOperand = false }
+        skip(1)
+        continue
+      }
+      const text = /^"(?:[^"]|"")*"/.exec(rest)
+      if (text) { skip(text[0].length); expectOperand = false; continue }
+      const call = FORMULA_FUNCTION_RE.exec(rest)
+      if (call) { open.push('f'); skip(call[0].length + 1); continue }
+      const reference = FORMULA_REFERENCE_RE.exec(rest)
+      if (reference && validReference(reference[0])) { skip(reference[0].length); expectOperand = false; continue }
+      const literal = FORMULA_NUMBER_RE.exec(rest) || FORMULA_ERROR_RE.exec(rest) || /^(?:TRUE|FALSE)(?![\w.(])/i.exec(rest)
+      if (!literal) return false
+      skip(literal[0].length)
+      expectOperand = false
+      continue
+    }
+    if (rest[0] === '%') { skip(1); continue }
+    const top = open[open.length - 1]
+    if (rest[0] === ')' || rest[0] === '}') {
+      if (!top || (rest[0] === '}') !== (top === '{')) return false
+      open.pop()
+      skip(1)
+      continue
+    }
+    if (rest[0] === ',' || (rest[0] === ';' && top === '{')) {
+      if (!top) return false
+      skip(1)
+      expectOperand = true
+      continue
+    }
+    const operator = FORMULA_OPERATOR_RE.exec(rest)
+    if (!operator) return false
+    skip(operator[0].length)
+    expectOperand = true
+  }
+  return !expectOperand && !open.length
+}
+
 function isPlainText(trimmed) {
   if (!trimmed) return true
   if (trimmed.startsWith('=') && trimmed.length > 1) return true
@@ -680,7 +754,7 @@ function fieldToCell(field, decision, defaultDates, delimiter) {
   if (field === '') return undefined
   const trimmed = field.trim()
   if (!trimmed) return { value: field, display: field }
-  if (trimmed.startsWith('=') && trimmed.length > 1) return { formula: trimmed.slice(1) }
+  if (trimmed.startsWith('=')) return isFormulaText(trimmed.slice(1)) ? { formula: trimmed.slice(1) } : { value: field, display: field }
   if (trimmed === 'TRUE' || trimmed === 'FALSE') return { value: trimmed === 'TRUE', display: field }
   if (ERROR_TOKENS.has(trimmed)) return { value: trimmed, type: 'error', display: field }
   // Leading-zero identifiers and digit runs beyond double precision must stay text; coercing
@@ -754,15 +828,27 @@ function readDelimited(buffer, options = {}) {
   let maxCol = 0
   let truncated = false
   const lengths = new Set()
+  // Empty fields and lines at the ends are not cells; the dialect remembers them.
+  const paddedRows = {}
+  let paddedCount = 0
+  let widest = 0
+  let blankLines = 0
+  let emptyRecords = 0
   records.forEach((record, rowIndex) => {
     if (rowIndex >= MAX_ROWS) { truncated = true; return }
     // Blank lines do not make a file ragged.
     if (!(record.length === 1 && record[0] === '')) lengths.add(record.length)
+    else blankLines += 1
+    if (record.length > widest) widest = record.length
+    if (record.every((field) => field === '')) emptyRecords += 1
+    if (record.length > 1 && record[record.length - 1] === '' && paddedCount < 100_000) { paddedRows[rowIndex + 1] = record.length; paddedCount += 1 }
     record.forEach((field, colIndex) => {
       if (colIndex >= MAX_COLS) { truncated = true; return }
       const decision = decisions[colIndex]
       const cell = fieldToCell(field, decision, defaultDates, delimiter)
       if (!cell) return
+      // A format taken from the file's text describes that text, not what is typed later.
+      if (cell.numFmt && cell.numFmt !== '@') cell.inferredNumFmt = cell.numFmt
       if (decision && decision.ambiguousAsText && typeof cell.value === 'string' && numberEvidence(field.trim(), delimiter) === 'ambiguous') textColumns.add(colIndex)
       if (typeof cell.value === 'number' && cell.numFmt && /#,##0/.test(cell.numFmt)) {
         const preferred = decision ? decision.numbers : 'dot'
@@ -798,6 +884,13 @@ function readDelimited(buffer, options = {}) {
       lineEnding,
       trailingNewline,
       ragged: lengths.size > 1,
+      columns: Math.min(widest, MAX_COLS),
+      rows: Math.min(records.length, MAX_ROWS),
+      valueColumns: maxCol,
+      valueRows: maxRow,
+      ...(lengths.size > 1 && paddedCount ? { paddedRows } : {}),
+      // A line without any value: empty, or only delimiters.
+      blankLines: blankLines > 0 && blankLines * 2 >= emptyRecords,
     },
   }
 }
@@ -914,6 +1007,31 @@ function generalNumber(value) {
   return text
 }
 
+/** More decimals in every number section, so a value shows in full: 0.0% -> 0.000%. */
+function widenDecimals(format, decimals) {
+  return format.split(';').map((section) => {
+    const match = /^((?:"[^"]*"|\\.|[^"\\0#?])*[#,]*0)(?:\.0+)?/.exec(section)
+    return match ? `${match[1]}.${'0'.repeat(decimals)}${section.slice(match[0].length)}` : section
+  }).join(';')
+}
+
+/**
+ * The format to write a value with when the format only came from the file: a number typed over
+ * "1.50" keeps its digits and a time typed over a date keeps its time.
+ */
+function preciseFormat(value, format) {
+  if (isDateFormat(format)) {
+    if (/[hs]/i.test(format)) return /s/i.test(format) || Math.abs(value * 1440 - Math.round(value * 1440)) < 1e-6 ? format : format.replace(/(h+:mm)/, '$1:ss')
+    return Math.abs(value - Math.round(value)) < 1e-9 ? format : `${format} hh:mm:ss`
+  }
+  const scaled = /%/.test(format) ? value * 100 : value
+  if (/E\+/i.test(format)) return Number(XLSX.SSF.format(format, value)) === value ? format : 'General'
+  const current = (/0\.(0+)/.exec(format) || ['', ''])[1].length
+  const digits = /^(\d*)(?:\.(\d+))?(?:e([-+]\d+))?$/i.exec(String(Math.abs(Number(scaled.toPrecision(15)))))
+  const needed = digits ? Math.max(0, (digits[2] || '').length - Number(digits[3] || 0)) : 0
+  return needed > current ? widenDecimals(format, Math.min(needed, 20)) : format
+}
+
 function formatNumber(value, numFmt, dialect) {
   let text = null
   let date = false
@@ -955,12 +1073,15 @@ function scalarText(cell, dialect) {
       return ''
     }
   }
+  // A function this app does not know: its text is worth more than the error it shows.
+  if (formula && (value === '#NAME?' || value === '#ERROR!')) return `=${formula.replace(/^=/, '')}`
   if (type === 'error') return String(value)
   if (typeof value === 'boolean') return value ? 'TRUE' : 'FALSE'
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) return ''
     const numFmt = cell.numFmt || (cell.style && cell.style.numFmt)
-    return formatNumber(value, type === 'date' && !numFmt ? 'yyyy-mm-dd' : numFmt, dialect)
+    const format = type === 'date' && !numFmt ? 'yyyy-mm-dd' : numFmt
+    return formatNumber(value, format && format === cell.inferredNumFmt ? preciseFormat(value, format) : format, dialect)
   }
   return String(value)
 }
@@ -1020,11 +1141,18 @@ function writeDelimited(sheet, options = {}) {
     maxRow = Math.max(maxRow, position.row)
     maxCol = Math.max(maxCol, position.col)
   }
+  const count = (value, limit) => (Number.isInteger(value) && value > 0 ? Math.min(value, limit) : 0)
+  const paddedRows = (source && source.paddedRows && typeof source.paddedRows === 'object' && source.paddedRows) || {}
+  // Empty rows and columns that ended the file stay, unless what came before them was cleared.
+  if (source && maxRow >= count(source.valueRows, MAX_ROWS)) maxRow = Math.max(maxRow, count(source.rows, MAX_ROWS))
+  if (source && maxCol >= count(source.valueColumns, MAX_COLS)) maxCol = Math.max(maxCol, count(source.columns, MAX_COLS))
   const lines = []
   for (let rowNumber = 1; rowNumber <= maxRow; rowNumber += 1) {
     const row = rows.get(rowNumber)
     const fields = []
-    const width = dialect.ragged ? (row ? Math.max(...row.keys()) : 0) : maxCol
+    const width = dialect.ragged
+      ? Math.max(row ? Math.max(...row.keys()) : 0, count(paddedRows[rowNumber], MAX_COLS))
+      : row || !(source && source.blankLines) ? maxCol : 0
     for (let col = 1; col <= width; col += 1) fields.push((row && row.get(col)) || '')
     lines.push(fields.join(delimiter))
   }

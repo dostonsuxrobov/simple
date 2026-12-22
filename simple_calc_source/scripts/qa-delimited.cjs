@@ -199,6 +199,49 @@ async function dialects() {
   assert.match(asDefault, /^﻿Name,Betrag,Datum\r\nMüller,"1,234.56",15.03.2024\r\n/)
 }
 
+async function fidelity() {
+  const text = async (payload) => (await saveInPlace(payload)).toString('utf8')
+  // Text that only starts with "=" is not a formula, and comes back as it was.
+  const equals = 'note,sum\n=====,=SUM(1;2)\n=> see below,=hello\n= A1 + "x",=ABCDE1\n'
+  const notes = await open('notes.csv', equals)
+  for (const [address, expected] of [['A2', '====='], ['B2', '=SUM(1;2)'], ['A3', '=> see below'], ['B3', '=hello'], ['B4', '=ABCDE1']]) {
+    assert.equal(value(notes, address), expected)
+    assert.equal(cellsOf(notes)[address].formula, undefined)
+  }
+  assert.equal(cellsOf(notes).A4.formula, ' A1 + "x"')
+  for (const formula of ['SUM(A1:B2,,3)', '-(A1+B1)*2%', "'My sheet'!$A$1&\"a \"\"b\"\"\"", 'IF(A1>=1,NOW(),{1,2;3,4})', '_xlfn.XLOOKUP(A1,B:B,3:3)', '1.5E+3', '#N/A', '@A1', 'TRUE', 'Sheet1!A1#']) {
+    assert.equal(cellsOf(await open('f.csv', `"=${formula.replace(/"/g, '""')}"\n`)).A1.formula, formula, formula)
+  }
+  for (const broken of ['A1+', '(A1', 'A1)', 'A1 B1', '1,2', '"open', 'A1048577', 'x', '', '()', '*2']) assert.equal(cellsOf(await open('f.csv', `"=${broken.replace(/"/g, '""')}"\n`)).A1.formula, undefined, broken)
+  // An unknown function keeps its text when it is saved, not the error it shows.
+  const unknown = await open('macro.csv', 'a,=MYMACRO(1)\n')
+  Object.assign(cellsOf(unknown).B1, { result: '#NAME?', resultType: 'error' })
+  assert.equal(await text(unknown), 'a,=MYMACRO(1)\n')
+
+  // A number typed into a column keeps its digits; formats the user chose still round.
+  const typed = await open('typed.csv', 'price,rate,day,money,at\n1.50,12.5%,2024-01-05,"$1,234.50",9:30\n')
+  const cells = cellsOf(typed)
+  cells.A2.value = 1.234567
+  cells.B2.value = 0.12345
+  cells.C2.value = 45_296.5
+  cells.D2.value = 9_876.54321
+  cells.E2.value = 9.5 / 24 + 15 / 86_400
+  assert.equal(await text(typed), 'price,rate,day,money,at\n1.234567,12.345%,2024-01-05 12:00:00,"$9,876.54321",9:30:15\n')
+  cells.A2 = { ...cells.A2, numFmt: '0.0' }
+  assert.match(await text(typed), /\n1\.2,/)
+  cells.A2 = { ...cells.A2, numFmt: '0.00', value: 7 }
+  assert.match(await text(typed), /\n7\.00,/, 'a value that fits keeps the look of the column')
+
+  // Empty rows and columns at the end belong to the file.
+  for (const source of ['a,b,,\n1,2,,\n', 'a,b\n1,2\n,\n,\n', 'a,b\n1,2\n\n\n', 'a,b,c\nd,,\ne\n', ',,\n,,\n', 'a,,\r\n\r\nb,,']) {
+    assert.equal(await text(await open('padded.csv', source)), source, JSON.stringify(source))
+  }
+  const cleared = await open('cleared.csv', 'a,b,\n1,2,\n,,\n')
+  delete cellsOf(cleared).B1
+  delete cellsOf(cleared).B2
+  assert.equal(await text(cleared), 'a\n1\n\n', 'a cleared last column takes the empty ones after it along')
+}
+
 async function main() {
   await quotes()
   await numbers()
@@ -206,6 +249,7 @@ async function main() {
   await encodings()
   await writer()
   await dialects()
+  await fidelity()
   console.log('Delimited QA passed: literal quotes, per-column decimals and dates, grouping, encodings, RFC 4180 writing, four-digit years, and dialect-preserving saves.')
 }
 

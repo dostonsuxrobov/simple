@@ -1190,12 +1190,31 @@ export function applySheetStructureOperation(
   transformSheetStructure(targetSheet, operation)
   rewriteWorkbookFormulas(next, targetSheet, operation)
   next.metadata ||= {}
+  transformDelimitedExtent(next.metadata, operation)
   next.metadata.calcProperties = {
     ...(next.metadata.calcProperties || {}),
     fullCalcOnLoad: true,
     forceFullCalc: true,
   }
   return next
+}
+
+/** A delimited file's remembered size (its empty last rows and columns) follows inserts and deletes. */
+function transformDelimitedExtent(metadata: NonNullable<WorkbookModel['metadata']>, operation: SheetStructureOperation): void {
+  const dialect = metadata.dialect as Record<string, unknown> | null | undefined
+  if (!dialect || typeof dialect !== 'object' || operation.span) return
+  const extent = (size: unknown) => (typeof size === 'number' && size > 0 ? transformInterval({ start: 1, end: size }, operation)?.end ?? 0 : 0)
+  const next = { ...dialect }
+  for (const key of operation.axis === 'row' ? ['rows', 'valueRows'] : ['columns', 'valueColumns']) if (key in next) next[key] = extent(next[key])
+  if (next.paddedRows && typeof next.paddedRows === 'object') {
+    const rows: Record<string, number> = {}
+    for (const [row, width] of Object.entries(next.paddedRows as Record<string, number>)) {
+      const position = operation.axis === 'row' ? transformPosition(Number(row), operation) : Number(row)
+      if (position !== null) rows[position] = operation.axis === 'column' ? extent(width) : width
+    }
+    next.paddedRows = rows
+  }
+  metadata.dialect = next
 }
 
 /**

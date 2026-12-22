@@ -111,6 +111,8 @@ export interface CellData {
   richText?: Array<{ text: string; font?: CellFont }>
   style?: CellStyle
   numFmt?: string
+  /** The number format a delimited file's text implied; saved values are never rounded to it. */
+  inferredNumFmt?: string
   hyperlink?: string
   hyperlinkTooltip?: string
   note?: string | CellNote
