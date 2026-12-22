@@ -413,7 +413,22 @@ try {
   })
 
   assert.deepEqual(runtimeErrors, [], 'no uncaught exceptions in the renderer')
-  console.log(`Interactions UI QA passed: ${passed} checks (list dropdown arrow, search, keyboard and mouse picks with typed values, Esc; drag-to-move with references and undo, Ctrl-drag copy, overwrite question, border click; page break preview).`)
+
+  // ---- Closing during a save -----------------------------------------------------------------------
+  await check('closing during a save waits for it, asks nothing and keeps the edit', async () => {
+    await goTo('A12')
+    for (const letter of 'edited') await press(letter)
+    await press('Enter')
+    assert.equal((await cell('A12'))?.value, 'edited')
+    const exited = new Promise((resolve) => electron.once('exit', () => resolve(true)))
+    await press('s', ['ctrl'])
+    evaluate('window.simpleCalc.close()').catch(() => {})
+    assert.equal(await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 30_000).unref())]), true, 'the window closed by itself')
+    const book = new ExcelJS.Workbook()
+    await book.xlsx.readFile(fixturePath)
+    assert.equal(book.getWorksheet('Data').getCell('A12').value, 'edited')
+  })
+  console.log(`Interactions UI QA passed: ${passed} checks (list dropdown arrow, search, keyboard and mouse picks with typed values, Esc; drag-to-move with references and undo, Ctrl-drag copy, overwrite question, border click; page break preview; closing during a save).`)
 } finally {
   try { socket.close() } catch {}
   stopChildren()

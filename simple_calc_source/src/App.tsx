@@ -5019,6 +5019,13 @@ export default function App() {
     }
   }, [applyPayload, canDiscard])
 
+  const writingRef = useRef<Promise<unknown> | null>(null)
+  const whileWriting = useCallback(<T,>(work: Promise<T>): Promise<T> => {
+    const tracked = work.finally(() => { if (writingRef.current === tracked) writingRef.current = null })
+    writingRef.current = tracked
+    return tracked
+  }, [])
+
   const saveWorkbook = useCallback(async (saveAs = false, requestedFormat?: string) => {
     // Ctrl+S mid-entry saves the entry, never the value before it, and never an entry that
     // data validation rejects (its alert is showing instead).
@@ -5050,7 +5057,7 @@ export default function App() {
     const savedEntry = historyRef.current[historyRef.current.length - 1] ?? null
     setBusy(`Saving ${format.toUpperCase()} workbook…`)
     try {
-      const result = await window.simpleCalc.saveWorkbook({
+      const result = await whileWriting(window.simpleCalc.saveWorkbook({
         documentId: currentDocument.documentId,
         // Each sheet's active cell goes into its sheet view, so the file reopens there (here
         // and in Excel). Saved only, never an edit: it does not make the workbook dirty.
@@ -5059,7 +5066,7 @@ export default function App() {
         format,
         suggestedName: currentDocument.name,
         sourceUnmodified: !dirtyRef.current,
-      })
+      }))
       if (!result) return
       if (documentRef.current?.documentId !== currentDocument.documentId) return
       const savedLatestRevision = workbookRef.current === currentWorkbook
@@ -5095,7 +5102,7 @@ export default function App() {
     } finally {
       setBusy('')
     }
-  }, [calculatedWorkbook])
+  }, [calculatedWorkbook, whileWriting])
 
   const openPrintDialog = useCallback(() => {
     if (!flushPendingEditsRef.current()) return
@@ -5211,14 +5218,14 @@ export default function App() {
     }
     setBusy(`Exporting ${format.toUpperCase()}…`)
     try {
-      const result = await window.simpleCalc.exportWorkbook({
+      const result = await whileWriting(window.simpleCalc.exportWorkbook({
         ...payload,
         workbook: fileWorkbook,
         format,
         suggestedName: currentDocument.name,
         sourceUnmodified: !dirtyRef.current,
         ...(acceptLoss ? { acceptLoss: true } : {}),
-      })
+      }))
       if (!result) return false
       setToast(`Exported ${result.name}`)
       // A basic XLS/ODS export (no document engine) lists what the file could not keep.
@@ -5232,7 +5239,7 @@ export default function App() {
     } finally {
       setBusy('')
     }
-  }, [createPrintPayload])
+  }, [createPrintPayload, whileWriting])
 
   saveWorkbookRef.current = saveWorkbook
 
@@ -5248,9 +5255,12 @@ export default function App() {
     const io = getSimpleIO()
     if (!io) return undefined
     const offs = [
-      io.onRequest('close-query', () => {
+      io.onRequest('close-query', async () => {
         flushPendingEditsRef.current()
-        return { dirty: dirtyRef.current, title: documentRef.current?.name || undefined, kind: 'spreadsheet', untitled: !documentRef.current?.path }
+        // A save or export that is running finishes before the window closes (the guard asks again).
+        const writing = writingRef.current
+        if (writing) await Promise.race([writing.catch(() => {}), new Promise((resolve) => setTimeout(resolve, 3000))])
+        return { saving: Boolean(writing), dirty: dirtyRef.current, title: documentRef.current?.name || undefined, kind: 'spreadsheet', untitled: !documentRef.current?.path }
       }),
       io.onRequest('save-now', async () => {
         if (!flushPendingEditsRef.current()) return false
