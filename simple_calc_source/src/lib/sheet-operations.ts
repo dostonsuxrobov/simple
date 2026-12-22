@@ -14,6 +14,7 @@ import {
 } from './formulas'
 import { renameChartSheetReferences } from './charts'
 import { adjustFilterForStructure, adjustRowNumbersForStructure, filterIsActive } from './filter'
+import { relocateMovedFormula } from './clipboard'
 import { moveReferencesInFormula, renameSheetInFormula, tokenizeFormulaText } from './formula-editing'
 import { renameTablesInCopiedSheet, tableRegions, transformTablesForStructure } from './tables'
 import { withValidation } from './validation'
@@ -1568,6 +1569,8 @@ export interface CellBlockTransfer {
   source: Bounds
   /** Where its top-left cell lands. */
   destination: GridCoordinate
+  /** The sheet it lands on when that is another one (cut on one sheet, pasted on the next); moves only. */
+  destinationSheetId?: string
   /** 'move' re-points references to the block (cut + paste); 'copy' shifts relative ones (copy + paste). */
   mode: CellBlockTransferMode
 }
@@ -1664,36 +1667,41 @@ export function planCellBlockTransfer(workbook: WorkbookModel, transfer: CellBlo
   const height = source.bottom - source.top + 1
   const width = source.right - source.left + 1
   const target: Bounds = { top: destination.row, left: destination.col, bottom: destination.row + height - 1, right: destination.col + width - 1 }
-  const plan: CellBlockTransferPlan = { target, overwrites: false, unchanged: target.top === source.top && target.left === source.left }
   const sheet = workbook.sheets.find((item) => item.id === transfer.sheetId)
-  if (!sheet) return { ...plan, error: 'The worksheet was not found.' }
+  const landing = transfer.destinationSheetId ? workbook.sheets.find((item) => item.id === transfer.destinationSheetId) : sheet
+  const plan: CellBlockTransferPlan = { target, overwrites: false, unchanged: landing === sheet && target.top === source.top && target.left === source.left }
+  if (!sheet || !landing) return { ...plan, error: 'The worksheet was not found.' }
   if (target.top < 0 || target.left < 0 || target.bottom >= MAX_SHEET_ROWS || target.right >= MAX_SHEET_COLUMNS) {
     return { ...plan, error: 'The cells would land outside the sheet.' }
   }
   if (plan.unchanged) return plan
-  const areas = mode === 'move' ? [source, target] : [target]
-  for (const range of sheet.merges || []) {
-    const merged = blockRange(range)
-    if (merged && areas.some((area) => straddles(merged, area))) return { ...plan, error: "We can't do that to a merged cell. Include the whole merged cell, or unmerge it first." }
+  const changed: Array<{ sheet: SheetData; areas: Bounds[] }> = landing !== sheet
+    ? [{ sheet, areas: [source] }, { sheet: landing, areas: [target] }]
+    : [{ sheet, areas: mode === 'move' ? [source, target] : [target] }]
+  for (const { sheet, areas } of changed) {
+    for (const range of sheet.merges || []) {
+      const merged = blockRange(range)
+      if (merged && areas.some((area) => straddles(merged, area))) return { ...plan, error: "We can't do that to a merged cell. Include the whole merged cell, or unmerge it first." }
+    }
+    if (arrayRegions(sheet).some((region) => areas.some((area) => straddles(region, area)))) {
+      return { ...plan, error: "You can't change part of an array. Move or copy the whole array range." }
+    }
+    for (const pivot of sheet.pivots || []) {
+      if (!pivot.extent) continue
+      const block = { top: pivot.anchor.row, left: pivot.anchor.col, bottom: pivot.anchor.row + pivot.extent.rows - 1, right: pivot.anchor.col + pivot.extent.cols - 1 }
+      if (areas.some((area) => blocksIntersect(block, area))) return { ...plan, error: "Pivot table cells can't be moved or overwritten. Change the pivot table in its editor." }
+    }
+    for (const table of sheet.tables || []) {
+      const region = blockRange(table.ref)
+      if (!region || !table.headerRow) continue
+      const header = { ...region, bottom: region.top }
+      if (areas.some((area) => blocksIntersect(header, area))) return { ...plan, error: `This would change the header row of the table ${table.displayName || table.name}. Move cells below its headers instead.` }
+    }
   }
-  if (arrayRegions(sheet).some((region) => areas.some((area) => straddles(region, area)))) {
-    return { ...plan, error: "You can't change part of an array. Move or copy the whole array range." }
-  }
-  for (const pivot of sheet.pivots || []) {
-    if (!pivot.extent) continue
-    const block = { top: pivot.anchor.row, left: pivot.anchor.col, bottom: pivot.anchor.row + pivot.extent.rows - 1, right: pivot.anchor.col + pivot.extent.cols - 1 }
-    if (areas.some((area) => blocksIntersect(block, area))) return { ...plan, error: "Pivot table cells can't be moved or overwritten. Change the pivot table in its editor." }
-  }
-  for (const table of sheet.tables || []) {
-    const region = blockRange(table.ref)
-    if (!region || !table.headerRow) continue
-    const header = { ...region, bottom: region.top }
-    if (areas.some((area) => blocksIntersect(header, area))) return { ...plan, error: `This would change the header row of the table ${table.displayName || table.name}. Move cells below its headers instead.` }
-  }
-  for (const [address, cell] of Object.entries(sheet.cells)) {
+  for (const [address, cell] of Object.entries(landing.cells)) {
     const coord = cellKeyCoord(address)
     if (!coord || !withinBlock(target, coord.row, coord.col) || !hasBlockContent(cell)) continue
-    if (mode === 'move' && withinBlock(source, coord.row, coord.col)) continue
+    if (mode === 'move' && landing === sheet && withinBlock(source, coord.row, coord.col)) continue
     plan.overwrites = true
     break
   }
@@ -1701,7 +1709,7 @@ export function planCellBlockTransfer(workbook: WorkbookModel, transfer: CellBlo
 }
 
 /** References that lay wholly inside cells a move overwrote become #REF!, as in Excel. */
-function invalidateOverwritten(formula: string, formulaSheet: string, sheetName: string, overwritten: Bounds, source: Bounds): string {
+function invalidateOverwritten(formula: string, formulaSheet: string, sheetName: string, overwritten: Bounds, source: Bounds | null): string {
   const text = `=${formula}`
   const wanted = sheetName.toLocaleLowerCase()
   let output = ''
@@ -1712,7 +1720,7 @@ function invalidateOverwritten(formula: string, formulaSheet: string, sheetName:
     if ((reference.sheet ?? formulaSheet).toLocaleLowerCase() !== wanted) continue
     if (reference.bottom - reference.top >= MAX_SHEET_ROWS - 1 || reference.right - reference.left >= MAX_SHEET_COLUMNS - 1) continue
     const bounds = { top: reference.top, bottom: reference.bottom, left: reference.left, right: reference.right }
-    if (!blockContains(overwritten, bounds) || blockContains(source, bounds)) continue
+    if (!blockContains(overwritten, bounds) || (source && blockContains(source, bounds))) continue
     output += text.slice(last, token.start) + '#REF!'
     last = token.end
   }
@@ -1765,6 +1773,8 @@ export function transferCellBlock(workbook: WorkbookModel, transfer: CellBlockTr
   const plan = planCellBlockTransfer(workbook, transfer)
   if (plan.error || plan.unchanged) return plan
   const sheet = workbook.sheets.find((item) => item.id === transfer.sheetId)!
+  const landing = transfer.destinationSheetId ? workbook.sheets.find((item) => item.id === transfer.destinationSheetId)! : sheet
+  const crossSheet = landing !== sheet
   const { source, mode } = transfer
   const { target } = plan
   const rowDelta = target.top - source.top
@@ -1789,11 +1799,19 @@ export function transferCellBlock(workbook: WorkbookModel, transfer: CellBlockTr
     }
     landed.push([key, copy])
   }
-  for (const address of Object.keys(sheet.cells)) {
+  for (const address of Object.keys(landing.cells)) {
     const coord = cellKeyCoord(address)
-    if (coord && (withinBlock(target, coord.row, coord.col) || (mode === 'move' && withinBlock(source, coord.row, coord.col)))) delete sheet.cells[address]
+    if (coord && withinBlock(target, coord.row, coord.col)) delete landing.cells[address]
   }
-  for (const [address, cell] of landed) sheet.cells[address] = cell
+  if (mode === 'move') {
+    for (const address of Object.keys(sheet.cells)) {
+      const coord = cellKeyCoord(address)
+      if (coord && withinBlock(source, coord.row, coord.col)) delete sheet.cells[address]
+    }
+  }
+  // On another sheet the block lands after the other formulas are re-pointed, so its own are
+  // rewritten once, as formulas that came from the source sheet.
+  if (!crossSheet) for (const [address, cell] of landed) landing.cells[address] = cell
 
   if (mode === 'move') {
     // Shared formulas elsewhere whose master moved keep their own text and leave the group.
@@ -1810,36 +1828,45 @@ export function transferCellBlock(workbook: WorkbookModel, transfer: CellBlockTr
       for (const address of Object.keys(formulaSheet.cells)) {
         const cell = formulaSheet.cells[address]
         if (!cell?.formula) continue
-        const invalidated = invalidateOverwritten(cell.formula, formulaSheet.name, sheet.name, target, source)
-        const formula = moveReferencesInFormula(invalidated, { formulaSheet: formulaSheet.name, sourceSheet: sheet.name, rect: source, rowDelta, colDelta })
+        const invalidated = invalidateOverwritten(cell.formula, formulaSheet.name, landing.name, target, crossSheet ? null : source)
+        const formula = moveReferencesInFormula(invalidated, { formulaSheet: formulaSheet.name, sourceSheet: sheet.name, rect: source, rowDelta, colDelta, destinationSheet: landing.name })
         if (formula !== cell.formula) formulaSheet.cells[address] = { ...cell, formula }
+      }
+    }
+    if (crossSheet) {
+      for (const [address, cell] of landed) {
+        landing.cells[address] = cell.formula
+          ? { ...cell, formula: relocateMovedFormula(invalidateOverwritten(cell.formula, sheet.name, landing.name, target, null), { sourceSheet: sheet.name, destinationSheet: landing.name, rect: source, rowDelta, colDelta }) }
+          : cell
       }
     }
   }
 
   // Merges travel with the block (or are copied); merges the block lands on give way.
   const carried: string[] = []
-  const kept = (sheet.merges || []).filter((range) => {
+  sheet.merges = (sheet.merges || []).filter((range) => {
     const merged = blockRange(range)
-    if (!merged) return true
-    const inSource = blockContains(source, merged)
-    if (inSource) carried.push(blockLabel(shiftBlock(merged, rowDelta, colDelta)))
-    if (mode === 'move' && inSource) return false
-    return !blockContains(target, merged)
+    if (!merged || !blockContains(source, merged)) return true
+    carried.push(blockLabel(shiftBlock(merged, rowDelta, colDelta)))
+    return mode !== 'move'
   })
-  sheet.merges = [...kept, ...carried]
+  const kept = (landing.merges || []).filter((range) => {
+    const merged = blockRange(range)
+    return !merged || !blockContains(target, merged)
+  })
+  landing.merges = [...kept, ...carried]
 
   // Validation travels (or is copied) the way the cells do.
-  if (sheet.dataValidations && Object.keys(sheet.dataValidations).length) {
+  const hasRules = (rules: Record<string, unknown> | undefined) => Boolean(rules && Object.keys(rules).length)
+  if (hasRules(sheet.dataValidations) || hasRules(landing.dataValidations)) {
     const pieces = validationPieces(sheet.dataValidations, source)
-    let validations: Record<string, unknown> = sheet.dataValidations
-    if (mode === 'move') validations = withValidation(validations, source, null)
-    validations = withValidation(validations, target, null)
+    if (mode === 'move' && hasRules(sheet.dataValidations)) sheet.dataValidations = withValidation(sheet.dataValidations, source, null)
+    let validations = withValidation(landing.dataValidations, target, null)
     for (const piece of pieces) validations = withValidation(validations, shiftBlock(piece.bounds, rowDelta, colDelta), piece.rule)
-    sheet.dataValidations = validations
+    landing.dataValidations = validations
   }
 
-  sheet.rowCount = Math.max(sheet.rowCount, target.bottom + 1)
-  sheet.colCount = Math.max(sheet.colCount, target.right + 1)
+  landing.rowCount = Math.max(landing.rowCount, target.bottom + 1)
+  landing.colCount = Math.max(landing.colCount, target.right + 1)
   return plan
 }

@@ -106,7 +106,7 @@ import type { AssistItem, FormulaAssistState } from './components/FormulaAssist'
 import { SpreadsheetPrintDialog } from './components/SpreadsheetPrintDialog'
 import { AUTOFILL_MODE_LABELS, createAutofillPatch, fillHandleDoubleClickBottom } from './lib/autofill'
 import type { AutofillMode } from './lib/autofill'
-import { clipboardSourceIntact, readRichClipboard, relocateMovedFormula, writeRichClipboard } from './lib/clipboard'
+import { clipboardSourceIntact, readRichClipboard, writeRichClipboard } from './lib/clipboard'
 import { isClipboardTooLarge, parseClipboardPayload, serializeSelectionToClipboard } from './lib/clipboard-html'
 import { applyPasteSpecial, PASTE_SPECIAL_MENU, PASTE_SPECIAL_PRESETS, snapshotValueResolver } from './lib/paste-special'
 import { SHEET_LAST_COL, SHEET_LAST_ROW, continueTabRun, currentRegion, edgeJumpIndex, enterAfterTabRun, firstPositionAfter, indexFilledCells, lastPositionBefore, nextSelectionCorner, progressiveSelectAll, selectionExtension, stepWithinBounds, virtualExtent } from './lib/grid-navigation'
@@ -139,7 +139,7 @@ import { ValidationDropdown } from './components/ValidationDropdown'
 import type { SpreadsheetPreviewPage } from './components/SpreadsheetPrintDialog'
 import { previewPages } from './components/SpreadsheetPrintDialog'
 import { fromFileWorkbook, toFileWorkbook } from './lib/formula-file-format'
-import { callContextAt, canInsertReferenceAt, completionContextAt, formulaReferences, insertReference, moveReferencesInFormula, removeSheetFromFormula, renameSheetInFormula, tokenColor, tokenizeFormulaText, toggleAbsoluteReference } from './lib/formula-editing'
+import { callContextAt, canInsertReferenceAt, completionContextAt, formulaReferences, insertReference, removeSheetFromFormula, renameSheetInFormula, tokenColor, tokenizeFormulaText, toggleAbsoluteReference } from './lib/formula-editing'
 import { functionSignature, getFunctionInfo, searchFunctions } from './lib/function-catalog'
 import './lib/formula-library'
 import { formulaFromSignedEntry, inferFormulaNumberFormat, parseCellInput, textNeedsQuotePrefix } from './lib/input-parsing'
@@ -529,18 +529,6 @@ function currentRegionOf(sheet: SheetData, origin: Coord) {
     if (coord) filled.push(coord)
   }
   return currentRegion(indexFilledCells(filled), origin)
-}
-
-/** Cut + paste: every formula in the workbook that pointed into the moved block follows it. */
-function repointMovedReferences(workbook: WorkbookModel, sourceSheet: string, destinationSheet: string, rect: OverlayBounds, rowDelta: number, colDelta: number) {
-  for (const sheet of workbook.sheets) {
-    for (const address in sheet.cells) {
-      const cell = sheet.cells[address]
-      if (!cell?.formula) continue
-      const formula = moveReferencesInFormula(cell.formula, { formulaSheet: sheet.name, sourceSheet, rect, rowDelta, colDelta, destinationSheet })
-      if (formula !== cell.formula) sheet.cells[address] = { ...cell, formula }
-    }
-  }
 }
 
 /**
@@ -6779,64 +6767,24 @@ export default function App() {
     cancelClipboardMode()
   }, [cancelClipboardMode, documentFile?.documentId, workbook])
 
-  /** Excel's cut + paste: move the block, keep its formulas, and re-point references to it. */
+  /** Excel's cut + paste: the block moves the way a dragged one does (cells, merges, validation, references). */
   const moveClipboardBlock = useCallback((clip: InternalClipboard, destination: Coord) => {
     const current = workbookRef.current
     if (!current) return
-    const source = current.sheets.find((sheet) => sheet.id === clip.sheetId)
-    const target = current.sheets.find((sheet) => sheet.id === current.activeSheetId)
-    if (!source || !target) return
-    const height = clip.cells.length
-    const width = clip.cells[0]?.length || 0
-    const rect = { top: clip.origin.row, left: clip.origin.col, bottom: clip.origin.row + height - 1, right: clip.origin.col + width - 1 }
-    const rowDelta = destination.row - rect.top
-    const colDelta = destination.col - rect.left
-    if (!rowDelta && !colDelta && source.id === target.id) return
-    if (destination.row + height > 1_048_576 || destination.col + width > 16_384) { setToast('The paste area extends beyond the sheet.'); return }
-    const crossSheet = source.id !== target.id
-    mutateWorkbook((next) => {
-      const from = next.sheets.find((sheet) => sheet.id === source.id)!
-      const to = next.sheets.find((sheet) => sheet.id === target.id)!
-      const moved: Array<[string, CellData]> = []
-      for (let row = 0; row < height; row += 1) {
-        for (let col = 0; col < width; col += 1) {
-          const address = addressOf({ row: rect.top + row, col: rect.left + col })
-          const cell = from.cells[address]
-          if (cell) moved.push([addressOf({ row: destination.row + row, col: destination.col + col }), cell])
-          delete from.cells[address]
-        }
-      }
-      for (let row = 0; row < height; row += 1) {
-        for (let col = 0; col < width; col += 1) delete to.cells[addressOf({ row: destination.row + row, col: destination.col + col })]
-      }
-      if (crossSheet) {
-        // Formulas re-point before the block lands, so the moved cells are rewritten once:
-        // as formulas that came from the source sheet (references inside the block follow
-        // it; the rest keep pointing at the source sheet with an explicit prefix).
-        repointMovedReferences(next, source.name, target.name, rect, rowDelta, colDelta)
-        for (const [address, cell] of moved) {
-          to.cells[address] = cell.formula
-            ? { ...cell, formula: relocateMovedFormula(cell.formula, { sourceSheet: source.name, destinationSheet: target.name, rect, rowDelta, colDelta }) }
-            : cell
-        }
-      } else {
-        for (const [address, cell] of moved) to.cells[address] = cell
-      }
-      // Merges travel with the block.
-      const movedMerges: string[] = []
-      from.merges = (from.merges || []).filter((range) => {
-        const merged = mergeBounds(range)
-        if (!merged || merged.top < rect.top || merged.left < rect.left || merged.bottom > rect.bottom || merged.right > rect.right) return true
-        movedMerges.push(rangeAddress({ top: merged.top + rowDelta, bottom: merged.bottom + rowDelta, left: merged.left + colDelta, right: merged.right + colDelta }))
-        return false
-      })
-      to.merges = [...(to.merges || []), ...movedMerges]
-      to.rowCount = Math.max(to.rowCount, destination.row + height)
-      to.colCount = Math.max(to.colCount, destination.col + width)
-      // Every formula that referred to the moved cells now refers to their new place.
-      if (!crossSheet) repointMovedReferences(next, source.name, target.name, rect, rowDelta, colDelta)
-    })
-    setSelection({ anchor: destination, focus: { row: destination.row + height - 1, col: destination.col + width - 1 } })
+    const source = { top: clip.origin.row, left: clip.origin.col, bottom: clip.origin.row + clip.cells.length - 1, right: clip.origin.col + (clip.cells[0]?.length || 1) - 1 }
+    const transfer = {
+      sheetId: clip.sheetId,
+      source,
+      destination,
+      mode: 'move' as const,
+      ...(clip.sheetId === current.activeSheetId ? {} : { destinationSheetId: current.activeSheetId }),
+    }
+    const plan = planCellBlockTransfer(current, transfer)
+    if (plan.error) { setToast(plan.error); return }
+    if (plan.unchanged) return
+    mutateWorkbook((next) => { transferCellBlock(next, transfer) })
+    if (workbookRef.current === current) return
+    setSelection({ anchor: destination, focus: { row: plan.target.bottom, col: plan.target.right } })
     internalClipboard.current = null
     setClipboardRange(null)
   }, [mutateWorkbook])

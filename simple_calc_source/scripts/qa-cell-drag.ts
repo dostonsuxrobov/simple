@@ -134,6 +134,38 @@ const A1B2 = { top: 0, bottom: 1, left: 0, right: 1 }
   assert.match(onto.error || '', /merged cell/, 'landing on part of a merge is refused too')
 }
 
+// ---- Cut + paste onto merged cells, on the same sheet and on another one ----------------------
+{
+  const rule = { type: 'list', formulae: ['"Yes,No"'] }
+  const model = book(
+    sheet({
+      cells: { A1: { value: 'm' }, A2: { formula: 'A1&B9', result: 'm' }, D1: { value: 'old' }, H1: { formula: 'A1', result: 'm' } },
+      merges: ['A1:B1', 'D1:E1'],
+      dataValidations: { 'A2:A3': rule },
+    }),
+    sheet({ id: 'other', name: 'Other', cells: { B2: { value: 'old' }, H1: { formula: 'B2', result: 'old' } }, merges: ['B2:C2'], dataValidations: { 'B2:C2': { type: 'whole', formulae: [1, 2] } } }),
+  )
+  const same = drop(model, { source: A1B2, destination: { row: 0, col: 3 }, mode: 'move' }).next.sheets[0]
+  assert.deepEqual([...same.merges], ['D1:E1'], 'a merge that lands on the same merge is stored once')
+  assert.equal(same.cells.D1.value, 'm')
+  assert.ok(same.dataValidations!.D2 && !same.dataValidations!.A2, 'validation moves with the cells')
+
+  const { next } = drop(model, { source: A1B2, destination: { row: 1, col: 1 }, destinationSheetId: 'other', mode: 'move' })
+  const [from, to] = next.sheets
+  assert.deepEqual([...from.merges], ['D1:E1'])
+  assert.deepEqual([...to.merges], ['B2:C2'])
+  assert.equal(from.cells.A1, undefined)
+  assert.equal(to.cells.B2.value, 'm')
+  assert.equal(to.cells.B3.formula, 'B2&Main!B9', 'a moved formula keeps reading the cells it read')
+  assert.equal(from.cells.H1.formula, 'Other!B2')
+  assert.equal(to.cells.H1.formula, '#REF!')
+  assert.deepEqual(Object.keys(from.dataValidations!), ['A3'])
+  assert.deepEqual(to.dataValidations, { B3: rule })
+
+  const part = planCellBlockTransfer(model, { sheetId: 'main', source: { top: 4, bottom: 4, left: 0, right: 0 }, destination: { row: 1, col: 2 }, destinationSheetId: 'other', mode: 'move' })
+  assert.match(part.error || '', /merged cell/, 'landing on a hidden part of a merge is refused, so nothing disappears')
+}
+
 // ---- Arrays, pivots and table headers are protected -------------------------------------------
 {
   const model = book(sheet({
