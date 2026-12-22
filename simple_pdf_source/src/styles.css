@@ -3903,3 +3903,10 @@ textarea:focus-visible {
   .side-panel { width: 240px; }
   .tool-options .tool-hint { display: none; }
 }
+
+.recovery-card { flex: none; margin-bottom: 24px; padding: 12px 14px; border: 1px solid var(--border-strong); border-radius: var(--radius-lg); background: var(--card); font: 400 13px/1.4 var(--font-sans); }
+.recovery-card h2 { margin: 0 0 6px; font: 600 13px/1.4 var(--font-sans); }
+.recovery-row { display: flex; align-items: center; gap: 6px; padding: 6px 0; }
+.recovery-row > span { min-width: 0; flex: 1; display: flex; flex-direction: column; }
+.recovery-row strong { overflow: hidden; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.recovery-row small { color: var(--muted-foreground); font-size: 11px; }

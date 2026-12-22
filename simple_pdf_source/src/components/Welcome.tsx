@@ -1,6 +1,7 @@
 import { FileImage, FileText, FileType2, FolderOpen, ShieldCheck, X } from 'lucide-react'
 import type { DragEvent } from 'react'
 import type { RecentFile } from '../types'
+import type { RecoveryEntry } from '../simple-io/io-client'
 import { Button } from './ui'
 
 interface WelcomeProps {
@@ -9,12 +10,16 @@ interface WelcomeProps {
   onOpen: () => void
   onOpenRecent: (file: RecentFile) => void
   onRemoveRecent: (path: string) => void
+  /** Unsaved work an earlier run left behind. */
+  recoverable: RecoveryEntry[]
+  onRestore: (entry: RecoveryEntry) => void
+  onDiscard: (entry: RecoveryEntry) => void
   onDrop: (event: DragEvent<HTMLDivElement>) => void
   onDragEnter: (event: DragEvent<HTMLDivElement>) => void
   onDragLeave: (event: DragEvent<HTMLDivElement>) => void
 }
 
-export function Welcome({ recentFiles, isDragging, onOpen, onOpenRecent, onRemoveRecent, onDrop, onDragEnter, onDragLeave }: WelcomeProps) {
+export function Welcome({ recentFiles, isDragging, onOpen, onOpenRecent, onRemoveRecent, recoverable, onRestore, onDiscard, onDrop, onDragEnter, onDragLeave }: WelcomeProps) {
   return (
     <main
       className="welcome"
@@ -40,6 +45,21 @@ export function Welcome({ recentFiles, isDragging, onOpen, onOpenRecent, onRemov
       </section>
 
       <aside className="recent-panel">
+        {recoverable.length > 0 && (
+          <section className="recovery-card" aria-label="Unsaved work">
+            <h2>Unsaved changes from last time</h2>
+            {recoverable.map((entry) => (
+              <div key={entry.id} className="recovery-row">
+                <span>
+                  <strong>{entry.title || 'Untitled PDF'}</strong>
+                  <small>{entry.restorable === false ? 'Cannot be restored: the file changed since' : `Kept ${new Date(entry.updatedAt || entry.createdAt || Date.now()).toLocaleString()}`}</small>
+                </span>
+                <button type="button" className="ui-button ghost sm" aria-label={`Delete the unsaved changes to ${entry.title || 'this PDF'}`} onClick={() => onDiscard(entry)}>Delete</button>
+                <button type="button" className="ui-button sm" disabled={entry.restorable === false} aria-label={`Restore ${entry.title || 'this PDF'}`} onClick={() => onRestore(entry)}>Restore</button>
+              </div>
+            ))}
+          </section>
+        )}
         <div className="section-heading">
           <div>
             <h2>Recent files</h2>

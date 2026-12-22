@@ -549,7 +549,7 @@ export interface SimpleApi {
   /** null: another window already shows this file; it was brought to the front instead. */
   openPath: (filePath: string) => Promise<DocumentPayload | null>
   /** Tells the main process which file this window shows (null: none, or an unsaved copy). */
-  setCurrentDocument?: (filePath: string | null) => void
+  setCurrentDocument?: (filePath: string | null, docId?: string) => void
   openBytes: (name: string, data: ArrayBuffer) => Promise<DocumentPayload>
   /** The path of a dropped file on disk, or '' when it has none (for example a browser download). */
   getPathForFile?: (file: File) => string

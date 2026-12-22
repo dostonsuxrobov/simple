@@ -1589,6 +1589,28 @@ function textBackgroundCache() {
   return textBackgroundCacheInstance
 }
 
+/**
+ * Name the file of a window's document in the shared registry, which adds its
+ * path and state to recovery copies. A restored document is already there with
+ * the state its file had when the copy was made: that one decides whether Save
+ * must ask before it replaces the file.
+ */
+function trackForRecovery(sender, filePath, docId) {
+  try {
+    const known = guard.documentsForWindow(sender)
+    for (const doc of known) if (doc.docId !== docId) guard.forgetDocument(doc.docId)
+    if (!filePath || typeof docId !== 'string' || !docId) return
+    const doc = known.find((item) => item.docId === docId)
+    if (doc?.path && path.resolve(filePath) === doc.path) {
+      if (doc.stamp && !windowDocuments.stampFor(sender.id, filePath)) windowDocuments.noteStamp(sender.id, filePath, doc.stamp)
+      return
+    }
+    guard.registerDocument({ webContents: sender, docId, path: filePath, format: 'pdf' })
+  } catch (error) {
+    console.warn('[recovery] the document was not registered', error)
+  }
+}
+
 function registerIpc() {
   ipcMain.handle('file:open-dialog', async (event) => {
     const result = await showOpenDialogFor(event, {
@@ -1631,8 +1653,10 @@ function registerIpc() {
   // The page reports the file it shows (null on the home screen and for
   // unsaved copies), so the record stays right after Back home, a cancelled
   // password prompt or a file that replaced another in the same window.
-  ipcMain.on('file:current-document', (event, filePath) => {
-    windowDocuments.setCurrent(event.sender.id, typeof filePath === 'string' && filePath ? filePath : null)
+  ipcMain.on('file:current-document', (event, filePath, docId) => {
+    const shown = typeof filePath === 'string' && filePath ? filePath : null
+    windowDocuments.setCurrent(event.sender.id, shown)
+    trackForRecovery(event.sender, shown, docId)
   })
 
   ipcMain.handle('file:open-bytes', async (_event, input) => {
@@ -1870,6 +1894,8 @@ function registerIpc() {
     // The window now shows this file as it was just written.
     windowDocuments.noteStamp(event.sender.id, targetPath, await fs.stat(targetPath).catch(() => null))
     windowDocuments.setCurrent(event.sender.id, targetPath)
+    // The file is new, so recovery copies compare with it from now on.
+    for (const doc of guard.documentsForWindow(event.sender)) guard.bindDocument(doc.docId, { path: targetPath })
     return { path: targetPath, name: path.basename(targetPath), ...(keptSignedOriginal ? { keptSignedOriginal } : {}) }
   })
 

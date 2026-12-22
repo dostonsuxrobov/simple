@@ -71,7 +71,8 @@ import {
 import { clamp, errorMessage, isTypingTarget, withoutExtension } from './lib/utils'
 import { STAMPS, changedOverlay, commentAuthor, documentComments, isComment, pendingComments, saveCommentAuthor, unionRects } from './lib/comments'
 import { measureLabel, measureSettings, saveMeasureSettings } from './lib/measure'
-import { getSimpleIO } from './simple-io/io-client'
+import { RecoveryJournal, readRecovered, recoverableEntries } from './lib/recovery'
+import { getSimpleIO, type RecoveryEntry } from './simple-io/io-client'
 import type {
   ActiveSearchMatch,
   Bookmark,
@@ -1075,8 +1076,105 @@ export default function App() {
   useEffect(() => {
     if (reportedPathRef.current === currentPath) return
     reportedPathRef.current = currentPath
-    window.simple.setCurrentDocument?.(currentPath)
+    window.simple.setCurrentDocument?.(currentPath, journalRef.current?.docId)
   }, [currentPath])
+
+  // Unsaved work is copied while the document is idle, and offered again after
+  // a crash. The copy goes when everything is saved or the changes are given up.
+  const journalRef = useRef<RecoveryJournal | null>(null)
+  /** The bytes that equal the file on disk: only until the first save, which writes something else. */
+  const fileBytesRef = useRef<Uint8Array | null>(null)
+  const [recoverable, setRecoverable] = useState<RecoveryEntry[]>([])
+  const offeredRecoveryRef = useRef(false)
+  const recoverableDocumentRef = useRef<() => { title: string; base: Uint8Array; baseIsFile: boolean; edits: { overlays: PdfOverlay[]; formValues: Record<string, PdfFormValue>; bookmarks: Bookmark[]; bookmarksDirty: boolean; pageRotations: Record<number, number>; pageIndex: number } } | null>(() => null)
+  recoverableDocumentRef.current = () => (bytes && documentFile ? {
+    title: documentFile.name,
+    base: bytes,
+    baseIsFile: fileBytesRef.current === bytes,
+    edits: { overlays: overlaysWithPendingEdits(overlays, textEdit, objectEdit), formValues, bookmarks, bookmarksDirty, pageRotations, pageIndex },
+  } : null)
+
+  function startJournal(file: OpenDocument | null, restored?: { docId: string; revision: number }) {
+    void journalRef.current?.close()
+    const io = getSimpleIO()
+    // What a password protects is never copied to disk in the clear.
+    journalRef.current = io && file && !file.unlocked
+      ? new RecoveryJournal(io, restored?.docId || `pdf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`, () => recoverableDocumentRef.current(), restored?.revision)
+      : null
+  }
+
+  const hasPendingEdit = Boolean(textEdit?.modified || objectEdit?.modified)
+  useEffect(() => {
+    const journal = journalRef.current
+    if (!journal || !documentFile) return
+    if (dirty || hasPendingEdit) journal.changed()
+    else void journal.clear()
+    // Only what a copy contains, so scrolling or choosing a tool writes nothing.
+  }, [bytes, overlays, formValues, bookmarks, bookmarksDirty, pageRotations, textEdit, objectEdit, dirty, hasPendingEdit, documentFile])
+
+  useEffect(() => {
+    const flush = () => { void journalRef.current?.flush() }
+    window.addEventListener('blur', flush)
+    return () => window.removeEventListener('blur', flush)
+  }, [])
+
+  const refreshRecoverable = useCallback(() => {
+    const io = getSimpleIO()
+    if (!io) return
+    recoverableEntries(io).then(setRecoverable).catch(() => setRecoverable([]))
+  }, [])
+  useEffect(refreshRecoverable, [refreshRecoverable])
+
+  async function restoreRecovered(entry: RecoveryEntry) {
+    const io = getSimpleIO()
+    if (!io || !(await canReplaceCurrent())) return
+    setBusy('Restoring unsaved changes…')
+    try {
+      const payload = await io.recovery.read(entry.id)
+      const { base, edits } = await readRecovered(payload, async (filePath) => {
+        const opened = await window.simple.openPath(filePath)
+        return opened ? normalizeBytes(opened.data) : null
+      })
+      offeredRecoveryRef.current = true
+      const adopted = await io.recovery.adopt?.(entry.id)
+      if (adopted && !adopted.ok) throw new Error(adopted.message || 'Another window has this document open.')
+      const path = adopted?.path || null
+      await openPayload({ data: base, name: entry.title || 'Recovered.pdf', path, sourcePath: path, converted: false, signatureDetected: false, encrypted: false }, { docId: adopted?.docId || entry.docId || entry.id, revision: (entry.revision || 0) + 1 })
+      setOverlays(edits.overlays)
+      setFormValues(edits.formValues)
+      setPageRotations(edits.pageRotations)
+      setPageIndex(edits.pageIndex)
+      setSelectedPages(new Set([edits.pageIndex]))
+      if (edits.bookmarksDirty) {
+        setBookmarks(edits.bookmarks)
+        setBookmarksDirty(true)
+        setBookmarkKey(bookmarkStorageKey(path, entry.id))
+      }
+      showToast(path ? 'Unsaved changes restored. Save to keep them.' : 'Unsaved changes restored. Save to choose where to keep them.')
+    } catch (error) {
+      showToast(`Not restored: ${errorMessage(error)}`, undefined, undefined, { sticky: true })
+    } finally {
+      setBusy('')
+      refreshRecoverable()
+    }
+  }
+
+  async function discardRecovered(entry: RecoveryEntry) {
+    if (!window.confirm(`Delete the unsaved changes to “${entry.title || 'this PDF'}”? This cannot be undone.`)) return
+    await getSimpleIO()?.recovery.discard(entry.id)
+    refreshRecoverable()
+  }
+
+  // A file opened directly never shows the start screen: offer its own copy here.
+  useEffect(() => {
+    if (offeredRecoveryRef.current || !documentFile?.path || !recoverable.length) return
+    const entry = recoverable.find((item) => item.sourcePath === documentFile.path && item.restorable !== false)
+    if (!entry) return
+    offeredRecoveryRef.current = true
+    showToast('This file has unsaved changes from last time', 'Restore', () => { void restoreRecoveredRef.current(entry) }, { sticky: true })
+  }, [documentFile, recoverable, showToast])
+  const restoreRecoveredRef = useRef(restoreRecovered)
+  restoreRecoveredRef.current = restoreRecovered
 
   /** Leave a document that could not be shown: the window is as it was when it started. */
   function resetToHome() {
@@ -1086,6 +1184,7 @@ export default function App() {
     pendingSaveRef.current = null
     pendingExportRef.current = null
     setSaveReport(null)
+    startJournal(null)
     setDocumentFile(null)
     setBytes(null)
     setDocumentError('')
@@ -1112,7 +1211,7 @@ export default function App() {
     setTool('select')
   }
 
-  async function openPayload(payload: DocumentPayload) {
+  async function openPayload(payload: DocumentPayload, restored?: { docId: string; revision: number }) {
     let fileBytes = normalizeBytes(payload.data)
     let unlocked = false
     // Files read by the main process arrive with its whole-file answer.
@@ -1145,7 +1244,7 @@ export default function App() {
     revisionCounterRef.current = 0
     // A converted file has never been saved as a PDF; an unlocked copy has
     // no changes yet (Save still asks where to write it, path is null).
-    savedRevisionRef.current = file.converted ? -1 : 0
+    savedRevisionRef.current = file.converted || restored ? -1 : 0
     pendingSaveRef.current = null
     // A recognition still running belongs to the previous document.
     ocrRunTokenRef.current += 1
@@ -1164,6 +1263,9 @@ export default function App() {
     resetPendingEditHistory()
     setSaveReport(null)
     setBookmarksReadOnly(false)
+    startJournal(file, restored)
+    fileBytesRef.current = file.path && !file.converted && !restored ? file.bytes : null
+    reportedPathRef.current = null
     setDocumentFile(file)
     setExportDialogOpen(false)
     closePrintDialog()
@@ -1173,7 +1275,7 @@ export default function App() {
     setDocumentUpdating(false)
     setBytes(file.bytes)
     setPasswordProtected(false)
-    setDirty(file.converted)
+    setDirty(file.converted || Boolean(restored))
     setPageIndex(0)
     setActiveSearchMatch(null)
     setZoomMode('fit')
@@ -1416,6 +1518,7 @@ export default function App() {
         savedRevisionRef.current = savedRevision
         if (revisionRef.current === savedRevision) setDirty(false)
       }
+      fileBytesRef.current = null
       rememberFile(nextFile)
       const notes = output.warnings.filter((warning) => !warning.dataLoss)
       const showFile = () => window.simple.showItem(result.path)
@@ -3754,7 +3857,8 @@ export default function App() {
         // save() records the saved revision synchronously; React state may not have re-rendered yet.
         return revisionRef.current === savedRevisionRef.current
       }),
-      io.onRequest('discard', () => true),
+      io.onRequest('discard', async () => { await journalRef.current?.close(); return true }),
+      io.onRequest('recovery-flush', async () => { await journalRef.current?.flush(); return true }),
     ]
     return () => offs.forEach((off) => off())
   }, [])
@@ -3876,6 +3980,9 @@ export default function App() {
           onOpen={openFile}
           onOpenRecent={(file) => openPath(file.path)}
           onRemoveRecent={removeRecent}
+          recoverable={recoverable}
+          onRestore={(entry) => { void restoreRecovered(entry) }}
+          onDiscard={(entry) => { void discardRecovered(entry) }}
           onDrop={handleDrop}
           onDragEnter={(event) => { event.preventDefault(); dragDepth.current += 1; setIsDragging(true) }}
           onDragLeave={(event) => { event.preventDefault(); dragDepth.current -= 1; if (dragDepth.current <= 0) setIsDragging(false) }}
