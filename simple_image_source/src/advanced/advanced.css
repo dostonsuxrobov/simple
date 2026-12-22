@@ -679,9 +679,12 @@ button.ae-chip:disabled { cursor: default; opacity: .6; }
 .ae-layers .ae-rename { flex: 1 1 auto; }
 .ae-drop-line { position: absolute; z-index: 1; left: 4px; right: 4px; height: 3px; margin-top: -1.5px; border-radius: 2px; background: #111; pointer-events: none; }
 .ae-drop-line::before { content: ""; position: absolute; left: -2px; top: -3px; width: 9px; height: 9px; border: 2px solid #111; border-radius: 50%; background: #fff; }
-.ae-layers-footer button.is-drop { background: #111; color: #fff; }
+.ae-layers-footer.ae-panel-footer button.is-drop, .ae-layers-footer.ae-panel-footer button.is-drop:hover { background: #111; color: #fff; }
+/* Rows are dragged, never selected as text: a text selection made the next drag a text drag. */
+.ae-layer-list { user-select: none; -webkit-user-select: none; }
+.ae-layer-list input { user-select: text; -webkit-user-select: text; }
 /* Pictures dragged over the canvas: a black and white frame, visible on any picture. */
-.ae-drop-target { position: absolute; z-index: 3; inset: 6px; display: grid; place-items: end center; padding: 18px; border: 2px dashed #111; border-radius: 10px; outline: 2px solid rgba(255, 255, 255, .85); outline-offset: -1px; pointer-events: none; }
+.ae-drop-target { position: absolute; z-index: 3; inset: 6px; display: grid; place-items: start center; padding: 18px; border: 2px dashed #111; border-radius: 10px; outline: 2px solid rgba(255, 255, 255, .85); outline-offset: -1px; pointer-events: none; }
 .ae-drop-target > span { padding: 7px 14px; border-radius: 8px; background: #111; color: #fff; font-size: 13px; font-weight: 550; }
 .ae-layers-footer { justify-content: flex-start; }
 .ae-footer-spacer { flex: 1 1 auto; }

@@ -288,7 +288,7 @@ app.whenReady().then(async () => {
   }
 
   try {
-    await window.loadFile(path.join(projectRoot, 'dist', 'index.html'))
+    await window.loadFile(path.join(process.env.SIMPLE_IMAGE_QA_DIST || path.join(projectRoot, 'dist'), 'index.html'))
     await sleep(200)
     // The page gets keyboard focus although the window stays hidden (fields then blur like for a user).
     window.webContents.focus()

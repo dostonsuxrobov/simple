@@ -823,6 +823,7 @@ function LayersPanel({ context, suspended }: PanelProps): ReactNode {
         className="ae-layer-list"
         role="listbox"
         aria-label="Layers"
+        onDragStart={(event) => event.preventDefault()}
         aria-activedescendant={activeId ? `ae-layer-${activeId}` : undefined}
         tabIndex={0}
         onKeyDown={onListKey}

@@ -461,7 +461,8 @@ export function CanvasView({ store, compositor, view, surface, input, suspended,
         size = { width: state.width, height: state.height }
         view.documentResized()
       }
-      if (change.selection) drawRef.current()
+      // The active layer's frame, the hover outline and the ants all follow the document.
+      if (change.selection || change.structure || change.history) drawRef.current()
     })
     return () => {
       unsubscribeView()
