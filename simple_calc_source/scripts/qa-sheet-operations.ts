@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import type { SheetData, WorkbookModel } from '../src/spreadsheet-types.ts'
 import {
   applySelectionStructureCommand,
+  applySheetStructureOperation,
+  cellShiftOperation,
   createSheetCopy,
   deleteColumns,
   deleteRows,
@@ -15,6 +17,7 @@ import {
   SheetStructureError,
   shiftCells,
 } from '../src/lib/sheet-operations.ts'
+import { applyStructureStep, createStructureStep, estimateBytes } from '../src/lib/structure-history.ts'
 import { hiddenRowsWithoutFilter } from '../src/lib/filter.ts'
 import { removeSheetFromFormula, renameSheetInFormula } from '../src/lib/formula-editing.ts'
 
@@ -527,6 +530,37 @@ function filteredFixture(extra: Partial<SheetData> = {}): WorkbookModel {
   assert.deepEqual(insertRows(rows, 'main', 0, 2).sheets[0].pageSetup!.printAreaWhole, { 'A4:H5': '$4:$5' })
   const plain = insertRows(workbook(sheet({ pageSetup: { printArea: 'A1:B5' } })), 'main', 0, 1).sheets[0].pageSetup!
   assert.equal(plain.printAreaWhole, undefined)
+}
+
+// Undo keeps the operation and the cells it changed, not copies of the workbook.
+{
+  const freeze = <T>(value: T): T => {
+    if (value && typeof value === 'object' && !Object.isFrozen(value)) { Object.freeze(value); Object.values(value).forEach(freeze) }
+    return value
+  }
+  const cells: SheetData['cells'] = { A1: { value: 'Header' }, B2: { value: 2 }, C2: { formula: 'SUM(B1:B9)', result: 2 }, D7: { formula: 'B2*2', result: 4 }, E9: { value: 'last' } }
+  for (let row = 20; row < 2_020; row += 1) cells[`A${row}`] = { value: `row ${row}` }
+  const model = freeze(workbook(
+    sheet({ rowCount: 3_000, cells, merges: ['D5:E6'], rowHeights: { '2': 30, '8': 12 }, hiddenRows: [9], tables: undefined }),
+    sheet({ id: 'other', name: 'Other', cells: { A1: { formula: 'Main!B2+Main!E9', result: 2 }, A2: { value: 5 } } }),
+  ))
+  const spanned = { top: 1, bottom: 2, left: 1, right: 1 }
+  const operations = [
+    { axis: 'row', kind: 'insert', index: 0, count: 3 }, { axis: 'row', kind: 'insert', index: 4, count: 1 }, { axis: 'row', kind: 'delete', index: 1, count: 1 }, { axis: 'row', kind: 'delete', index: 0, count: 9 },
+    { axis: 'column', kind: 'insert', index: 1, count: 2 }, { axis: 'column', kind: 'delete', index: 1, count: 1 }, { axis: 'column', kind: 'delete', index: 0, count: 6 },
+    ...(['down', 'right', 'up', 'left'] as const).map((direction) => cellShiftOperation(spanned, direction)),
+  ] as Array<Parameters<typeof applySheetStructureOperation>[2]>
+  for (const operation of operations) {
+    const label = JSON.stringify(operation)
+    const after = applySheetStructureOperation(model, 'main', operation)
+    const { workbook: next, step } = createStructureStep(model, after, 'main', operation)
+    assert.deepEqual(next, after, label)
+    const undone = applyStructureStep(freeze(next), step, false)
+    assert.deepEqual(undone, model, `undo ${label}`)
+    assert.equal(undone.sheets[0].cells.A19 ?? undone.sheets[0].cells.A20, model.sheets[0].cells.A20, 'cells that only moved are the same objects')
+    assert.deepEqual(applyStructureStep(undone, step, true), next, `redo ${label}`)
+    if (operation.kind === 'insert') assert.ok(estimateBytes(step) < 20_000, `${label} holds ${estimateBytes(step)} bytes`)
+  }
 }
 
 process.stdout.write('Sheet operations QA passed: pure row/column edits and cell shifts preserve formulas, ranges, dimensions, panes, filters, and sheet metadata; sheet copies, renames and deletions keep references, tables and names consistent.\n')

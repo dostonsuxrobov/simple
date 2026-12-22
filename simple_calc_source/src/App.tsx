@@ -193,7 +193,9 @@ import type { ChangeHint } from './lib/calc-engine'
 import { accountingDisplayParts, formatColor, formatScalar, isAccountingNumberFormat } from './lib/number-format'
 import { registerRecoverySave } from './lib/recovery'
 import { getSimpleIO } from './simple-io/io-client'
-import { applySelectionStructureCommand, createSheetCopy, insertSheetCopy, planCellBlockTransfer, removeSheetScopedNames, rewriteWorkbookFormulaText, shiftCells, transferCellBlock } from './lib/sheet-operations'
+import { applyStructureStep, createStructureStep, estimateBytes } from './lib/structure-history'
+import type { StructureStep } from './lib/structure-history'
+import { applySelectionStructureCommand, cellShiftOperation, createSheetCopy, insertSheetCopy, planCellBlockTransfer, removeSheetScopedNames, rewriteWorkbookFormulaText, shiftCells, transferCellBlock } from './lib/sheet-operations'
 import type { SelectionStructureCommand } from './lib/sheet-operations'
 import type {
   CellBorder,
@@ -227,6 +229,8 @@ const IMPORTED_COL_WIDTH = 64
 const HEADER_HEIGHT = 27
 const HEADER_WIDTH = 46
 const MAX_HISTORY = 200
+/** Undo steps together hold at most about this much; the newest step is always kept. */
+const MAX_HISTORY_BYTES = 128 * 1024 * 1024
 const MIN_COLUMN_PIXELS = 20
 const MAX_COLUMN_PIXELS = 1_000
 const MIN_ROW_PIXELS = 12
@@ -345,6 +349,10 @@ interface InternalClipboard {
 interface HistoryEntry {
   patches: Patch[]
   inversePatches: Patch[]
+  /** Inserted or deleted rows, columns or cells, instead of patches. */
+  structure?: StructureStep
+  /** Estimated memory, see MAX_HISTORY_BYTES. */
+  bytes?: number
   /** Active sheet and selection before the change: Undo returns there, as Excel and Sheets do. */
   sheetId?: string
   selectionBefore?: Selection
@@ -4555,9 +4563,13 @@ export default function App() {
 
   /** Record an undo step (and forget the redo stack), keeping the save point reachable. */
   const pushHistory = useCallback((entry: HistoryEntry) => {
+    entry.bytes = estimateBytes(entry.structure || [entry.patches, entry.inversePatches], MAX_HISTORY_BYTES)
     historyRef.current.push(entry)
-    if (historyRef.current.length > MAX_HISTORY) {
+    let total = 0
+    for (const item of historyRef.current) total += item.bytes || 0
+    while (historyRef.current.length > 1 && (historyRef.current.length > MAX_HISTORY || total > MAX_HISTORY_BYTES)) {
       const dropped = historyRef.current.shift()
+      total -= dropped?.bytes || 0
       // The saved state came before the dropped step, so undo can no longer return to it; or
       // it came right after it, which is now the bottom of the stack.
       if (savedEntryRef.current === null) savedEntryRef.current = UNREACHABLE_SAVE_POINT
@@ -4637,7 +4649,16 @@ export default function App() {
   }, [mutateWorkbook])
 
   /** Apply a history step's patches and bring its sheet to the front. */
-  const applyHistoryPatches = useCallback((current: WorkbookModel, patches: Patch[], sheetId: string | undefined) => {
+  const applyHistoryStep = useCallback((current: WorkbookModel, entry: HistoryEntry, forward: boolean) => {
+    const sheetId = forward ? entry.sheetIdAfter : entry.sheetId
+    if (entry.structure) {
+      const restored = applyStructureStep(current, entry.structure, forward)
+      if (sheetId && restored.sheets.some((sheet) => sheet.id === sheetId)) restored.activeSheetId = sheetId
+      workbookRef.current = restored
+      setWorkbook(restored)
+      return
+    }
+    const patches = forward ? entry.patches : entry.inversePatches
     let next = applyPatches(current, patches)
     let applied = patches
     if (sheetId && next.activeSheetId !== sheetId && next.sheets.some((sheet) => sheet.id === sheetId)) {
@@ -4658,24 +4679,24 @@ export default function App() {
     entry.sheetIdAfter = current.activeSheetId
     entry.selectionAfter = selectionRef.current
     futureRef.current.push(entry)
-    applyHistoryPatches(current, entry.inversePatches, entry.sheetId)
+    applyHistoryStep(current, entry, false)
     syncDirtyWithHistory()
     setEditing(null)
     restoreHistoryView(entry.selectionBefore)
     setHistoryTick((value) => value + 1)
-  }, [applyHistoryPatches, restoreHistoryView, syncDirtyWithHistory])
+  }, [applyHistoryStep, restoreHistoryView, syncDirtyWithHistory])
 
   const redo = useCallback(() => {
     const current = workbookRef.current
     const entry = futureRef.current.pop()
     if (!current || !entry) return
     historyRef.current.push(entry)
-    applyHistoryPatches(current, entry.patches, entry.sheetIdAfter)
+    applyHistoryStep(current, entry, true)
     syncDirtyWithHistory()
     setEditing(null)
     restoreHistoryView(entry.selectionAfter)
     setHistoryTick((value) => value + 1)
-  }, [applyHistoryPatches, restoreHistoryView, syncDirtyWithHistory])
+  }, [applyHistoryStep, restoreHistoryView, syncDirtyWithHistory])
 
   /** True when the history is at the last saved state (read from refs, so it is current right after a save). */
   const isAtSavePoint = useCallback(() => {
@@ -5926,8 +5947,8 @@ export default function App() {
       const operand = selection.range ? { anchor: { row: span.bottom, col: span.right }, focus: { row: span.top, col: span.left } } : selection
       const result = applySelectionStructureCommand(current, current.activeSheetId, operand, command)
       const withCharts = transformWorkbookChartsForStructure(result.workbook, current.activeSheetId, result.operation)
-      const [next, patches, inversePatches] = produceWithPatches(current, (draft) => { Object.assign(draft, withCharts) })
-      pushHistory({ patches, inversePatches, sheetId: current.activeSheetId, selectionBefore: selection })
+      const { workbook: next, step } = createStructureStep(current, withCharts, current.activeSheetId, result.operation)
+      pushHistory({ patches: [], inversePatches: [], structure: step, sheetId: current.activeSheetId, selectionBefore: selection })
       workbookRef.current = next
       setWorkbook(next)
       setSelection(result.selection)
@@ -5950,8 +5971,8 @@ export default function App() {
     const bounds = selectionBounds(selection)
     try {
       const result = shiftCells(current, current.activeSheetId, bounds, direction)
-      const [next, patches, inversePatches] = produceWithPatches(current, (draft) => { Object.assign(draft, result) })
-      pushHistory({ patches, inversePatches, sheetId: current.activeSheetId, selectionBefore: selection })
+      const { workbook: next, step } = createStructureStep(current, result, current.activeSheetId, cellShiftOperation(bounds, direction))
+      pushHistory({ patches: [], inversePatches: [], structure: step, sheetId: current.activeSheetId, selectionBefore: selection })
       workbookRef.current = next
       setWorkbook(next)
       setEditing(null)

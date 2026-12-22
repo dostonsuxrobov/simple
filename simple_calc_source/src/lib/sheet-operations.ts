@@ -122,6 +122,25 @@ function clone<T>(value: T): T {
   return structuredClone(value) as T
 }
 
+function clonePlain<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(clonePlain) as T
+  if (!value || typeof value !== 'object') return value
+  const prototype = Object.getPrototypeOf(value)
+  if (prototype !== Object.prototype && prototype !== null) return clone(value)
+  const copy: Record<string, unknown> = {}
+  for (const key of Object.keys(value)) copy[key] = clonePlain((value as Record<string, unknown>)[key])
+  return copy as T
+}
+
+/**
+ * A copy whose cells are still the original objects (as are pictures' data and other text), so
+ * two versions of a large workbook share nearly all of their memory. Cells are replaced, never
+ * changed in place.
+ */
+function cloneSharingCells(workbook: WorkbookModel): WorkbookModel {
+  return { ...clonePlain({ ...workbook, sheets: [] }), sheets: workbook.sheets.map((sheet) => ({ ...clonePlain({ ...sheet, cells: {} }), cells: { ...sheet.cells } })) }
+}
+
 function maxForAxis(axis: SheetAxis): number {
   return axis === 'row' ? MAX_SHEET_ROWS : MAX_SHEET_COLUMNS
 }
@@ -625,38 +644,45 @@ function preflightOverflow(sheet: SheetData, operation: SheetStructureOperation)
   }
 }
 
+/** Where a cell goes (its address), or null when it is deleted. */
+export function relocatedCellAddress(address: string, operation: SheetStructureOperation): string | null {
+  const coordinate = coordinateFromAddress(address)
+  if (!coordinate) return address
+  const across = operation.axis === 'row' ? coordinate.col + 1 : coordinate.row + 1
+  if (outsideSpan(operation, across, across)) return address
+  const position = operation.axis === 'row' ? coordinate.row + 1 : coordinate.col + 1
+  const transformed = transformPosition(position, operation)
+  if (transformed === null) return null
+  if (transformed === position) return address
+  return addressFromCoordinate(operation.axis === 'row' ? { ...coordinate, row: transformed - 1 } : { ...coordinate, col: transformed - 1 })
+}
+
 function transformCells(sheet: SheetData, operation: SheetStructureOperation): void {
   const cells: Record<string, CellData> = {}
   for (const [address, sourceCell] of Object.entries(sheet.cells)) {
-    const coordinate = coordinateFromAddress(address)
-    if (!coordinate) {
-      cells[address] = sourceCell
-      continue
-    }
-    const across = operation.axis === 'row' ? coordinate.col + 1 : coordinate.row + 1
-    if (outsideSpan(operation, across, across)) {
-      cells[address] = sourceCell
-      continue
-    }
-    const position = operation.axis === 'row' ? coordinate.row + 1 : coordinate.col + 1
-    const transformed = transformPosition(position, operation)
-    if (transformed === null) continue
-    const destination = operation.axis === 'row'
-      ? { ...coordinate, row: transformed - 1 }
-      : { ...coordinate, col: transformed - 1 }
-    const cell = sourceCell
-    if (cell.formulaRange) {
+    const destination = relocatedCellAddress(address, operation)
+    if (destination === null) continue
+    const moves = destination !== address
+    const shared = (sourceCell as CellData & { sharedFormulaMaster?: string }).sharedFormulaMaster
+    let cell = sourceCell
+    if (cell.formulaRange && (moves || !operation.span)) {
       const formulaRange = transformLocalRangeText(cell.formulaRange, operation)
-      if (formulaRange) cell.formulaRange = formulaRange
-      else delete cell.formulaRange
+      if (formulaRange !== cell.formulaRange) {
+        cell = { ...cell }
+        if (formulaRange) cell.formulaRange = formulaRange
+        else delete cell.formulaRange
+      }
     }
-    const extended = cell as CellData & { sharedFormulaMaster?: string }
-    if (extended.sharedFormulaMaster) {
-      const master = transformCellToken(extended.sharedFormulaMaster, operation)
-      if (master) extended.sharedFormulaMaster = master
-      else delete extended.sharedFormulaMaster
+    if (shared && (moves || !operation.span)) {
+      const master = transformCellToken(shared, operation)
+      if (master !== shared) {
+        const extended = { ...cell } as CellData & { sharedFormulaMaster?: string }
+        if (master) extended.sharedFormulaMaster = master
+        else delete extended.sharedFormulaMaster
+        cell = extended
+      }
     }
-    cells[addressFromCoordinate(destination)] = cell
+    cells[destination] = cell
   }
   sheet.cells = cells
 }
@@ -1118,12 +1144,17 @@ function transformDefinedNames(workbook: WorkbookModel, targetSheet: SheetData, 
 
 function rewriteWorkbookFormulas(workbook: WorkbookModel, targetSheet: SheetData, operation: SheetStructureOperation): void {
   for (const sheet of workbook.sheets) {
-    for (const cell of Object.values(sheet.cells)) {
+    for (const address in sheet.cells) {
+      const cell = sheet.cells[address]
       if (!cell.formula) continue
-      cell.formula = rewriteFormulaForSheetStructure(cell.formula, sheet.id, targetSheet, operation)
-      delete cell.result
-      delete cell.resultType
-      delete cell.display
+      const formula = rewriteFormulaForSheetStructure(cell.formula, sheet.id, targetSheet, operation)
+      // The same formula keeps its cell; the engine calculates its value again either way.
+      if (formula === cell.formula) continue
+      const next = { ...cell, formula }
+      delete next.result
+      delete next.resultType
+      delete next.display
+      sheet.cells[address] = next
     }
   }
   transformDefinedNames(workbook, targetSheet, operation)
@@ -1185,7 +1216,7 @@ export function applySheetStructureOperation(
   preflightArrayRanges(sourceSheet, operation)
   preflightOverflow(sourceSheet, operation)
 
-  const next = clone(workbook)
+  const next = cloneSharingCells(workbook)
   const targetSheet = next.sheets.find((sheet) => sheet.id === sheetId)!
   transformSheetStructure(targetSheet, operation)
   rewriteWorkbookFormulas(next, targetSheet, operation)
@@ -1222,15 +1253,18 @@ function transformDelimitedExtent(metadata: NonNullable<WorkbookModel['metadata'
  * or delete the block and shift the following cells up/left. References move with the cells.
  */
 export function shiftCells(workbook: WorkbookModel, sheetId: string, bounds: Bounds, direction: CellShiftDirection): WorkbookModel {
+  return applySheetStructureOperation(workbook, sheetId, cellShiftOperation(bounds, direction))
+}
+
+export function cellShiftOperation(bounds: Bounds, direction: CellShiftDirection): SheetStructureOperation {
   const vertical = direction === 'down' || direction === 'up'
-  const operation: SheetStructureOperation = {
+  return {
     axis: vertical ? 'row' : 'column',
     kind: direction === 'down' || direction === 'right' ? 'insert' : 'delete',
     index: vertical ? bounds.top : bounds.left,
     count: vertical ? bounds.bottom - bounds.top + 1 : bounds.right - bounds.left + 1,
     span: vertical ? { start: bounds.left, end: bounds.right } : { start: bounds.top, end: bounds.bottom },
   }
-  return applySheetStructureOperation(workbook, sheetId, operation)
 }
 
 export function insertRows(workbook: WorkbookModel, sheetId: string, index: number, count = 1): WorkbookModel {
