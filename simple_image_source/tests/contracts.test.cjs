@@ -79,13 +79,18 @@ test('the blend mode menu lists all 27 Photoshop modes once, in menu order', () 
 test('the tool registry seed covers every tool id with an inert controller', () => {
   const { TOOL_FACTORIES, TOOL_GROUPS, TOOL_META } = load('advanced/tools/index.ts')
   const ids = Object.keys(TOOL_META).sort()
-  assert.equal(ids.length, 18)
+  assert.equal(ids.length, 24)
   assert.deepEqual(Object.keys(TOOL_FACTORIES).sort(), ids)
   const grouped = TOOL_GROUPS.flat()
   assert.deepEqual([...grouped].sort(), ids, 'every tool appears in exactly one toolbar group')
   assert.equal(new Set(grouped).size, grouped.length)
+  // A key belongs to one toolbar button; a button may hold two (Healing J and Clone S, Hand H and Zoom Z).
+  const owner = new Map()
   for (const group of TOOL_GROUPS) {
-    assert.equal(new Set(group.map((id) => TOOL_META[id].key)).size, 1, `${group.join('/')} share one shortcut key`)
+    for (const { key } of group.map((id) => TOOL_META[id])) {
+      assert.ok(!owner.has(key) || owner.get(key) === group, `${key} is used by one group only`)
+      owner.set(key, group)
+    }
   }
   for (const id of ids) {
     assert.match(TOOL_META[id].key, /^[A-Z]$/)
