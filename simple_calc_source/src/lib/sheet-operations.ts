@@ -4,6 +4,7 @@ import type {
   PivotTableModel,
   SheetData,
   SheetFilterState,
+  SparklineGroup,
   WorkbookModel,
 } from '../spreadsheet-types'
 import {
@@ -19,6 +20,8 @@ import { relocateMovedFormula } from './clipboard'
 import { moveReferencesInFormula, renameSheetInFormula, tokenizeFormulaText } from './formula-editing'
 import type { ReferenceMove } from './formula-editing'
 import { renameTablesInCopiedSheet, tableRegions, transformTablesForStructure } from './tables'
+import { attachMovedRules, detachMovedRules, normalizeConditionalFormattings } from './conditional-format'
+import type { ConditionalFormattingBlock } from './conditional-format'
 import { shiftValidation, validationAnchor, withValidation } from './validation'
 import type { DataValidationModel } from './validation'
 
@@ -1943,6 +1946,32 @@ function followMovedBlock(workbook: WorkbookModel, move: Omit<ReferenceMove, 'fo
   }
 }
 
+/** Sparklines of a moved block land with its cells; on another sheet in a group of the same look. */
+function moveSparklines(sheet: SheetData, landing: SheetData, source: Bounds, target: Bounds): void {
+  const inside = (cell: string, block: Bounds) => {
+    const coord = cellKeyCoord(cell.replace(/\$/g, '').toUpperCase())
+    return coord && withinBlock(block, coord.row, coord.col) ? coord : null
+  }
+  const groups = sheet.sparklineGroups || []
+  if (![...groups, ...(landing.sparklineGroups || [])].some((group) => group.sparklines.some((item) => inside(item.cell, source) || inside(item.cell, target)))) return
+  const moved = groups.map((group) => group.sparklines.flatMap((item) => {
+    const coord = inside(item.cell, source)
+    return coord ? [{ ...item, cell: blockCellKey(coord.row + target.top - source.top, coord.col + target.left - source.left) }] : []
+  }))
+  const without = (group: SparklineGroup, block: Bounds) => ({ ...group, sparklines: group.sparklines.filter((item) => !inside(item.cell, block)) })
+  const filled = (list: SparklineGroup[]) => list.filter((group) => group.sparklines.length)
+  const left = groups.map((group) => without(group, source))
+  if (landing === sheet) {
+    sheet.sparklineGroups = filled(left.map((group, index) => ({ ...group, sparklines: [...without(group, target).sparklines, ...moved[index]] })))
+    return
+  }
+  sheet.sparklineGroups = filled(left)
+  landing.sparklineGroups = filled([
+    ...(landing.sparklineGroups || []).map((group) => without(group, target)),
+    ...groups.map((group, index) => ({ ...group, sparklines: moved[index] })),
+  ])
+}
+
 /**
  * Drop a dragged block (on a draft, inside mutateWorkbook, so it is one undo step). A move works
  * like cut + paste: the cells, merges and validation travel, every formula that pointed into the
@@ -2039,8 +2068,9 @@ export function transferCellBlock(workbook: WorkbookModel, transfer: CellBlockTr
 
   // Validation travels (or is copied) the way the cells do.
   const hasRules = (rules: Record<string, unknown> | undefined) => Boolean(rules && Object.keys(rules).length)
+  const placement = { sourceSheet: sheet.name, destinationSheet: landing.name, rect: source, rowDelta, colDelta }
+  let landValidation: (() => void) | undefined
   if (hasRules(sheet.dataValidations) || hasRules(landing.dataValidations)) {
-    const placement = { sourceSheet: sheet.name, destinationSheet: landing.name, rect: source, rowDelta, colDelta }
     const pieces = validationPieces(sheet.dataValidations, source).map(({ bounds, rule }) => ({
       bounds,
       rule: mode === 'copy' ? shiftValidation(rule, rowDelta, colDelta) : withRuleFormulas(rule, (formula) => (
@@ -2048,11 +2078,30 @@ export function transferCellBlock(workbook: WorkbookModel, transfer: CellBlockTr
       )),
     }))
     if (mode === 'move' && hasRules(sheet.dataValidations)) sheet.dataValidations = withValidation(sheet.dataValidations, source, null)
-    let validations = withValidation(landing.dataValidations, target, null)
-    for (const piece of pieces) validations = withValidation(validations, shiftBlock(piece.bounds, rowDelta, colDelta), piece.rule)
-    landing.dataValidations = validations
+    landing.dataValidations = withValidation(landing.dataValidations, target, null)
+    landValidation = () => {
+      for (const piece of pieces) landing.dataValidations = withValidation(landing.dataValidations, shiftBlock(piece.bounds, rowDelta, colDelta), piece.rule)
+    }
   }
-  if (mode === 'move') followMovedBlock(workbook, { sourceSheet: sheet.name, destinationSheet: landing.name, rect: source, rowDelta, colDelta })
+  if (mode === 'move') {
+    // Conditional formats travel too. The rules that stay follow the block first; those that
+    // travel are restated once, on landing.
+    const taken = detachMovedRules(sheet.conditionalFormattings, source, crossSheet ? null : target)
+    if (taken) sheet.conditionalFormattings = taken.kept
+    const replaced = crossSheet ? detachMovedRules(landing.conditionalFormattings, null, target) : null
+    if (replaced) landing.conditionalFormattings = replaced.kept
+    followMovedBlock(workbook, placement)
+    const attach = { rowDelta, colDelta, sameSheet: !crossSheet, rewrite: (formula: string) => (
+      crossSheet ? relocateMovedFormula(formula, placement) : moveReferencesInFormula(formula, { ...placement, formulaSheet: sheet.name })
+    ) }
+    if (taken) sheet.conditionalFormattings = attachMovedRules(sheet.conditionalFormattings as ConditionalFormattingBlock[], crossSheet ? [] : taken.detached, attach)
+    if (crossSheet && (replaced || taken?.detached.length)) {
+      landing.conditionalFormattings = attachMovedRules(normalizeConditionalFormattings(landing.conditionalFormattings), taken?.detached || [], attach)
+    }
+    // Sparklines sit in cells: they travel, and those landed on give way.
+    moveSparklines(sheet, landing, source, target)
+  }
+  landValidation?.()
 
   landing.rowCount = Math.max(landing.rowCount, target.bottom + 1)
   landing.colCount = Math.max(landing.colCount, target.right + 1)

@@ -191,6 +191,38 @@ const A1B2 = { top: 0, bottom: 1, left: 0, right: 1 }
   assert.match(edge.error || '', /outside the sheet/)
 }
 
+// ---- Conditional formats and sparklines travel with a move -------------------------------------
+{
+  const scale = { type: 'colorScale', priority: 2, cfvo: [{ type: 'min' }, { type: 'max' }], color: [{ argb: 'FFFFFFFF' }, { argb: 'FF000000' }] }
+  const model = book(
+    sheet({
+      cells: { A1: { value: 1 }, A2: { value: 2 } },
+      conditionalFormattings: [
+        { ref: 'A1:A5', rules: [{ type: 'expression', priority: 1, formulae: ['A1>$A$2'] }] },
+        { ref: 'A1:A5', rules: [scale] },
+        { ref: 'D1:D4', rules: [{ type: 'cellIs', operator: 'greaterThan', priority: 3, formulae: ['5'] }] },
+      ],
+      sparklineGroups: [{ type: 'line', colors: {}, sparklines: [{ source: 'Main!F1:H1', cell: 'A1' }, { source: 'Main!F2:H2', cell: 'A3' }, { source: 'Main!F3:H3', cell: 'D2' }] }],
+    }),
+    sheet({ id: 'other', name: 'Other', conditionalFormattings: [{ ref: 'B1:B9', rules: [{ type: 'duplicateValues', priority: 1 }] }] }),
+  )
+  const block = { top: 0, bottom: 1, left: 0, right: 0 }
+  const refs = (item: SheetData) => (item.conditionalFormattings as Array<{ ref: string; rules: Array<{ type: string; formulae?: string[] }> }>).map(({ ref, rules }) => [ref, rules[0].type, rules[0].formulae?.[0]])
+  const same = drop(model, { source: block, destination: { row: 0, col: 3 }, mode: 'move' }).next.sheets[0]
+  assert.deepEqual(refs(same), [['A3:A5 D1:D2', 'expression', 'A3>$D$2'], ['A3:A5 D1:D2', 'colorScale', undefined], ['D3:D4', 'cellIs', '5']], 'the rules follow, a colour scale still compares all its cells, and the landing area loses its own')
+  assert.deepEqual(same.sparklineGroups![0].sparklines.map((item) => item.cell), ['A3', 'D1'])
+
+  const down = drop(model, { source: block, destination: { row: 1, col: 0 }, mode: 'move' }).next.sheets[0]
+  assert.deepEqual(refs(down)[0], ['A4:A5 A2:A3', 'expression', 'A4>$A$3'], 'an overlapping move restates a fixed reference once')
+
+  const across = drop(model, { source: block, destination: { row: 1, col: 1 }, destinationSheetId: 'other', mode: 'move' }).next
+  assert.deepEqual(refs(across.sheets[0]).map(([ref]) => ref), ['A3:A5', 'A3:A5', 'D1:D4'])
+  assert.deepEqual(refs(across.sheets[1]).map(([ref, type]) => [ref, type]), [['B1 B4:B9', 'duplicateValues'], ['B2:B3', 'expression'], ['B2:B3', 'colorScale']])
+  assert.equal(refs(across.sheets[1])[1][2], 'B2>$B$3')
+  assert.deepEqual(across.sheets[1].sparklineGroups![0].sparklines, [{ source: 'Main!F1:H1', cell: 'B2' }])
+  assert.deepEqual(across.sheets[0].sparklineGroups![0].sparklines.map((item) => item.cell), ['A3', 'D2'])
+}
+
 // ---- Validation travels with a move and is copied with a copy ---------------------------------
 {
   const rule = { type: 'list', allowBlank: true, formulae: ['"Yes,No"'] }

@@ -2223,6 +2223,70 @@ export function clearRulesInRange(conditionalFormattings: unknown, bounds: CellB
   return reprioritize(result, orderedRules(result))
 }
 
+/** What {@link detachMovedRules} took off, for {@link attachMovedRules}. */
+export interface DetachedRules {
+  /** Position of the block it came from in the detached list. */
+  index: number
+  ranges: CellBounds[]
+  rules: ConditionalRule[]
+}
+
+/**
+ * First half of moving cells with their rules (cut + paste): takes the rules of `source` off and
+ * clears `cleared` (the landing area, when it is on this sheet). `kept` stays aligned with
+ * `detached`: a block that keeps no cells stays in it as an empty one. Null when no rule is
+ * involved.
+ */
+export function detachMovedRules(conditionalFormattings: unknown, source: CellBounds | null, cleared: CellBounds | null): { kept: ConditionalFormattingBlock[]; detached: DetachedRules[] } | null {
+  const cuts = [source, cleared].filter((bounds): bounds is CellBounds => bounds !== null)
+  if (!listRulesForRange(conditionalFormattings).some((entry) => rangesIntersect(parseRangeList(entry.ref), cuts))) return null
+  const detached: DetachedRules[] = []
+  const kept = normalizeConditionalFormattings(conditionalFormattings).map((block, index) => {
+    const original = parseRangeList(block.ref)
+    if (!original.length) return block
+    const restate = (ranges: CellBounds[]) => block.rules.map((rule) => reanchorRule(rule, { row: original[0].top, col: original[0].left }, { row: ranges[0].top, col: ranges[0].left }, formatRangeList(ranges)))
+    const inside = source ? original.flatMap((range) => intersect(range, source) || []) : []
+    if (inside.length) detached.push({ index, ranges: inside, rules: restate(inside) })
+    const remaining = cuts.reduce((ranges, cut) => ranges.flatMap((range) => subtractBounds(range, cut)), original)
+    return remaining.length ? { ...block, ref: formatRangeList(remaining), rules: restate(remaining) } : { ...block, ref: '', rules: [] }
+  })
+  return { kept, detached }
+}
+
+/**
+ * Second half: puts the detached rules on the landing area, their formulas passed through
+ * `rewrite`. On the same sheet a rule that still says the same for all its cells stays one rule,
+ * so a colour scale or a top 10 keeps comparing all of them.
+ */
+export function attachMovedRules(kept: ConditionalFormattingBlock[], detached: readonly DetachedRules[], move: { rowDelta: number; colDelta: number; sameSheet: boolean; rewrite: (formula: string) => string }): ConditionalFormattingBlock[] {
+  const result = kept.map((block) => [block])
+  const landed: ConditionalFormattingBlock[] = []
+  for (const { index, ranges, rules } of detached) {
+    const target = ranges.map((range) => ({ top: range.top + move.rowDelta, bottom: range.bottom + move.rowDelta, left: range.left + move.colDelta, right: range.right + move.colDelta }))
+    const ref = formatRangeList(target)
+    const start = { row: target[0].top, col: target[0].left }
+    const moved = rules.map((rule) => {
+      const next = Array.isArray(rule.formulae) ? { ...rule, formulae: rule.formulae.map((formula) => (typeof formula === 'string' ? move.rewrite(formula) : formula)) } : rule
+      return reanchorRule(next, start, start, ref)
+    })
+    const stayed = move.sameSheet ? result[index][0] : undefined
+    const first = stayed?.ref ? parseRangeList(stayed.ref)[0] : undefined
+    if (stayed && first) {
+      const joined = `${stayed.ref} ${ref}`
+      const restated = moved.map((rule) => reanchorRule(rule, start, { row: first.top, col: first.left }, joined))
+      if (restated.every((rule, position) => JSON.stringify(rule.formulae) === JSON.stringify(stayed.rules[position]?.formulae))) {
+        stayed.ref = joined
+        continue
+      }
+    }
+    const block = { ref, rules: moved.map((rule) => cloneValue(rule)) }
+    if (move.sameSheet) result[index].push(block)
+    else landed.push(block)
+  }
+  const blocks = [...result.flat(), ...landed].filter((block) => block.rules.length > 0)
+  return reprioritize(blocks, orderedRules(blocks))
+}
+
 /** Number of cells covered by an sqref (for UI hints). */
 export function rangeListCellCount(ref: string): number {
   return parseRangeList(ref).reduce((total, range) => total + boundsArea(range), 0)
