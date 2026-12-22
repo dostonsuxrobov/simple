@@ -53,7 +53,8 @@ function timeFraction(hours: number, minutes: number, seconds: number, meridiem?
 
 interface ParsedDate { serial: number; numFmt: string }
 
-function parseDate(text: string, now = new Date()): ParsedDate | null {
+function parseDate(text: string, now: Date, dayFirst: boolean): ParsedDate | null {
+  const slashDate = (year: number, first: number, second: number) => (dayFirst ? serial(year, second, first) : serial(year, first, second))
   const currentYear = now.getFullYear()
   let match = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(text) || /^(\d{4})\/(\d{1,2})\/(\d{1,2})$/.exec(text)
   if (match) {
@@ -62,12 +63,12 @@ function parseDate(text: string, now = new Date()): ParsedDate | null {
   }
   match = /^(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})$/.exec(text) || /^(\d{1,2})-(\d{1,2})-(\d{2}|\d{4})$/.exec(text)
   if (match) {
-    const value = serial(Number(match[3]), Number(match[1]), Number(match[2]))
-    return value === null ? null : { serial: value, numFmt: 'm/d/yyyy' }
+    const value = slashDate(Number(match[3]), Number(match[1]), Number(match[2]))
+    return value === null ? null : { serial: value, numFmt: dayFirst ? 'd/m/yyyy' : 'm/d/yyyy' }
   }
   match = /^(\d{1,2})\/(\d{1,2})$/.exec(text)
   if (match) {
-    const value = serial(currentYear, Number(match[1]), Number(match[2]))
+    const value = slashDate(currentYear, Number(match[1]), Number(match[2]))
     return value === null ? null : { serial: value, numFmt: 'd-mmm' }
   }
   match = /^(\d{1,2})[-\s]([A-Za-z]{3,9}\.?)[-\s,]*(\d{2}|\d{4})?$/.exec(text)
@@ -103,8 +104,11 @@ function parseTime(text: string): { fraction: number; numFmt: string } | null {
   return { fraction, numFmt }
 }
 
-/** Interpret typed text the way Excel does. Returns null for plain text. */
-export function parseCellInput(raw: string, now = new Date()): ParsedInput | null {
+/**
+ * Interpret typed text the way Excel does. Returns null for plain text. `dayFirst` reads 1/5/2024
+ * as 1 May: the order of a cell already formatted dd/mm/yyyy.
+ */
+export function parseCellInput(raw: string, now = new Date(), { dayFirst = false }: { dayFirst?: boolean } = {}): ParsedInput | null {
   const text = raw.trim()
   if (!text) return null
   const upper = text.toUpperCase()
@@ -159,11 +163,11 @@ export function parseCellInput(raw: string, now = new Date()): ParsedInput | nul
   // Date and time: 1/15/2024 10:30, 2024-01-15 14:05:00, Jan 5, 2024 9:00 PM
   match = /^(.+?)[\sT]+(\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*[AaPp]\.?[Mm]?\.?)?)$/.exec(text)
   if (match) {
-    const date = parseDate(match[1].trim(), now)
+    const date = parseDate(match[1].trim(), now, dayFirst)
     const time = parseTime(match[2].trim())
     if (date && time) return { value: date.serial + time.fraction, numFmt: 'm/d/yyyy h:mm', type: 'date' }
   }
-  const date = parseDate(text, now)
+  const date = parseDate(text, now, dayFirst)
   if (date) return { value: date.serial, numFmt: date.numFmt, type: 'date' }
   const time = parseTime(text)
   if (time) return { value: time.fraction, numFmt: time.numFmt }

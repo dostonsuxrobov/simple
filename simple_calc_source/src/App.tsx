@@ -142,7 +142,9 @@ import { fromFileWorkbook, toFileWorkbook } from './lib/formula-file-format'
 import { callContextAt, canInsertReferenceAt, completionContextAt, formulaReferences, insertReference, removeSheetFromFormula, renameSheetInFormula, tokenColor, tokenizeFormulaText, toggleAbsoluteReference } from './lib/formula-editing'
 import { functionSignature, getFunctionInfo, searchFunctions } from './lib/function-catalog'
 import './lib/formula-library'
-import { formulaFromSignedEntry, inferFormulaNumberFormat, parseCellInput, textNeedsQuotePrefix } from './lib/input-parsing'
+import { inferFormulaNumberFormat } from './lib/input-parsing'
+import { editableNumberText, normalizeFormula, parseDraft, rawCellValue, replacementDraft, searchableCellText, textMatches } from './lib/cell-entry'
+import type { SearchOptions } from './lib/cell-entry'
 import { fitNumericText, measureTextWidth } from './lib/cell-text-fit'
 import { tableAt, tableCellPaint } from './lib/table-styles'
 import { computeConditionalFormats, dataBarBackground } from './lib/conditional-format'
@@ -602,21 +604,6 @@ function compareCellScalars(a: CellScalar, b: CellScalar) {
   return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' })
 }
 
-interface SearchOptions {
-  matchCase: boolean
-  entireCell: boolean
-  workbook: boolean
-  lookIn: 'values' | 'formulas'
-}
-
-function textMatches(text: string, query: string, options: SearchOptions) {
-  if (!query) return false
-  if (options.matchCase) return options.entireCell ? text === query : text.includes(query)
-  const haystack = text.toLocaleLowerCase()
-  const needle = query.toLocaleLowerCase()
-  return options.entireCell ? haystack === needle : haystack.includes(needle)
-}
-
 const sortedAddressCache = new WeakMap<SheetData['cells'], string[]>()
 function sortedCellAddresses(cells: SheetData['cells']) {
   let sorted = sortedAddressCache.get(cells)
@@ -627,137 +614,6 @@ function sortedCellAddresses(cells: SheetData['cells']) {
     sortedAddressCache.set(cells, sorted)
   }
   return sorted
-}
-
-function replaceAllOccurrences(source: string, query: string, replacement: string, matchCase = false) {
-  if (!query) return source
-  if (matchCase) return source.split(query).join(replacement)
-  // Compare per candidate position instead of index-mapping across a
-  // lowercased copy: toLocaleLowerCase can change string length (e.g. 'İ'),
-  // which would scatter haystack indices across the original source.
-  const needle = query.toLocaleLowerCase()
-  let output = ''
-  let position = 0
-  let index = 0
-  while (index + query.length <= source.length) {
-    if (source.slice(index, index + query.length).toLocaleLowerCase() === needle) {
-      output += source.slice(position, index) + replacement
-      index += query.length
-      position = index
-    } else {
-      index += 1
-    }
-  }
-  return output + source.slice(position)
-}
-
-/**
- * What Find compares for a cell's contents: the formula, or the entry without the display
- * apostrophe rawCellValue adds to number-like text (Excel finds text "100" by 100).
- */
-function searchableCellText(cell: CellData) {
-  if (!cell.formula && typeof cell.value === 'string') return cell.value
-  return rawCellValue(cell)
-}
-
-function replacementDraft(cell: CellData, query: string, replacement: string, options?: SearchOptions) {
-  const matchCase = Boolean(options?.matchCase)
-  if (cell.formula) {
-    if (options?.entireCell) return textMatches(`=${cell.formula}`, query, options) ? replacement : null
-    const replaced = replaceAllOccurrences(cell.formula, query, replacement, matchCase)
-    return replaced === cell.formula ? null : `=${replaced}`
-  }
-  const source = cell.value === null || cell.value === undefined ? '' : String(cell.value)
-  // Text that shows an apostrophe ('100) stays text after Replace, as in Excel.
-  const keepText = typeof cell.value === 'string' && rawCellValue(cell).startsWith("'") ? "'" : ''
-  if (options?.entireCell) return textMatches(source, query, options) ? `${keepText}${replacement}` : null
-  const replaced = replaceAllOccurrences(source, query, replacement, matchCase)
-  return replaced === source ? null : `${keepText}${replaced}`
-}
-
-function normalizeFormula(formula: string) {
-  return formula.trim().replace(/^=/, '')
-}
-
-function dateSerialFromDraft(draft: string) {
-  const iso = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(draft)
-  const local = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(draft)
-  const year = Number(iso?.[1] || local?.[3])
-  const month = Number(iso?.[2] || local?.[1])
-  const day = Number(iso?.[3] || local?.[2])
-  if (!year || !month || !day) return null
-  const timestamp = Date.UTC(year, month - 1, day)
-  const date = new Date(timestamp)
-  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return null
-  return (timestamp - Date.UTC(1899, 11, 30)) / 86_400_000
-}
-
-function rawCellValue(cell?: CellData) {
-  if (!cell) return ''
-  if (cell.formula) return `=${normalizeFormula(cell.formula)}`
-  if (cell.value === null || cell.value === undefined) return ''
-  // Never stringify a structured value into "[object Object]" — fall back to the text the
-  // file rendered.
-  if (typeof cell.value === 'object') return cell.display ?? ''
-  // Text shows Excel's leading apostrophe when it was typed with one or would otherwise be read
-  // back as a number, date, logical, or formula, so editing it again keeps it text.
-  if (typeof cell.value === 'string') {
-    const textFormat = (cell.numFmt || cell.style?.numFmt) === '@'
-    if (textFormat ? cell.value.startsWith("'") : cell.style?.quotePrefix || textNeedsQuotePrefix(cell.value)) return `'${cell.value}`
-  }
-  return String(cell.value)
-}
-
-function parseDraft(draft: string, previous: CellData = {}): CellData {
-  const next: CellData = { ...previous }
-  delete next.display
-  delete next.result
-  delete next.resultType
-  delete next.formula
-  delete next.formulaType
-  delete next.formulaRange
-  delete next.dynamicFormula
-  delete next.value
-  delete next.type
-  delete next.richText
-  delete next.arrayMember
-  // New content drops the legacy-formula marker and the apostrophe style of the old content.
-  delete (next as CellData & { implicitIntersection?: boolean }).implicitIntersection
-  if (next.style?.quotePrefix !== undefined) {
-    const style = { ...next.style }
-    delete style.quotePrefix
-    if (Object.keys(style).length) next.style = style
-    else delete next.style
-  }
-
-  const textFormat = (previous.numFmt || previous.style?.numFmt) === '@'
-  if (draft.startsWith("'") || textFormat) {
-    next.value = draft.startsWith("'") ? draft.slice(1) : draft
-    // Excel's quotePrefix style remembers the apostrophe, so the text stays text when edited.
-    if (draft.startsWith("'") && !textFormat) next.style = { ...next.style, quotePrefix: 1 }
-    return next
-  }
-  if (draft.startsWith('=')) {
-    const formula = normalizeFormula(draft)
-    if (formula) next.formula = formula
-    return next
-  }
-  if (!draft.length) return next
-  const parsed = parseCellInput(draft)
-  if (!parsed) {
-    // "+B1+C1" and "-A1*2" typed without "=" are formulas, as in Excel.
-    const formula = formulaFromSignedEntry(draft)
-    if (formula) next.formula = formula
-    else next.value = draft
-    return next
-  }
-  next.value = parsed.value
-  if (parsed.type) next.type = parsed.type
-  const existingFormat = previous.numFmt || previous.style?.numFmt
-  // An entry only brings its implied format into a General cell (a typed "15%" keeps an
-  // existing percent format; a date typed into a currency cell keeps the currency format).
-  if (parsed.numFmt && (!existingFormat || existingFormat === 'General')) next.numFmt = parsed.numFmt
-  return next
 }
 
 const EMU_PER_PIXEL = 9525
@@ -7588,7 +7444,8 @@ export default function App() {
     const outcome = validateValue(found.validation, draft, parsed ?? null, dataHostFor(sheet), { row: coord.row, col: coord.col, anchor: found.anchor })
     if (outcome.ok || outcome.alert === 'none') {
       if (outcome.value !== undefined && outcome.value !== parsed && typeof outcome.value !== 'object') {
-        apply(typeof outcome.value === 'number' && !Number.isNaN(outcome.value) ? String(outcome.value) : String(outcome.value ?? ''))
+        const stored = sheet.cells[address]
+        apply(typeof outcome.value === 'number' && !Number.isNaN(outcome.value) ? editableNumberText(outcome.value, stored?.numFmt || stored?.style?.numFmt) : String(outcome.value ?? ''))
       } else apply(draft)
       return true
     }
@@ -7648,7 +7505,7 @@ export default function App() {
   }
 
   const searchMatches = useMemo(() => {
-    const query = searchQuery.trim()
+    const query = searchOpen ? searchQuery.trim() : ''
     if (!workbook || !activeSheet || !query) return [] as Array<{ sheetId: string; address: string }>
     const sheets = searchOptions.workbook
       ? workbook.sheets.filter((sheet) => sheet.state === 'visible')
@@ -7666,7 +7523,8 @@ export default function App() {
       }
     }
     return output
-  }, [activeSheet, displayValue, searchOptions, searchQuery, workbook])
+    // While Find is closed nothing here changes, so an edit costs no search.
+  }, searchOpen ? [activeSheet, displayValue, searchOptions, searchQuery, workbook] : [null, null, null, null, null])
 
   /** A match's place in Find's order (sheet, row, column). */
   const searchPosition = useCallback((sheetId: string | null | undefined, address: string): OrderedPosition | null => {
@@ -8051,12 +7909,16 @@ export default function App() {
     let maximum = Number.NEGATIVE_INFINITY
     let commonNumFmt: string | undefined
     let mixedNumFmt = false
-    const includeCell = (address: string, cell: CellData | undefined) => {
-      if (!cell) return
-      const value = calcEngine ? calcEngine.getValue(activeSheet.id, address) : cell.value
-      if (cell.formula || (value !== null && value !== undefined && value !== '')) count += 1
+    // Cells an array formula spills into hold no cell of their own but do hold a value.
+    const spills = (calcEngine?.spillsOnSheet(activeSheet.id) || []).map((spill) => ({
+      top: Math.max(spill.top, bounds.top), bottom: Math.min(spill.bottom, bounds.bottom), left: Math.max(spill.left, bounds.left), right: Math.min(spill.right, bounds.right),
+    })).filter((spill) => spill.top <= spill.bottom && spill.left <= spill.right)
+    const includeCell = (address: string, cell: CellData | undefined, spilled = false) => {
+      if (!cell && !spilled) return
+      const value = calcEngine ? calcEngine.getValue(activeSheet.id, address) : cell?.value
+      if (cell?.formula || (value !== null && value !== undefined && value !== '')) count += 1
       if (typeof value === 'number' && Number.isFinite(value)) {
-        const numFmt = cell.numFmt || cell.style?.numFmt
+        const numFmt = cell?.numFmt || cell?.style?.numFmt
         if (numeric === 0) commonNumFmt = numFmt
         else if (numFmt !== commonNumFmt) mixedNumFmt = true
         numeric += 1
@@ -8072,7 +7934,7 @@ export default function App() {
         if (skipRows.has(row)) continue
         for (let col = bounds.left; col <= bounds.right; col += 1) {
           const address = addressOf({ row, col })
-          includeCell(address, activeSheet.cells[address])
+          includeCell(address, activeSheet.cells[address], spills.some((spill) => row >= spill.top && row <= spill.bottom && col >= spill.left && col <= spill.right))
         }
       }
     } else if (!pointerDown) {
@@ -8081,6 +7943,15 @@ export default function App() {
         if (!coord || coord.row < bounds.top || coord.row > bounds.bottom || coord.col < bounds.left || coord.col > bounds.right || skipRows.has(coord.row)) return
         includeCell(address, cell)
       })
+      for (const spill of spills) {
+        for (let row = spill.top; row <= spill.bottom; row += 1) {
+          if (skipRows.has(row)) continue
+          for (let col = spill.left; col <= spill.right; col += 1) {
+            const address = addressOf({ row, col })
+            if (!activeSheet.cells[address]) includeCell(address, undefined, true)
+          }
+        }
+      }
     }
     return {
       selected,

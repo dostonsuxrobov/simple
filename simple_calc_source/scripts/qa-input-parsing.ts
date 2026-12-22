@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { formulaFromSignedEntry, inferFormulaNumberFormat, parseCellInput, textNeedsQuotePrefix } from '../src/lib/input-parsing'
+import { parseDraft, rawCellValue, replacementDraft, searchableCellText } from '../src/lib/cell-entry'
 
 const now = new Date(2026, 8, 28)
 const p = (text: string) => parseCellInput(text, now)
@@ -75,4 +76,34 @@ assert.equal(formulaFromSignedEntry('+1-555-0100'), null)
 assert.equal(formulaFromSignedEntry('-total'), null)
 assert.equal(formulaFromSignedEntry('A1+1'), null)
 assert.equal(formulaFromSignedEntry('+SUM('), null)
+// ---- Editing, typing over and replacing formatted cells ------------------------------------------
+{
+  const cell = (value: number, numFmt?: string) => ({ value, ...(numFmt ? { numFmt } : {}) })
+  const edits: Array<[number, string | undefined, string]> = [
+    [45296, 'm/d/yyyy', '1/5/2024'], [45296, 'd-mmm-yy', '1/5/2024'], [45296, 'dd/mm/yyyy', '5/1/2024'], [45296, 'dddd, m/d/yyyy', '1/5/2024'], [45296, 'dd\\.mm\\.yyyy', '5/1/2024'],
+    [45296.4375, 'm/d/yyyy h:mm', '1/5/2024 10:30 AM'], [45296 + 37_815 / 86_400, 'm/d/yyyy', '1/5/2024 10:30:15 AM'], [0.75, 'h:mm', '6:00 PM'], [0, 'h:mm', '12:00 AM'],
+    [1, 'm/d/yyyy', '1/1/1900'], [59, 'm/d/yyyy', '2/28/1900'], [60, 'm/d/yyyy', '2/29/1900'], [61, 'm/d/yyyy', '3/1/1900'], [-5, 'm/d/yyyy', '-5'],
+    [0.15, '0%', '15%'], [0.07, '0%', '7%'], [0.12345, '0.0%', '12.345%'], [-0.5, '0%', '-50%'], [1 / 3, '0%', '33.3333333333333%'],
+    [45296, undefined, '45296'], [45296, '#,##0.00', '45296'], [0.15, '0.00" % off"', '0.15'], [1.5, '"day "0', '1.5'],
+  ]
+  for (const [value, numFmt, text] of edits) {
+    const shown = rawCellValue(cell(value, numFmt))
+    if (value !== 1 / 3) assert.equal(shown, text, `${value} in ${numFmt}`)
+    const back = parseDraft(shown, cell(value, numFmt))
+    assert.ok(Math.abs(Number(back.value) - value) < 1e-8, `${shown} in ${numFmt} reads back as ${value}`)
+    assert.equal(back.numFmt, numFmt, 'the format stays')
+  }
+  for (const [text, value] of [['15', 0.15], ['15%', 0.15], ['0.15', 0.15], ['-20', -0.2], ['1', 0.01], ['1,200', 12], ['12.5', 0.125]] as const) assert.equal(parseDraft(text, cell(0.5, '0%')).value, value, `${text} typed into a percent cell`)
+  assert.equal(parseDraft('15').value, 15)
+  assert.equal(parseDraft('2/3/2024', cell(1, 'dd/mm/yyyy')).value, 45353, 'a dd/mm cell reads 2/3 as 2 March')
+
+  const options = { matchCase: false, entireCell: false, workbook: false, lookIn: 'values' as const }
+  assert.equal(searchableCellText(cell(45296, 'm/d/yyyy')), '1/5/2024')
+  assert.equal(replacementDraft(cell(45296, 'm/d/yyyy'), '2024', '2025', options), '1/5/2025')
+  assert.equal(parseDraft('1/5/2025', cell(45296, 'm/d/yyyy')).value, 45662)
+  assert.equal(replacementDraft(cell(45296, 'm/d/yyyy'), '452', '1', options), null, 'the hidden serial is never touched')
+  assert.equal(replacementDraft(cell(0.15, '0%'), '15', '20', options), '20%')
+  assert.equal(replacementDraft({ value: '100' }, '1', '2', options), "'200", 'text stays text')
+}
+
 console.log('Input parsing QA passed: numbers, currency, percentages, fractions, dates, times, inferred formula formats, 1900 dates, apostrophe text, and +/- formula entry.')
