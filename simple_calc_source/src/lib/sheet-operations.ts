@@ -1422,7 +1422,7 @@ export function applySelectionStructureCommand(
  * the workbook: cell formulas, validation and conditional-format formulas, defined names and
  * sparkline sources. Mutates `workbook` in place, so it can run on an immer draft.
  */
-export function rewriteWorkbookFormulaText(workbook: WorkbookModel, rewrite: (formula: string) => string): void {
+export function rewriteWorkbookFormulaText(workbook: WorkbookModel, rewrite: (formula: string) => string, { sameValues = false } = {}): void {
   for (const sheet of workbook.sheets) {
     for (const address in sheet.cells) {
       const cell = sheet.cells[address]
@@ -1430,6 +1430,8 @@ export function rewriteWorkbookFormulaText(workbook: WorkbookModel, rewrite: (fo
       const next = rewrite(cell.formula)
       if (next !== cell.formula) {
         cell.formula = next
+        // A rename changes no value; the saved result is all a function this app does not know has.
+        if (sameValues) continue
         delete cell.result
         delete cell.display
       }
@@ -1471,11 +1473,13 @@ export function rewriteWorkbookFormulaText(workbook: WorkbookModel, rewrite: (fo
   }
 }
 
-/** Shift sheet-scoped defined names (by sheet position) after sheets are inserted or removed. */
-function shiftSheetScopedNames(workbook: WorkbookModel, fromIndex: number, delta: number): void {
+/**
+ * Shift sheet-scoped defined names (by sheet position) after sheets are inserted or removed.
+ * Names from an opened file also carry their sheet's id; formulas look names up by position, so
+ * the position is kept right for those too.
+ */
+export function shiftSheetScopedNames(workbook: WorkbookModel, fromIndex: number, delta: number): void {
   for (const definedName of workbook.definedNames || []) {
-    const extended = definedName as DefinedName & { localSheetRefId?: string }
-    if (extended.localSheetRefId) continue
     if (Number.isInteger(definedName.localSheetIndex) && definedName.localSheetIndex! >= fromIndex) definedName.localSheetIndex! += delta
     if (Number.isInteger(definedName.localSheetId) && definedName.localSheetId! >= fromIndex) definedName.localSheetId! += delta
   }
@@ -1491,10 +1495,7 @@ function shiftSheetScopedNames(workbook: WorkbookModel, fromIndex: number, delta
 export function removeSheetScopedNames(workbook: WorkbookModel, index: number): void {
   const belongs = (value: number | undefined) => Number.isInteger(value) && value === index
   if (workbook.definedNames) {
-    workbook.definedNames = workbook.definedNames.filter((name) => {
-      const extended = name as DefinedName & { localSheetRefId?: string }
-      return Boolean(extended.localSheetRefId) || !(belongs(name.localSheetIndex) || (name.localSheetIndex === undefined && belongs(name.localSheetId)))
-    })
+    workbook.definedNames = workbook.definedNames.filter((name) => !(belongs(name.localSheetIndex) || (name.localSheetIndex === undefined && belongs(name.localSheetId))))
   }
   if (workbook.metadata?.definedNames) workbook.metadata.definedNames = workbook.metadata.definedNames.filter((name) => !belongs(name.localSheetId))
   shiftSheetScopedNames(workbook, index + 1, -1)
@@ -1504,7 +1505,6 @@ export function removeSheetScopedNames(workbook: WorkbookModel, index: number): 
 export function moveSheetScopedNames(workbook: WorkbookModel, from: number, to: number): void {
   const moved = (index: number) => (index === from ? to : from < index && index <= to ? index - 1 : to <= index && index < from ? index + 1 : index)
   for (const definedName of workbook.definedNames || []) {
-    if ((definedName as DefinedName & { localSheetRefId?: string }).localSheetRefId) continue
     if (Number.isInteger(definedName.localSheetIndex)) definedName.localSheetIndex = moved(definedName.localSheetIndex!)
     if (Number.isInteger(definedName.localSheetId)) definedName.localSheetId = moved(definedName.localSheetId!)
   }
@@ -1584,12 +1584,10 @@ export function insertSheetCopy(workbook: WorkbookModel, copy: SheetData, source
   shiftSheetScopedNames(workbook, insertionIndex, 1)
   const rename = (text: string) => renameSheetInFormula(text.replace(/^=/, ''), sourceName, copy.name)
   if (workbook.definedNames) {
-    const local = workbook.definedNames.filter((name) => {
-      const extended = name as DefinedName & { localSheetRefId?: string }
-      return !extended.localSheetRefId && (name.localSheetIndex === sourceIndex || (name.localSheetIndex === undefined && name.localSheetId === sourceIndex))
-    })
+    const local = workbook.definedNames.filter((name) => name.localSheetIndex === sourceIndex || (name.localSheetIndex === undefined && name.localSheetId === sourceIndex))
     for (const name of local) {
-      const copied: DefinedName = { ...name, ranges: (name.ranges || []).map(rename) }
+      const copied: DefinedName & { localSheetRefId?: string } = { ...name, ranges: (name.ranges || []).map(rename) }
+      if (copied.localSheetRefId) copied.localSheetRefId = copy.id
       if (typeof name.ref === 'string') copied.ref = rename(name.ref)
       if (name.localSheetIndex !== undefined) copied.localSheetIndex = insertionIndex
       if (name.localSheetId !== undefined) copied.localSheetId = insertionIndex
@@ -1666,21 +1664,7 @@ export function insertBlankSheet(
   }
   const insertionIndex = afterIndex + 1
   next.sheets.splice(insertionIndex, 0, sheet)
-  for (const definedName of next.definedNames || []) {
-    const extended = definedName as DefinedName & { localSheetRefId?: string }
-    if (extended.localSheetRefId) continue
-    if (Number.isInteger(definedName.localSheetIndex) && definedName.localSheetIndex! >= insertionIndex) {
-      definedName.localSheetIndex! += 1
-    }
-    if (Number.isInteger(definedName.localSheetId) && definedName.localSheetId! >= insertionIndex) {
-      definedName.localSheetId! += 1
-    }
-  }
-  for (const definedName of next.metadata?.definedNames || []) {
-    if (Number.isInteger(definedName.localSheetId) && definedName.localSheetId! >= insertionIndex) {
-      definedName.localSheetId! += 1
-    }
-  }
+  shiftSheetScopedNames(next, insertionIndex, 1)
   if (options.activate !== false) next.activeSheetId = id
   return { workbook: next, sheetId: id }
 }

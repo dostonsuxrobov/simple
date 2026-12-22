@@ -625,4 +625,39 @@ function filteredFixture(extra: Partial<SheetData> = {}): WorkbookModel {
   assert.deepEqual(model.definedNames!.map((name) => [name.ranges[0], name.localSheetId]), [['Main!$A$1', 1], ['Other!$A$1', 0]])
 }
 
+// Names from an opened file carry their sheet's id as well; formulas find them by position.
+{
+  const scoped = (id: string, name: string, index: number) => ({ name: 'Rate', ranges: [`${name}!$A$1`], localSheetIndex: index, localSheetRefId: id })
+  const model: WorkbookModel = {
+    ...workbook(sheet({ id: 'a', name: 'A' })),
+    sheets: [sheet({ id: 'a', name: 'A' }), sheet({ id: 'b', name: 'B' }), sheet({ id: 'c', name: 'C' })],
+    definedNames: [scoped('a', 'A', 0), scoped('b', 'B', 1), scoped('c', 'C', 2)],
+  }
+  const names = (book: WorkbookModel) => (book.definedNames as Array<ReturnType<typeof scoped>>).map((name) => [name.ranges[0], name.localSheetIndex, name.localSheetRefId])
+  const agree = (book: WorkbookModel) => (book.definedNames as Array<ReturnType<typeof scoped>>).every((name) => book.sheets[name.localSheetIndex]?.id === name.localSheetRefId)
+
+  const copied = structuredClone(model)
+  insertSheetCopy(copied, createSheetCopy(copied, 'a', { id: 'copy' }), 'a')
+  assert.deepEqual(names(copied), [['A!$A$1', 0, 'a'], ['B!$A$1', 2, 'b'], ['C!$A$1', 3, 'c'], ["'A copy'!$A$1", 1, 'copy']])
+
+  const moved = structuredClone(model)
+  moved.sheets.push(moved.sheets.shift()!)
+  moveSheetScopedNames(moved, 0, 2)
+  assert.ok(agree(moved))
+
+  const removed = structuredClone(model)
+  removed.sheets.splice(1, 1)
+  removeSheetScopedNames(removed, 1)
+  assert.deepEqual(names(removed), [['A!$A$1', 0, 'a'], ['C!$A$1', 1, 'c']])
+
+  assert.ok(agree(insertBlankSheet(model, { afterSheetId: 'a' }).workbook))
+}
+
+// Renaming a sheet changes no value: the saved result of an unknown function stays.
+{
+  const model = workbook(sheet({ cells: { A1: { formula: 'VENDOR.FN(Other!A1)', result: 42, display: '42' } } }), sheet({ id: 'other', name: 'Other' }))
+  rewriteWorkbookFormulaText(model, (formula) => renameSheetInFormula(formula, 'Other', 'New'), { sameValues: true })
+  assert.deepEqual(model.sheets[0].cells.A1, { formula: 'VENDOR.FN(New!A1)', result: 42, display: '42' })
+}
+
 process.stdout.write('Sheet operations QA passed: pure row/column edits and cell shifts preserve formulas, ranges, dimensions, panes, filters, and sheet metadata; sheet copies, renames and deletions keep references, tables and names consistent.\n')

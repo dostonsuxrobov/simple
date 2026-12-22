@@ -201,7 +201,7 @@ import type { WorkbookRecovery, WorkbookRecoveryHost } from './lib/workbook-reco
 import { RecoveryBar, RecoveryCard, RecoveryDialog } from './components/RecoveryPrompt'
 import { applyStructureStep, createStructureStep, estimateBytes } from './lib/structure-history'
 import type { StructureStep } from './lib/structure-history'
-import { applySelectionStructureCommand, cellShiftOperation, createSheetCopy, insertSheetCopy, moveSheetScopedNames, planCellBlockTransfer, removeSheetScopedNames, rewriteWorkbookFormulaText, shiftCells, transferCellBlock } from './lib/sheet-operations'
+import { applySelectionStructureCommand, cellShiftOperation, createSheetCopy, insertSheetCopy, moveSheetScopedNames, planCellBlockTransfer, removeSheetScopedNames, rewriteWorkbookFormulaText, shiftCells, shiftSheetScopedNames, transferCellBlock } from './lib/sheet-operations'
 import type { SelectionStructureCommand } from './lib/sheet-operations'
 import type {
   CellBorder,
@@ -6324,6 +6324,7 @@ export default function App() {
         const position = next.sheets.findIndex((item) => item.id === sheet.id)
         const created: SheetData = { id, name: `Pivot Table ${index}`, state: 'visible', rowCount: DEFAULT_ROWS, colCount: DEFAULT_COLS, cells: {}, merges: [], colWidths: {}, rowHeights: {}, frozen: {} }
         next.sheets.splice(position + 1, 0, created)
+        shiftSheetScopedNames(next, position + 1, 1)
         host = next.sheets[position + 1]
         hostId = id
       }
@@ -7886,14 +7887,15 @@ export default function App() {
     if (!sheet) return
     const name = (await askText({ title: 'Rename sheet', label: 'Sheet name', initialValue: sheet.name }))?.trim()
     if (!name || name === sheet.name) return
-    if (workbook.sheets.some((item) => item.id !== sheetId && item.name.toLocaleLowerCase() === name.toLocaleLowerCase())) { setToast('Sheet names must be unique.'); return }
-    if (/[\\/?*[\]:]/.test(name) || name.startsWith("'") || name.endsWith("'")) { setToast('Sheet names cannot contain \\ / ? * [ ] : or start/end with an apostrophe.'); return }
-    const finalName = name.slice(0, 31)
+    // The name that is kept (Excel's 31 characters) is the one that has to be unique and valid.
+    const finalName = name.slice(0, 31).trim()
+    if (workbook.sheets.some((item) => item.id !== sheetId && item.name.toLocaleLowerCase() === finalName.toLocaleLowerCase())) { setToast('Sheet names must be unique.'); return }
+    if (/[\\/?*[\]:]/.test(finalName) || finalName.startsWith("'") || finalName.endsWith("'")) { setToast('Sheet names cannot contain \\ / ? * [ ] : or start/end with an apostrophe.'); return }
     mutateWorkbook((next) => {
       next.sheets.find((item) => item.id === sheetId)!.name = finalName
       // Excel keeps every reference pointing at the renamed sheet: formulas, validation and
       // conditional formats, names, sparklines, pivot sources and charts.
-      rewriteWorkbookFormulaText(next, (formula) => renameSheetInFormula(formula, sheet.name, finalName))
+      rewriteWorkbookFormulaText(next, (formula) => renameSheetInFormula(formula, sheet.name, finalName), { sameValues: true })
       for (const item of next.sheets) for (const pivot of item.pivots || []) pivot.source = renameSheetInFormula(pivot.source, sheet.name, finalName)
       const renamed = renameWorkbookChartReferences(next as WorkbookModel, sheet.name, finalName)
       renamed.sheets.forEach((item, index) => { if (item.charts !== next.sheets[index].charts) next.sheets[index].charts = item.charts })
