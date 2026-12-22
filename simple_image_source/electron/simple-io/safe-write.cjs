@@ -15,8 +15,11 @@
 //      flush and re-check the hash; restore from the backup on any failure.
 //      Used for hard-linked files (to keep every link), for files with their
 //      own (explicit or protected) permissions on Windows, because a rename
-//      would replace them with the folder's inherited ones, and as the last
-//      resort when holders allow writing but not deleting.
+//      would replace them with the folder's inherited ones, for files that
+//      belong to another user on Linux and macOS, and as the last resort when
+//      holders allow writing but not deleting.
+// On Linux and macOS the temp file is private while it is written and then gets
+// the original's mode and group, so a rename never opens a private file to others.
 // A new file is created with a hard link, so a file another program creates
 // under the same name meanwhile is never overwritten. The stamp the caller
 // expects is checked again right before the replace and before an in-place
@@ -190,7 +193,7 @@ async function backupFromHandle(handle, backupPath) {
     }
   }
   await onBackup(() => fsp.mkdir(path.dirname(backupPath), { recursive: true }))
-  const backup = await onBackup(() => fsp.open(backupPath, 'wx'))
+  const backup = await onBackup(() => fsp.open(backupPath, 'wx', 0o600))
   const hash = crypto.createHash('sha256')
   let size = 0
   try {
@@ -226,23 +229,41 @@ function systemProgram(name) {
  * Whether a file carries permissions of its own (an access rule that was not
  * inherited from its folder, or inheritance switched off). A rename-based
  * replace would swap those for the folder's inherited permissions, so such a
- * file is written in place. Windows only; any failure answers false.
+ * file is written in place. On Linux and macOS: whether it belongs to another
+ * user; its mode is copied instead. Any failure answers false.
  * @param {string} target
  * @param {object} options safeWriteFile options (permissionsProbe test hook, keepPermissions)
  * @returns {Promise<boolean>}
  */
-function hasOwnPermissions(target, options) {
+function hasOwnPermissions(target, options, existing = null) {
   if (options.keepPermissions === false) return Promise.resolve(false)
   if (typeof options.permissionsProbe === 'function') {
     return Promise.resolve().then(() => options.permissionsProbe(target)).then(Boolean, () => false)
   }
-  if (process.platform !== 'win32') return Promise.resolve(false)
+  // Only an in-place write keeps the owner of someone else's file.
+  if (process.platform !== 'win32') return Promise.resolve(Boolean(existing) && typeof process.getuid === 'function' && existing.uid !== process.getuid())
   return new Promise((resolve) => {
     execFile(systemProgram('icacls.exe'), [target], { windowsHide: true, timeout: 5000, encoding: 'latin1' }, (error, stdout) => {
       if (error || typeof stdout !== 'string') return resolve(false)
       resolve(parseOwnPermissions(stdout))
     })
   })
+}
+
+/**
+ * Gives the temp file the original's group and mode (Linux, macOS).
+ * @returns {Promise<boolean>} false when that is not allowed, so the file has to be written in place
+ */
+async function copyAccess(handle, existing) {
+  if (process.platform === 'win32') return true
+  try {
+    const own = await handle.stat()
+    if (own.gid !== existing.gid) await handle.chown(own.uid, existing.gid)
+    await handle.chmod(existing.mode & 0o777)
+    return true
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -638,7 +659,7 @@ async function writeOnce(requestedPath, data, options, started) {
     let identity = Boolean(existing) && (options.identity === 'always' || existing.nlink > 1)
     let ownPermissions = false
     if (existing && !identity) {
-      ownPermissions = await hasOwnPermissions(target, options)
+      ownPermissions = await hasOwnPermissions(target, options, existing)
       identity = ownPermissions
     }
 
@@ -650,7 +671,9 @@ async function writeOnce(requestedPath, data, options, started) {
       if (context.journalId) await core.journal.update(context.journalId, { temp: context.tempPath })
       else context.journalId = await core.journal.add({ target, temp: context.tempPath, phase: 'writing', size: context.expectedSize ?? null })
       try {
-        handle = await fsImpl.open(context.tempPath, 'wx')
+        handle = existing && process.platform !== 'win32'
+          ? await fsImpl.open(context.tempPath, 'wx', 0o600)
+          : await fsImpl.open(context.tempPath, 'wx')
       } catch (error) {
         if (error && error.code === 'EEXIST' && tries < 5) continue
         throw error
@@ -666,6 +689,7 @@ async function writeOnce(requestedPath, data, options, started) {
         context.sha256 = produced.sha256
         context.size = produced.size
       }
+      if (existing && !identity) identity = !await copyAccess(handle, existing)
       await handle.sync()
     } finally {
       await handle.close().catch(() => {})

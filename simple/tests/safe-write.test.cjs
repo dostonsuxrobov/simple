@@ -821,6 +821,27 @@ test('a file with its own permissions keeps them: it is written in place, not re
   assert.equal((await safeWriteFile(plain, 'NEW')).strategy, 'rename')
 })
 
+test('Linux and macOS: a save keeps the mode and group, and is private while it is written', { skip: isWindows && 'Windows has no modes' }, async () => {
+  const folder = await scenario()
+  for (const mode of [0o600, 0o640, 0o664, 0o755]) {
+    const target = path.join(folder, `mode-${mode.toString(8)}.txt`)
+    fs.writeFileSync(target, 'before')
+    fs.chmodSync(target, mode)
+    const { gid } = fs.statSync(target)
+    let during = null
+    await safeWriteFile(target, async (writer) => {
+      const temp = fs.readdirSync(folder).find((name) => name.startsWith('~simple-'))
+      during = fs.statSync(path.join(folder, temp)).mode & 0o777
+      await writer.write(Buffer.from('after'))
+    })
+    const saved = fs.statSync(target)
+    assert.equal(fs.readFileSync(target, 'utf8'), 'after')
+    assert.equal(saved.mode & 0o777, mode)
+    assert.equal(saved.gid, gid)
+    assert.equal(during, 0o600)
+  }
+})
+
 test('a structurally broken file is VALIDATION_FAILED before it can replace the original', async () => {
   const folder = scenario('validation')
   const sample = path.resolve(__dirname, '..', '..', 'Simple test examples', 'Complex document.docx')
