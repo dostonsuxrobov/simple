@@ -20,6 +20,8 @@ const { findOfficeConverter, convertOfficeBytes } = require('./office-converter.
 const { dialogDefaultPath, isAbsoluteDocumentPath, safeStem, sameFilePath } = require('./document-paths.cjs')
 const { proposedSiblingPath, writeBesideSource } = require('./sibling-save.cjs')
 const { documentShortcutAction } = require('./shortcuts.cjs')
+const { createRecentFiles, createRecoveryStore } = require('./state-files.cjs')
+const { chooseSaveTarget, ensureExtension } = require('./save-target.cjs')
 const { repairDocxPackage } = require('./docx-repair.cjs')
 const { configureSpellingSession, createUserDictionary, createWindowsSpellHost, registerSpellingIpc } = require('./spelling.cjs')
 const { registerSharedIo, bridgeArguments } = require('./simple-io/io-ipc.cjs')
@@ -76,10 +78,6 @@ function proposedSiblingDocx(sourcePath) {
   return proposedSiblingPath(sourcePath, '.docx')
 }
 
-function ensureExtension(filePath, extension) {
-  return filePath.toLowerCase().endsWith(extension) ? filePath : `${filePath}${extension}`
-}
-
 // Every user-visible write goes through the shared verified write: temp file in the
 // same folder, flush, read-back check, then replace with retries while another
 // program holds the file. Failures arrive as coded errors with plain messages.
@@ -100,12 +98,16 @@ async function writeJson(fileName, value) {
   await atomicWrite(statePath(fileName), Buffer.from(JSON.stringify(value, null, 2), 'utf8'))
 }
 
-async function addRecent(filePath) {
-  const recents = await readJson('recent-files.json', [])
-  const normalized = path.resolve(filePath)
-  const next = [{ path: normalized, name: path.basename(normalized), openedAt: Date.now() }, ...recents.filter((item) => item.path?.toLowerCase() !== normalized.toLowerCase())].slice(0, 12)
-  await writeJson('recent-files.json', next)
-}
+const recentFiles = createRecentFiles({
+  read: () => readJson('recent-files.json', []),
+  write: (value) => writeJson('recent-files.json', value),
+})
+const recoveryStore = createRecoveryStore({
+  read: () => readJson('recoveries.json', []),
+  write: (value) => writeJson('recoveries.json', value),
+  directory: () => statePath('recovery'),
+  writeFile: atomicWrite,
+})
 
 /**
  * Reads a file for the editor. Its format comes from the name, corrected by the bytes
@@ -279,7 +281,7 @@ async function loadDocument(filePath, sender = null) {
     path: payload.path,
     kind: payload.template ? 'template' : payload.convertedFrom === 'doc' ? `doc-${payload.conversionMethod}` : payload.convertedFrom || payload.format || 'docx',
   })
-  await addRecent(resolved)
+  await recentFiles.add(resolved)
   return payload
 }
 
@@ -301,9 +303,15 @@ function showOpenDialogFor(event, options) {
   return owner ? dialog.showOpenDialog(owner, options) : dialog.showOpenDialog(options)
 }
 
-function showSaveDialogFor(event, options) {
+/** Asks where to save; resolves the full path with its extension, or null when cancelled. */
+function askSaveTarget(event, options, extension) {
   const owner = callingWindow(event)
-  return owner ? dialog.showSaveDialog(owner, options) : dialog.showSaveDialog(options)
+  return chooseSaveTarget({
+    options,
+    extension,
+    showSaveDialog: (settings) => (owner ? dialog.showSaveDialog(owner, settings) : dialog.showSaveDialog(settings)),
+    showMessageBox: (settings) => (owner ? dialog.showMessageBox(owner, settings) : dialog.showMessageBox(settings)),
+  })
 }
 
 function printerCapabilityHints(options = {}) {
@@ -533,13 +541,12 @@ function registerIpc() {
       const defaultPath = source && path.extname(source).toLowerCase() !== extension && extension === '.docx'
         ? await proposedSiblingDocx(source).catch(() => dialogDefaultPath({ name: input.name, extension, folderOf: [source] }))
         : dialogDefaultPath({ name: input.name, extension, folderOf: [input.path, context.path, source] })
-      const result = await showSaveDialogFor(event, {
+      target = await askSaveTarget(event, {
         title: input.forceDialog ? 'Save document as' : 'Save document',
         defaultPath,
         filters: [{ name: format === 'doc' ? 'Word 97–2003 document' : 'Word document', extensions: [format] }],
-      })
-      if (result.canceled || !result.filePath) return null
-      target = ensureExtension(result.filePath, extension)
+      }, extension)
+      if (!target) return null
     }
     target = ensureExtension(path.resolve(target), extension)
     if (format === 'doc') data = input.sourceData
@@ -561,7 +568,7 @@ function registerIpc() {
     }
     await atomicWrite(target, data)
     rememberDocument(event.sender, { sourcePath: target, path: target, kind: format })
-    await addRecent(target)
+    await recentFiles.add(target)
     return { path: target, name: path.basename(target), format, sourceHash: sha256(data), ...(format === 'doc' ? { sourceData: new Uint8Array(data) } : {}), ...(warnings.length ? { warnings } : {}) }
   })
   // Legacy .doc (and RTF/HTML saved as .doc) without a local Office engine:
@@ -581,7 +588,7 @@ function registerIpc() {
     const repaired = await repairDocxPackage(validateDocxBytes(input?.data))
     const target = await writeBesideSource(sourcePath, repaired.bytes, atomicWrite)
     rememberDocument(event.sender, { sourcePath: target, path: target, kind: 'docx' })
-    await addRecent(target)
+    await recentFiles.add(target)
     return {
       path: target,
       name: path.basename(target),
@@ -592,11 +599,10 @@ function registerIpc() {
     }
   })
   ipcMain.handle('file:save-pdf', async (event, input) => {
-    const result = await showSaveDialogFor(event, {
+    const target = await askSaveTarget(event, {
       title: 'Export PDF', defaultPath: `${safeStem(input.name)}.pdf`, filters: [{ name: 'PDF document', extensions: ['pdf'] }],
-    })
-    if (result.canceled || !result.filePath) return null
-    const target = ensureExtension(result.filePath, '.pdf')
+    }, '.pdf')
+    if (!target) return null
     await atomicWrite(target, input.data)
     return { path: target, name: path.basename(target) }
   })
@@ -614,13 +620,12 @@ function registerIpc() {
       warnings = repaired.warnings
     }
     const context = documentContext(event.sender)
-    const result = await showSaveDialogFor(event, {
+    const target = await askSaveTarget(event, {
       title: `Export as ${definition.label}`,
       defaultPath: dialogDefaultPath({ name: input?.name, extension: definition.extension, folderOf: [input?.path, context.path, context.sourcePath] }),
       filters: [{ name: definition.label, extensions: [definition.extension.slice(1)] }],
-    })
-    if (result.canceled || !result.filePath) return null
-    const target = ensureExtension(path.resolve(result.filePath), definition.extension)
+    }, definition.extension)
+    if (!target) return null
     if (definition.id === 'doc') data = validateLegacyDocBytes(await convertOfficeBytes({ bytes: data, inputExtension: 'docx', outputExtension: 'doc', filter: 'MS Word 97' }))
     await atomicWrite(target, data)
     return { path: target, name: path.basename(target), ...(warnings.length ? { warnings } : {}) }
@@ -628,54 +633,22 @@ function registerIpc() {
   ipcMain.handle('file:compose-print-pdf', (_event, input) => composePrintPdf(input))
   ipcMain.handle('print:list-printers', async (event) => (await event.sender.getPrintersAsync()).map(printerSummary))
   ipcMain.handle('file:print-pdf', (event, input) => printPdf(input, callingWindow(event), event.sender))
-  ipcMain.handle('recent:list', async () => {
-    const recents = await readJson('recent-files.json', [])
-    const valid = []
-    for (const item of recents) {
-      try { await fs.access(item.path); valid.push(item) } catch {}
-    }
-    if (valid.length !== recents.length) await writeJson('recent-files.json', valid)
-    return valid
-  })
-  ipcMain.handle('recent:remove', async (_event, filePath) => {
-    const recents = await readJson('recent-files.json', [])
-    await writeJson('recent-files.json', recents.filter((item) => item.path?.toLowerCase() !== String(filePath).toLowerCase()))
-  })
-  ipcMain.handle('recovery:save', async (_event, input) => {
-    const safeId = String(input.id).replace(/[^a-zA-Z0-9-]/g, '')
-    if (!safeId) throw new Error('Invalid recovery id.')
-    const directory = statePath('recovery')
-    await fs.mkdir(directory, { recursive: true })
-    const target = path.join(directory, `${safeId}.docx`)
-    await atomicWrite(target, validateDocxBytes(input.data))
-    const recoveries = await readJson('recoveries.json', [])
-    const next = [{ id: safeId, title: safeStem(input.title), sourcePath: input.sourcePath || null, updatedAt: Date.now() }, ...recoveries.filter((item) => item.id !== safeId)].slice(0, 10)
-    await writeJson('recoveries.json', next)
-  })
-  ipcMain.handle('recovery:list', async () => {
-    const recoveries = await readJson('recoveries.json', [])
-    const valid = []
-    for (const item of recoveries) {
-      try { await fs.access(statePath(path.join('recovery', `${item.id}.docx`))); valid.push(item) } catch {}
-    }
-    if (valid.length !== recoveries.length) await writeJson('recoveries.json', valid)
-    return valid
-  })
+  ipcMain.handle('recent:list', () => recentFiles.list())
+  ipcMain.handle('recent:remove', (_event, filePath) => recentFiles.remove(filePath))
+  ipcMain.handle('recovery:save', (_event, input) => recoveryStore.save({
+    id: input.id,
+    title: safeStem(input.title),
+    sourcePath: input.sourcePath,
+    data: validateDocxBytes(input.data),
+  }))
+  ipcMain.handle('recovery:list', () => recoveryStore.list())
   ipcMain.handle('recovery:load', async (event, id) => {
-    const safeId = String(id).replace(/[^a-zA-Z0-9-]/g, '')
-    const recoveries = await readJson('recoveries.json', [])
-    const metadata = recoveries.find((item) => item.id === safeId)
-    if (!metadata) throw new Error('Recovery copy not found.')
-    const data = validateDocxBytes(await fs.readFile(statePath(path.join('recovery', `${safeId}.docx`))))
+    const { metadata, bytes } = await recoveryStore.load(id)
+    const data = validateDocxBytes(bytes)
     rememberDocument(event.sender, { sourcePath: metadata.sourcePath || null, path: null, kind: 'recovery' })
     return { data: new Uint8Array(data), name: `${metadata.title}.docx`, path: metadata.sourcePath || null, size: data.byteLength }
   })
-  ipcMain.handle('recovery:clear', async (_event, id) => {
-    const safeId = String(id).replace(/[^a-zA-Z0-9-]/g, '')
-    await fs.rm(statePath(path.join('recovery', `${safeId}.docx`)), { force: true }).catch(() => {})
-    const recoveries = await readJson('recoveries.json', [])
-    await writeJson('recoveries.json', recoveries.filter((item) => item.id !== safeId))
-  })
+  ipcMain.handle('recovery:clear', (_event, id) => recoveryStore.clear(id))
   ipcMain.handle('shell:open-external', async (_event, url) => {
     const parsed = new URL(url)
     if (!['http:', 'https:', 'mailto:'].includes(parsed.protocol)) throw new Error('This link type is not allowed.')

@@ -38,7 +38,9 @@ test('sibling names never reuse the original and continue with "(edited)" number
   assert.equal(first, path.join(os.tmpdir(), 'Contract 1.5.docx'))
   assert.equal(second, path.join(os.tmpdir(), 'Contract 1.5 (edited).docx'))
   assert.equal(third, path.join(os.tmpdir(), 'Contract 1.5 (edited 2).docx'))
-  assert.equal(sameFilePath('C:\\A\\b.doc', 'c:/a/B.DOC'), true)
+  // Windows drive paths are only absolute on Windows.
+  if (process.platform === 'win32') assert.equal(sameFilePath('C:\\A\\b.doc', 'c:/a/B.DOC'), true)
+  else assert.equal(sameFilePath('/a/x/../b.doc', '/a/b.doc'), true)
   assert.equal(sameFilePath('C:\\A\\b.doc', 'C:\\A\\b.docx'), false)
 })
 
