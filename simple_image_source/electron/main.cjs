@@ -30,6 +30,8 @@ const { registerSharedIo, bridgeArguments } = require('./simple-io/io-ipc.cjs')
 const { sweep } = require('./simple-io/io-core.cjs')
 const { safeWriteFile } = require('./simple-io/safe-write.cjs')
 const guard = require('./simple-io/document-guard.cjs')
+const dialogs = require('./simple-io/io-dialogs.cjs')
+const { compareStamp } = require('./simple-io/io-core.cjs')
 const stores = require('./simple-io/stores.cjs')
 
 const IO_MODULE = 'image'
@@ -37,8 +39,8 @@ const IO_MODULE = 'image'
 // Every saved or exported image goes through the shared verified write: temp file in
 // the same folder, flush, read-back check, then replace with retries while another
 // program (a viewer, a backup tool, an antivirus scan) holds the file.
-async function atomicWrite(targetPath, value) {
-  await safeWriteFile(targetPath, toBytes(value))
+async function atomicWrite(targetPath, value, options) {
+  return safeWriteFile(targetPath, toBytes(value), options)
 }
 
 const closeApprovedWindows = new WeakSet()
@@ -99,9 +101,13 @@ function fileFilters() {
 // #region opened sources (metadata carried into edited saves)
 // Each open remembers what an edited save needs from the original file (its EXIF/XMP/ICC/... blocks, bit
 // depth, animation, folder) under a random token that the payload returns as `sourceToken`. The renderer
-// sends the token back with file:save. Only a few recent sources per window are kept, and they are released
-// when the window's renderer goes away.
-const SOURCES_PER_WINDOW = 4
+// sends the token back with file:save. Only a few recent sources per window keep their metadata, and all are
+// released when the window's renderer goes away.
+// `disks` are the files this document was opened from or saved to, each with the stamp (size, time, SHA-256) it
+// had then. A save in place asks first when the file no longer matches, so another program's changes are
+// never replaced silently.
+const SOURCES_PER_WINDOW = 6
+const STAMPS_PER_WINDOW = 200
 const MAX_REMEMBERED_METADATA_BYTES = 32 * 1024 * 1024
 const openedSources = new Map()
 
@@ -120,8 +126,19 @@ function rememberSource(sender, entry) {
   }
   const token = crypto.randomUUID()
   sources.set(token, entry)
-  while (sources.size > SOURCES_PER_WINDOW) sources.delete(sources.keys().next().value)
+  while (sources.size > STAMPS_PER_WINDOW) sources.delete(sources.keys().next().value)
+  // Older sources keep only their stamp: the document on screen may have been opened long ago.
+  const heavy = [...sources.values()].filter((source) => source.metadata)
+  for (const source of heavy.slice(0, Math.max(0, heavy.length - SOURCES_PER_WINDOW))) source.metadata = null
   return token
+}
+
+function knownDisk(source, filePath) {
+  return source?.disks.find((disk) => dialogs.samePath(disk.path, filePath)) || null
+}
+
+function rememberDisk(source, filePath, stamp) {
+  source.disks = [...source.disks.filter((disk) => !dialogs.samePath(disk.path, filePath)), { path: filePath, stamp: { ...stamp } }].slice(-8)
 }
 
 function rememberedSource(sender, token) {
@@ -133,17 +150,35 @@ function metadataFormat(format) {
   return ['jpeg', 'png', 'webp', 'avif', 'psd'].includes(format)
 }
 
+/**
+ * Asks when `targetPath` is no longer the file this document was opened from or last saved to.
+ * Resolves to { action: 'write', stamp } (the version that may be replaced), 'save-as' or 'cancel'.
+ */
+async function checkDiskConflict(event, source, targetPath) {
+  const disk = knownDisk(source, targetPath)
+  if (!disk) return { action: 'write' }
+  const comparison = await compareStamp(targetPath, disk.stamp)
+  if (comparison.state === 'missing') return { action: 'write' }
+  if (comparison.state !== 'changed') return { action: 'write', stamp: comparison.stamp }
+  const answer = await dialogs.showPrompt('saveFailed.CHANGED_ON_DISK', { name: path.basename(targetPath) }, { window: requireCallingWindow(event), sender: event.sender, module: IO_MODULE })
+  // Replace means the version the question was about: the write checks this stamp once more.
+  if (answer === 'replace') return { action: 'write', stamp: comparison.stamp }
+  return { action: answer === 'save-as' ? 'save-as' : 'cancel' }
+}
+
 function openPayload(inspected, original, location, sender) {
   const metadata = metadataFormat(inspected.format) ? extractMetadata(original) : null
   const orientation = metadata?.orientation ?? null
   // JPEG frame headers use sensor axes; report the upright size the renderer will decode.
   const swap = inspected.format === 'jpeg' && orientation >= 5 && orientation <= 8
+  const digest = digestOf(original)
   const sourceToken = rememberSource(sender, {
     path: location.path,
     name: location.name,
     format: inspected.format,
     animated: inspected.animated,
-    digest: digestOf(original),
+    digest,
+    disks: location.path && location.stat ? [{ path: location.path, stamp: { size: original.byteLength, mtimeMs: location.stat.mtimeMs, sha256: digest } }] : [],
     metadata: metadata && metadataSize(metadata) <= MAX_REMEMBERED_METADATA_BYTES ? metadata : null,
   })
   return {
@@ -186,7 +221,7 @@ async function filePayload(filePath, sender = null) {
   const original = await fs.readFile(resolved)
   // The content decides the format: a WebP saved as .jpg opens as WebP (and is not overwritten in place).
   const inspected = inspectImageBytes(original, resolved)
-  return openPayload(inspected, original, { name: path.basename(resolved), path: resolved }, sender)
+  return openPayload(inspected, original, { name: path.basename(resolved), path: resolved, stat }, sender)
 }
 
 async function bytesPayload(input, sender = null) {
@@ -404,6 +439,17 @@ function registerIpc() {
       targetPath = null
       replaced = null
     }
+    let expectedStamp
+    let editedCopy = null
+    if (targetPath) {
+      const conflict = await checkDiskConflict(event, source, targetPath)
+      if (conflict.action === 'cancel') return null
+      if (conflict.action === 'save-as') {
+        editedCopy = await dialogs.editedCopyPath(targetPath)
+        targetPath = null
+        replaced = null
+      } else expectedStamp = conflict.stamp
+    }
     if (!targetPath) {
       const label = contentFormat === 'jpeg' ? 'JPEG' : contentFormat === 'psd' ? 'Photoshop' : format.toUpperCase()
       const exporting = input?.purpose === 'export'
@@ -414,8 +460,8 @@ function registerIpc() {
       const fileName = nameWithFormat(baseName, contentFormat, frameSuffix)
       const folder = fromPath && await existingDirectory(path.dirname(fromPath)) ? path.dirname(fromPath) : null
       const result = await showSaveDialogFor(event, {
-        title: exporting ? `Export image as ${label}` : stillOfAnimation ? 'Save a still copy' : input?.forceDialog ? 'Save image as' : 'Save image',
-        defaultPath: folder ? path.join(folder, fileName) : fileName,
+        title: exporting ? `Export image as ${label}` : stillOfAnimation ? 'Save a still copy' : input?.forceDialog || editedCopy ? 'Save image as' : 'Save image',
+        defaultPath: editedCopy ? editedCopy : folder ? path.join(folder, fileName) : fileName,
         filters: [{
           name: contentFormat === 'psd' ? 'Photoshop document' : `${label} image`,
           extensions: extension === '.jpg' ? ['jpg', 'jpeg'] : [extension.slice(1)],
@@ -428,7 +474,8 @@ function registerIpc() {
     const warnings = []
     let metadata = { kept: [], dropped: [] }
     if (contentFormat !== 'psd') {
-      let original = source?.metadata || null
+      // A PSD's own blocks describe the layered file, not the flattened picture saved from it.
+      let original = (source?.format !== 'psd' && source?.metadata) || null
       if (!original && replaced) original = extractMetadata(replaced)
       if (!original && !source && typeof input?.sourcePath === 'string' && input.sourcePath.length <= 32_768) {
         const sourceBytes = await readExistingImage(input.sourcePath)
@@ -453,12 +500,24 @@ function registerIpc() {
         }
       }
     }
-    await atomicWrite(targetPath, bytes)
+    const written = await atomicWrite(targetPath, bytes, { expectedStamp })
+    // What is on disk now is what the next save of this document may replace. An export leaves the document on
+    // its own file (but if it went over that very file, the document knows that version too).
+    let sourceToken = typeof input?.sourceToken === 'string' ? input.sourceToken : null
+    if (source) {
+      if (input?.purpose !== 'export' || knownDisk(source, targetPath)) rememberDisk(source, targetPath, written.stamp)
+    } else if (input?.purpose !== 'export') {
+      const saved = { path: targetPath, name: path.basename(targetPath), format: contentFormat, animated: false, digest: null, metadata: null, disks: [] }
+      rememberDisk(saved, targetPath, written.stamp)
+      sourceToken = rememberSource(event.sender, saved)
+    }
     return {
       path: targetPath,
       name: path.basename(targetPath),
       size: bytes.byteLength,
       format: extensionOf(targetPath).slice(1),
+      /** Send this back with the next save: it stands for the file as it was just written. */
+      sourceToken,
       /** User-facing fidelity notes, e.g. a 16-bit source saved with 8 bits per channel. */
       warnings,
       /** Metadata blocks copied from the original (kept) and those that could not be (dropped). */

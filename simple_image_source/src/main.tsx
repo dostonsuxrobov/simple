@@ -500,6 +500,8 @@ function App() {
     cancelWork()
     originalImageRef.current = { blob: new Blob([payload.data as BlobPart], { type: payload.mime }), format: 'psd', printable: false }
     documentIdRef.current += 1
+    // Main checks this file for changes by other programs before a save replaces it.
+    documentMeta().sourceToken = (payload as ImagePayload & OpenPayloadExtras).sourceToken ?? null
     nextRevisionRef.current = 0
     contentRevisionRef.current = 0
     savedRevisionRef.current = 0
@@ -535,7 +537,7 @@ function App() {
     window.simpleImage.setTitle(payload.name)
     advanced.enterWithDocument(document, payload.name)
     notify(`${payload.name} opened in Advanced mode.`)
-  }, [advanced.enterWithDocument, advanced.importPsdPayload, cancelWork, notify])
+  }, [advanced.enterWithDocument, advanced.importPsdPayload, cancelWork, documentMeta, notify])
   // #endregion advanced-integration
 
   // ---------------------------------------------------------------------------------------------
@@ -1366,7 +1368,7 @@ function App() {
       if (meta.sourceToken) input.sourceToken = meta.sourceToken
       // A picture of a PDF page is saved beside that PDF by default.
       if (pdfSourceRef.current) input.sourcePath = pdfSourceRef.current
-      const result = await window.simpleImage.saveImage(input) as (SavedImage & { warnings?: string[]; stillOfAnimation?: boolean }) | null
+      const result = await window.simpleImage.saveImage(input) as (SavedImage & { warnings?: string[]; stillOfAnimation?: boolean; sourceToken?: string | null }) | null
       if (!result) return false
       if (documentIdRef.current === documentId) {
         if (flatCopy) {
@@ -1375,6 +1377,8 @@ function App() {
           notify(`Saved a flattened copy as ${result.name}. The layers are not in that file; save as Photoshop to keep them.`)
           return false
         }
+        // A picture that had no file yet: from now on it stands for the one just written.
+        if (!meta.sourceToken && result.sourceToken) meta.sourceToken = result.sourceToken
         const keepsAnimation = meta.animated && saveFormat === 'png' && !result.stillOfAnimation && unchanged
         setImage((value) => value ? {
           ...value,

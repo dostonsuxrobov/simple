@@ -476,8 +476,11 @@ async function loadMainWithStubbedElectron(temporaryRoot) {
     await new Promise((resolve) => setTimeout(resolve, 50))
   } finally {
     Module._load = originalLoad
-    process.env.TEMP = previousTemp[0]
-    process.env.TMP = previousTemp[1]
+    // Assigning undefined would store the text "undefined" (Linux has no TEMP), and os.tmpdir() would use it.
+    for (const [index, key] of ['TEMP', 'TMP'].entries()) {
+      if (previousTemp[index] === undefined) delete process.env[key]
+      else process.env[key] = previousTemp[index]
+    }
   }
   const rendererUrl = pathToFileURL(path.join(__dirname, '..', 'dist', 'index.html')).href
   const sender = { id: 1, getURL: () => rendererUrl, once: () => {} }
@@ -658,6 +661,72 @@ test('file:open-path opens a PSD, and saving it unchanged writes the original by
     await fs.writeFile(cmykPath, cmyk)
     await assert.rejects(invoke('file:open-path', cmykPath), /This PSD uses CMYK color\. In Photoshop choose Image > Mode > RGB Color, then save a copy\./)
   } finally {
+    await fs.rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('file:save asks before it replaces a file another program changed', async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'simple-image-conflict-'))
+  const answers = path.join(directory, 'answers.json')
+  const previousScript = process.env.SIMPLE_QA_DIALOGS
+  try {
+    const { invoke, electron } = await loadMainWithStubbedElectron(directory)
+    process.env.SIMPLE_QA_DIALOGS = answers
+    let step = 0
+    const answer = async (value) => {
+      await fs.writeFile(answers, JSON.stringify({ prompts: { '*': [value] } }))
+      // A new modification time per script, however fast the test runs.
+      step += 1
+      await fs.utimes(answers, step, step)
+    }
+    const filePath = path.join(directory, 'photo.png')
+    const other = (width) => makePng({ width, height: 9 })
+    const mine = makePng({ width: 5, height: 5 })
+    await fs.writeFile(filePath, makePng())
+    const opened = await invoke('file:open-path', filePath)
+    const save = (width, extra = {}) => invoke('file:save', { data: new Uint8Array(makePng({ width, height: 5 })), path: filePath, name: 'photo.png', format: 'png', forceDialog: false, sourceToken: opened.sourceToken, ...extra })
+
+    await fs.writeFile(filePath, other(33))
+    await answer('cancel')
+    assert.equal(await save(5), null)
+    assert.equal((await fs.readFile(filePath)).equals(other(33)), true, 'Cancel keeps the other program\'s version')
+
+    let suggested = ''
+    electron.dialog.showSaveDialog = async (_window, options) => {
+      suggested = options.defaultPath
+      return { canceled: false, filePath: options.defaultPath }
+    }
+    await answer('save-as')
+    const copy = await save(5)
+    assert.equal(suggested, path.join(directory, 'photo (edited).png'))
+    assert.equal((await fs.readFile(copy.path)).equals(mine), true)
+    assert.equal((await fs.readFile(filePath)).equals(other(33)), true, 'Save As keeps both versions')
+
+    await answer('replace')
+    assert.equal((await save(5)).path, filePath)
+    assert.equal((await fs.readFile(filePath)).equals(mine), true)
+
+    // Its own saves never raise the question, nor does a file that was only touched.
+    await answer('cancel')
+    assert.ok(await save(6))
+    assert.ok(await save(7))
+    await fs.utimes(filePath, 1000, 1000)
+    assert.ok(await save(8))
+    // A second change is noticed against the last save, not against the opened file.
+    await fs.writeFile(filePath, makePng())
+    assert.equal(await save(9), null)
+
+    // A picture without a file of its own is known from its first save on.
+    const pastedPath = path.join(directory, 'pasted.png')
+    electron.dialog.showSaveDialog = async () => ({ canceled: false, filePath: pastedPath })
+    const first = await save(5, { path: null, forceDialog: true, name: 'Pasted image.png', sourceToken: undefined })
+    assert.equal(typeof first.sourceToken, 'string')
+    await fs.writeFile(pastedPath, other(34))
+    assert.equal(await save(5, { path: pastedPath, sourceToken: first.sourceToken }), null)
+    assert.equal((await fs.readFile(pastedPath)).equals(other(34)), true)
+  } finally {
+    if (previousScript === undefined) delete process.env.SIMPLE_QA_DIALOGS
+    else process.env.SIMPLE_QA_DIALOGS = previousScript
     await fs.rm(directory, { recursive: true, force: true })
   }
 })
