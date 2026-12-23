@@ -445,7 +445,7 @@
       "id": "docm",
       "label": "Word macro-enabled document",
       "family": "document",
-      "status": "planned",
+      "status": "active",
       "extensions": [
         ".docm"
       ],
@@ -470,7 +470,6 @@
         "docs": {
           "open": {
             "mode": "native",
-            "status": "planned",
             "note": "macros are not run or kept"
           },
           "save": "sibling:docx"
@@ -481,7 +480,7 @@
       "id": "dotx",
       "label": "Word template",
       "family": "document",
-      "status": "planned",
+      "status": "active",
       "extensions": [
         ".dotx"
       ],
@@ -508,7 +507,6 @@
         "docs": {
           "open": {
             "mode": "native",
-            "status": "planned",
             "note": "opens as an untitled document"
           },
           "save": "sibling:docx"
@@ -519,7 +517,7 @@
       "id": "dotm",
       "label": "Word macro-enabled template",
       "family": "document",
-      "status": "planned",
+      "status": "active",
       "extensions": [
         ".dotm"
       ],
@@ -546,7 +544,6 @@
         "docs": {
           "open": {
             "mode": "native",
-            "status": "planned",
             "note": "opens as an untitled document; macros are not run or kept"
           },
           "save": "sibling:docx"
@@ -619,7 +616,7 @@
       "id": "rtf",
       "label": "Rich Text document",
       "family": "document",
-      "status": "planned",
+      "status": "active",
       "extensions": [
         ".rtf"
       ],
@@ -640,7 +637,6 @@
         "docs": {
           "open": {
             "mode": "native",
-            "status": "planned",
             "engine": "upgrade"
           },
           "save": "sibling:docx",
@@ -663,7 +659,7 @@
       "id": "odt",
       "label": "OpenDocument text",
       "family": "document",
-      "status": "planned",
+      "status": "active",
       "extensions": [
         ".odt"
       ],
@@ -685,7 +681,6 @@
         "docs": {
           "open": {
             "mode": "native",
-            "status": "planned",
             "engine": "upgrade"
           },
           "save": "sibling:docx",

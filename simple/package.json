@@ -67,7 +67,12 @@
       {
         "ext": [
           "docx",
-          "doc"
+          "docm",
+          "dotx",
+          "dotm",
+          "doc",
+          "rtf",
+          "odt"
         ],
         "name": "simple document",
         "description": "Document opened by simple",

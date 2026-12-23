@@ -21,7 +21,7 @@ const REGISTRY_JSON = path.join(ROOT, 'shared', 'electron', 'formats.json')
 // Routing as it shipped before the registry existed. Changing a route is a
 // product decision: update this table on purpose, together with formats.json.
 const SHIPPED_ROUTES = Object.freeze({
-  docs: ['.docx', '.doc'],
+  docs: ['.docx', '.docm', '.dotx', '.dotm', '.doc', '.rtf', '.odt'],
   pdf: ['.pdf', '.txt', '.md'],
   image: ['.png', '.jpg', '.jpeg', '.jfif', '.jpe', '.jif', '.webp', '.gif', '.apng', '.bmp', '.svg', '.svgz', '.avif', '.ico', '.tif', '.tiff', '.heic', '.heif', '.hif', '.psd'],
   video: ['.mp4', '.m4v', '.webm', '.ogv', '.mov', '.mkv'],
@@ -559,7 +559,7 @@ test('Open filters: "All supported" first, "All files" last, and nothing offered
   const pdfWith = formats.dialogFilters('pdf', { engine: true })[0].extensions
   assert.ok(!pdfWithout.includes('docx') && pdfWith.includes('docx'), 'Engine-only imports are hidden without the engine')
   assert.deepEqual(new Set(formats.dialogFilters('launcher')[0].extensions), new Set(routing.SUPPORTED_EXTENSIONS.map((extension) => extension.slice(1))))
-  assert.deepEqual(formats.dialogFilters('docs', { allFiles: false }).map((filter) => filter.name), ['All documents', 'Word documents'])
+  assert.deepEqual(formats.dialogFilters('docs', { allFiles: false }).map((filter) => filter.name), ['All documents', 'Word documents', 'Rich Text and OpenDocument'])
   assert.deepEqual(formats.dialogFilters('calc')[1], { name: 'Excel workbooks', extensions: ['xlsx', 'xlsm', 'xlsb', 'xls', 'xltx', 'xltm', 'xlt', 'xlam', 'xla'] })
 })
 
@@ -582,7 +582,7 @@ test('save and export policy without and with the local office engine', () => {
 
   assert.deepEqual(formats.openPolicy('docx', 'pdf'), { available: false, reason: 'needs-office-engine', mode: 'convert', engine: 'required', usesEngine: false })
   assert.equal(formats.openPolicy('docx', 'pdf', { engine: true }).available, true)
-  assert.equal(formats.openPolicy('rtf', 'docs').reason, 'planned')
+  assert.equal(formats.openPolicy('pptx', 'pdf').reason, 'planned')
   assert.equal(formats.openPolicy('png', 'calc').reason, 'not-supported')
   assert.equal(formats.openPolicy('doc', 'docs').mode, 'text-only')
 
