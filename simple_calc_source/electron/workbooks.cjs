@@ -51,7 +51,7 @@ const { importChartsIntoSheets, writeChartsToPackage, workbookSheetParts, readRe
 const { importPivotDefinitions, writePivotPackage } = require('./pivot-xlsx.cjs')
 const { importSparklineGroups, writeSparklinesToPackage } = require('./sparkline-xlsx.cjs')
 const { readDelimited, writeDelimited } = require('./delimited-text.cjs')
-const { DEFAULT_PASSWORD, isEncrypted, decryptWorkbook } = require('./workbook-password.cjs')
+const { DEFAULT_PASSWORD, isEncrypted, isEncryptedOpenDocument, openDocumentTakesPassword, decryptWorkbook } = require('./workbook-password.cjs')
 const { officeEngineAvailable } = require('./office-converter.cjs')
 const {
   SUPPORTED_EXTENSIONS, extensionFromName, supportedOrExtensionless, unwrapWorkbookModel, delimitedDialectFor, nativeExportLosses, anySheet,
@@ -2338,9 +2338,8 @@ async function importWorkbookBytes(name, data, options = {}) {
   const extensionFormat = extension.slice(1)
   const sourceName = path.basename(name)
   const buffer = bytesToBuffer(data)
-  if (isEncrypted(buffer)) return importEncryptedWorkbook(sourceName, buffer, options)
+  if (isEncrypted(buffer) || await isEncryptedOpenDocument(buffer)) return importEncryptedWorkbook(sourceName, buffer, options)
   const container = await sniffContainer(buffer)
-  if (container === 'ods' && await isEncryptedOpenDocument(buffer)) throw new Error(`Unable to open ${sourceName}: password-protected OpenDocument spreadsheets are not supported. Save it without a password, or as an Excel workbook, in the program that made it.`)
   const sourceFormat = realSourceFormat(container, extensionFormat, sourceName, buffer)
   const officeEngine = typeof options.officeEngine === 'boolean' ? options.officeEngine : await officeEngineAvailable()
   const mismatch = Boolean(extensionFormat) && !sameFormatFamily(extensionFormat, sourceFormat)
@@ -2420,7 +2419,8 @@ async function importWorkbookBytes(name, data, options = {}) {
 }
 
 /**
- * A password-protected workbook: `options.password`, or without one Excel's built-in password.
+ * A password-protected workbook: `options.password`, or without one Excel's built-in password
+ * (not tried for .ods, where nothing uses it and each try is slow on purpose).
  * Fails with the code PASSWORD_REQUIRED or WRONG_PASSWORD when the user has to be asked.
  * The decrypted file stays in memory, so the document engine, which works on files, is not used.
  */
@@ -2428,6 +2428,7 @@ async function importEncryptedWorkbook(sourceName, buffer, options) {
   const password = options.password || DEFAULT_PASSWORD
   let opened
   try {
+    if (!options.password && !isEncrypted(buffer) && await openDocumentTakesPassword(buffer)) throw Object.assign(new Error(), { code: 'WRONG_PASSWORD' })
     opened = await decryptWorkbook(buffer, password)
     if (isEncrypted(opened.bytes)) throw new Error('This workbook is encrypted in a way that is not supported.')
   } catch (error) {
@@ -2446,15 +2447,6 @@ async function importEncryptedWorkbook(sourceName, buffer, options) {
   }
   payload.passwordProtected = password !== DEFAULT_PASSWORD
   return { ...imported, password }
-}
-
-async function isEncryptedOpenDocument(buffer) {
-  try {
-    const manifest = (await JSZip.loadAsync(buffer)).file('META-INF/manifest.xml')
-    return Boolean(manifest) && /<(?:\w+:)?encryption-data\b/.test(await manifest.async('string'))
-  } catch {
-    return false
-  }
 }
 
 async function workbookPayloadFromBytes(name, data, options = {}) {

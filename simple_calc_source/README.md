@@ -75,11 +75,11 @@ Unchanged original-format copies preserve the source bytes, including legacy and
 
 **Tools › Protect with password** encrypts the file, so it opens only with the password, here and in Excel. This is not sheet protection, which only stops changes to cells. A forgotten password cannot be recovered.
 
-- **Opens** encrypted `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.xlam` and `.xlsb` (agile and standard encryption) and old `.xls` (XOR, RC4 and RC4 CryptoAPI). Files encrypted with Excel's built-in password open without asking.
-- **Saves** with the same password. Edited files are written with agile encryption (AES-256, SHA-512); an unchanged copy keeps the original bytes. The encrypted file is read back and checked before it replaces the original. Protected `.xls` files are saved as a protected `.xlsx` next to the original.
+- **Opens** encrypted `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.xlam` and `.xlsb` (agile and standard encryption), old `.xls` (XOR, RC4 and RC4 CryptoAPI) and `.ods` (AES, the older Blowfish, and the Argon2id encryption of LibreOffice 24.2 and later). Files encrypted with Excel's built-in password open without asking.
+- **Saves** with the same password. Edited files are written with agile encryption (AES-256, SHA-512); an unchanged copy keeps the original bytes. The encrypted file is read back and checked before it replaces the original. Edited `.xls` and `.ods` files that are protected are saved as a protected `.xlsx` next to the original.
 - **Copies without a password:** exports, and formats that cannot have one, such as CSV. The app says so before or asks first.
 - **On this computer:** the password is kept in memory only, while the workbook is open. Recovery copies of a protected workbook are encrypted with its password, which is asked for when they are restored. Print pages stay in memory. The PDF made for a drag has no password; it is removed when the app quits.
-- **Not supported:** encrypted `.ods`, files encrypted for a certificate or with rights management, and XOR passwords longer than 15 characters. Standard encryption has no integrity check, so damage inside such a file cannot always be noticed.
+- **Not supported:** files encrypted for a certificate or with rights management. XOR, the oldest `.xls` protection, uses only the first 15 letters of a password; Excel does the same. Standard encryption has no integrity check, so damage inside such a file cannot always be noticed.
 
 Encryption uses [officecrypto-tool](https://www.npmjs.com/package/officecrypto-tool) (MIT).
 

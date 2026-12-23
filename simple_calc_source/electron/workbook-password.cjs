@@ -1,7 +1,7 @@
 'use strict'
 
 // Workbook encryption (MS-OFFCRYPTO): password-protected .xlsx/.xlsm/.xlsb packages and old
-// .xls files. The formats come from officecrypto-tool. Around it, this file tells a wrong
+// .xls files; .ods files are read by simple-io/odf-password.cjs. The formats come from officecrypto-tool. Around it, this file tells a wrong
 // password from a damaged file, checks that the data is complete, and keeps the parts of an
 // .xls (macros) that the library leaves out. Runs in the workbook worker.
 
@@ -144,11 +144,12 @@ function decryptStandard(info, encrypted, password) {
 /** XOR obfuscation. The library's own loop copies the whole file for every byte. */
 function decryptXor(stream, password) {
   const xor = require('officecrypto-tool/src/crypto/xor_obfuscation')
-  // The password of this format is one byte per letter.
-  const letters = [...Array(password.length).keys()].map((index) => password.charCodeAt(index)).map((code) => String.fromCharCode(code & 0xff || code >> 8)).join('')
+  // The password of this format is one byte per letter, and only its first 15 letters count
+  // (MS-OFFCRYPTO 2.3.7: "Passwords are truncated to 15 characters").
+  const letters = [...Array(Math.min(password.length, 15)).keys()].map((index) => password.charCodeAt(index)).map((code) => String.fromCharCode(code & 0xff || code >> 8)).join('')
   const filePass = findFilePass(stream)
   const verifier = stream.readUInt16LE(filePass.offset + filePass.size - 2)
-  if (letters.length > 15 || !xor.verifyPassword(letters, verifier)) throw wrongPassword()
+  if (!xor.verifyPassword(letters, verifier)) throw wrongPassword()
   const rotate = (value, bits) => ((value << bits) | (value >> (8 - bits))) & 0xff
   const keys = [...xor.decrypt(letters, Buffer.alloc(16), Array(16).fill(-1))].map((value) => rotate(value, 5))
   const output = Buffer.from(stream)
@@ -192,6 +193,28 @@ async function decryptBinary(buffer, container, password) {
   return { bytes: Buffer.from(require('xlsx').CFB.write(container, { type: 'buffer' })), intact: true }
 }
 
+const isZip = (buffer) => buffer.length > 4 && buffer.readUInt32LE(0) === 0x04034b50
+
+/** An .ods whose parts are encrypted. The other formats are recognized by isEncrypted. */
+function isEncryptedOpenDocument(buffer) {
+  return isZip(buffer) && require('./simple-io/odf-password.cjs').isEncryptedOdf(buffer)
+}
+
+/** Whether a password can open this encrypted .ods at all; the alternative is a certificate. */
+async function openDocumentTakesPassword(buffer) {
+  const manifest = await (await require('jszip').loadAsync(buffer)).file('META-INF/manifest.xml').async('string')
+  return /key-derivation-name\s*=\s*["'][^"']*(?:pbkdf2|argon2id)/i.test(manifest)
+}
+
+async function decryptOpenDocument(buffer, password) {
+  try {
+    return { bytes: await require('./simple-io/odf-password.cjs').decryptOdf(buffer, password), intact: true }
+  } catch (error) {
+    if (error.code === 'PROTECTED_UNSUPPORTED') throw failure('ENCRYPTED_UNSUPPORTED', error.message)
+    throw error.code === 'WRONG_PASSWORD' ? wrongPassword() : damaged()
+  }
+}
+
 /**
  * The plain file inside a password-protected one. Errors have a `code`: WRONG_PASSWORD,
  * ENCRYPTED_DAMAGED or ENCRYPTED_UNSUPPORTED. `intact` is false when the file's own
@@ -199,6 +222,7 @@ async function decryptBinary(buffer, container, password) {
  */
 async function decryptWorkbook(buffer, password) {
   if (typeof password !== 'string' || !password) throw wrongPassword()
+  if (isZip(buffer)) return decryptOpenDocument(buffer, password)
   try {
     const container = readContainer(buffer)
     const info = streamOf(container, '/EncryptionInfo')
@@ -227,4 +251,4 @@ async function verifyEncryptedWorkbook(encrypted, password, expectedSha256) {
   if (!intact || sha256(bytes) !== expectedSha256) throw new Error('The password-protected copy could not be read back. The file was not changed.')
 }
 
-module.exports = { DEFAULT_PASSWORD, MAX_PASSWORD_LENGTH, isEncrypted, decryptWorkbook, encryptWorkbook, verifyEncryptedWorkbook, sha256 }
+module.exports = { DEFAULT_PASSWORD, MAX_PASSWORD_LENGTH, isEncrypted, isEncryptedOpenDocument, openDocumentTakesPassword, decryptWorkbook, encryptWorkbook, verifyEncryptedWorkbook, sha256 }

@@ -14,6 +14,7 @@ const JSZip = require('jszip')
 const XLSX = require('xlsx')
 const officeCrypto = require('officecrypto-tool')
 const { encryptXls } = require('./lib/encrypted-xls.cjs')
+const { encryptOdf } = require('../../simple_doc_source/tests/odf-fixtures.cjs')
 const { DEFAULT_PASSWORD, isEncrypted, decryptWorkbook, encryptWorkbook } = require('../electron/workbook-password.cjs')
 const { saveDocument } = require('../electron/workbook-save.cjs')
 
@@ -147,9 +148,13 @@ test('old .xls protection: XOR, RC4 and RC4 CryptoAPI', async () => {
       assert.equal(asText(bytes), asText(plain), type)
       assert.equal(Buffer.from(XLSX.CFB.find(XLSX.CFB.read(bytes, { type: 'buffer' }), 'dir').content).toString(), 'macro directory')
       await assert.rejects(decryptWorkbook(encrypted, 'wrong'), { code: 'WRONG_PASSWORD' })
-      if (type === 'xor') await assert.rejects(decryptWorkbook(encrypted, `${password} and longer than fifteen`), { code: 'WRONG_PASSWORD' })
+      if (type === 'xor' && password.length < 15) await assert.rejects(decryptWorkbook(encrypted, `${password} and longer than fifteen`), { code: 'WRONG_PASSWORD' })
     }
   }
+  // XOR uses the first 15 letters of a password and ignores the rest.
+  const long = encryptXls(source, 'fifteen letters', 'xor')
+  assert.equal(asText((await decryptWorkbook(long, 'fifteen letters and some more')).bytes), asText(plain))
+  await assert.rejects(decryptWorkbook(long, 'fifteen lettres and some more'), { code: 'WRONG_PASSWORD' })
 })
 
 test('damaged and shortened files are reported as damaged, not as a wrong password', async () => {
@@ -203,10 +208,6 @@ test('.xlsm, .xlsb and .xls inside; Excel\'s built-in password is not asked for'
     assert.equal(opened.passwordProtected, false, 'it keeps nobody out, so it is not called protected')
     assert.ok(JSON.stringify(opened.workbook).includes(SECRET), name)
   }
-  const ods = await JSZip.loadAsync(XLSX.write(simpleBook(), { type: 'buffer', bookType: 'ods' }))
-  ods.file('META-INF/manifest.xml', '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="content.xml"><manifest:encryption-data/></manifest:file-entry></manifest:manifest>')
-  ods.file('content.xml', crypto.randomBytes(400))
-  await assert.rejects(call('workbook:open-bytes', { name: 'Locked.ods', data: await ods.generateAsync({ type: 'nodebuffer' }) }), /password-protected OpenDocument spreadsheets are not supported/)
 })
 
 test('saving keeps the password, and charts, pictures and macros like an unprotected save', async () => {
@@ -272,6 +273,49 @@ test('an .xls with a password is saved as a protected .xlsx beside it', async ()
   const protectedCopy = await call('workbook:save', saveRequest(plain, { sourceUnmodified: true, password: 'pw' }))
   assert.match(protectedCopy.message, /"Plain\.xls" was not changed and does not have this password/)
   assert.equal(isEncrypted(read(protectedCopy.path)), true)
+})
+
+test('a protected .ods opens with its password and is saved as a protected .xlsx beside it', async () => {
+  const plain = XLSX.write(simpleBook(), { type: 'buffer', bookType: 'ods' })
+  const password = PASSWORDS[1]
+  // System Node has no Blowfish; Electron, which runs the app, does.
+  for (const kind of ['aes', 'package', 'package-pbkdf2', ...(crypto.getCiphers().includes('bf-cfb') ? ['blowfish'] : [])]) {
+    const original = await encryptOdf(plain, password, kind)
+    const target = write(`Ledger ${kind}.ods`, original)
+    let asked = await call('workbook:open-path', target)
+    assert.deepEqual([asked.passwordRequired, asked.wrongPassword, asked.name], [true, false, path.basename(target)])
+    asked = await call('workbook:unlock', { token: asked.token, password: `${password}x` })
+    assert.equal(asked.wrongPassword, true, kind)
+    const opened = await call('workbook:unlock', { token: asked.token, password })
+    assert.deepEqual([opened.sourceFormat, opened.passwordProtected], ['ods', true])
+    assert.equal(opened.workbook.sheets[1].cells.A1.value, SECRET)
+
+    opened.workbook.sheets[0].cells.A1 = { value: 'edited' }
+    const saved = await call('workbook:save', saveRequest(opened))
+    assert.equal(saved.path, path.join(files, `Ledger ${kind}.xlsx`))
+    assert.match(saved.message, /with the password.*OpenDocument.*\.ods" was not changed\.$/)
+    assert.ok(read(target).equals(original))
+    assert.equal((await unlock('workbook:open-path', saved.path, password)).workbook.sheets[0].cells.A1.value, 'edited')
+  }
+  // The slow key step, 64 MB for Argon2id, stays off the thread that serves the windows.
+  assert.ok(!Object.keys(require.cache).some((file) => file.startsWith(path.join(__dirname, '..', 'node_modules', 'hash-wasm'))))
+
+  const target = write('Unchanged.ods', await encryptOdf(plain, 'pw', 'package'))
+  const opened = await unlock('workbook:open-path', target, 'pw')
+  nextSavePath = path.join(files, 'Unchanged copy.ods')
+  assert.equal((await call('workbook:save', saveRequest(opened, { saveAs: true, sourceUnmodified: true }))).passwordProtected, true)
+  assert.ok(read(nextSavePath).equals(read(target)), 'an unchanged copy keeps its encryption')
+  await call('workbook:save', saveRequest(opened, { sourceUnmodified: true, password: '' }))
+  assert.equal(asText(read(nextSavePath)), asText(plain), 'without its password it is an ordinary .ods')
+
+  // Damaged, and encrypted for a certificate: said as such, without asking for a password in vain.
+  const short = await JSZip.loadAsync(await encryptOdf(plain, 'pw', 'aes'))
+  short.file('styles.xml', Buffer.alloc(16))
+  short.file('content.xml', (await short.file('content.xml').async('nodebuffer')).subarray(0, -7))
+  await assert.rejects(decryptWorkbook(await short.generateAsync({ type: 'nodebuffer' }), 'pw'), { code: 'ENCRYPTED_DAMAGED' })
+  const certificate = await JSZip.loadAsync(await encryptOdf(plain, 'pw', 'aes'))
+  certificate.file('META-INF/manifest.xml', (await certificate.file('META-INF/manifest.xml').async('string')).replace(/<manifest:key-derivation[^>]*>/g, ''))
+  await assert.rejects(call('workbook:open-bytes', { name: 'Certificate.ods', data: await certificate.generateAsync({ type: 'nodebuffer' }) }), /Certificate\.ods: .*OpenPGP certificate/)
 })
 
 test('the document engine, which needs plain files on the disk, is not used for a protected workbook', async () => {
@@ -402,7 +446,7 @@ test('setting a password drops the readable recovery copy made before', async ()
 })
 
 test('nothing readable is left on the disk', () => {
-  const known = new Set(['Rich plain.xlsx', 'Change.xlsm', 'Plain.xls', 'Budget.csv', 'Export.csv', 'Export.ods', 'Later.xlsx'])
+  const known = new Set(['Rich plain.xlsx', 'Change.xlsm', 'Plain.xls', 'Budget.csv', 'Unchanged copy.ods', 'Export.csv', 'Export.ods', 'Later.xlsx'])
   for (const file of filesBelow(sandbox)) {
     if (known.has(path.basename(file))) continue
     const bytes = read(file)
