@@ -26,6 +26,10 @@ function runApp() {
   require('../electron/main.cjs')
   app.whenReady().then(async () => {
     while (!BrowserWindow.getAllWindows()[0]) await new Promise((resolve) => setTimeout(resolve, 20))
+    const { webContents } = BrowserWindow.getAllWindows()[0]
+    // The test connects once both windows show a page: Electron reports an error in a window
+    // that the DevTools protocol reaches while its page is still starting.
+    if (webContents.isLoading()) await new Promise((resolve) => webContents.once('did-finish-load', resolve))
     BrowserWindow.getAllWindows()[0].setBounds({ x: 0, y: 0, width: 1240, height: 860 })
     const program = new BrowserWindow({ x: 1290, y: 0, width: 480, height: 860, frame: false, webPreferences: { nodeIntegration: true, contextIsolation: false } })
     ipcMain.on('program-drag', (event, files) => event.sender.startDrag({ file: files[0], files, icon: path.join(root, 'public', 'brand-icon.png') }))
@@ -129,10 +133,7 @@ async function runTest() {
     const pages = () => fetch(`http://127.0.0.1:${port}/json/list`).then((answer) => answer.json(), () => []).then((all) => all.filter((target) => target.type === 'page'))
     let targets = []
     for (let k = 0; k < 200 && targets.length < 2; k += 1) { await pause(100); targets = (await pages()).filter((target) => target.url.endsWith('.html')) }
-    let quitting = false
     const window = await connect(targets.find((target) => !target.url.endsWith('program.html')), ({ method, params }) => {
-      // A window that is torn down reports that its scripts no longer start.
-      if (quitting) return
       if (method === 'Runtime.exceptionThrown') errors.push(params.exceptionDetails.exception?.description || params.exceptionDetails.text)
       if (method === 'Runtime.consoleAPICalled' && params.type === 'error') errors.push(params.args.map((arg) => arg.value || arg.description).join(' '))
     })
@@ -148,7 +149,7 @@ async function runTest() {
     }
     let taken = 0
     return {
-      quit: async () => { quitting = true; app.kill('SIGTERM'); await Promise.race([closed, pause(8000)]) },
+      quit: async () => { app.kill('SIGTERM'); await Promise.race([closed, pause(8000)]) },
       program, js, toast, until, call: window.call,
       shown: (title) => until(`document.querySelector('#editor.is-active') && document.querySelector('#loading-overlay')?.hidden && document.querySelector('#document-title').textContent === ${JSON.stringify(title)}`, title),
       stage: () => until(`document.querySelector('#loading-overlay')?.hidden && !document.querySelector('#welcome').hidden`, 'the start page'),
