@@ -31,7 +31,7 @@
     "productName": "simple",
     "executableName": "simple",
     "asar": true,
-    "asarUnpack": ["modules/shared/combine-worker.cjs"],
+    "asarUnpack": ["modules/shared/*-worker.cjs", "modules/pdf/vendor/mupdf/**"],
     "compression": "normal",
     "electronLanguages": [
       "en-US"

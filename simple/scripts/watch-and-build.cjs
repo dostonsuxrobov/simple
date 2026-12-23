@@ -78,10 +78,10 @@ async function rebuild() {
     // The launcher requires simple/shared directly, so a shared-only change still repackages.
     // Staging any mode also rebuilds the Combine worker; a shared-only or
     // launcher-only change must rebuild it on its own, because the worker
-    // bundles launcher and shared files (combineInputs in modules/manifest.json)
+    // bundles launcher and shared files (shared.workers in modules/manifest.json)
     // and verify.cjs rejects a stale one.
     if (modes.length) await run(process.execPath, [path.join(ROOT, 'scripts', 'sync-build.cjs'), `--modes=${modes.join(',')}`])
-    else if (shared || appFiles) await run(process.execPath, [path.join(ROOT, 'scripts', 'sync-build.cjs'), '--combine-only'])
+    else if (shared || appFiles) await run(process.execPath, [path.join(ROOT, 'scripts', 'sync-build.cjs'), '--workers-only'])
     await run(process.execPath, [path.join(ROOT, 'scripts', 'verify.cjs')])
     await run(process.execPath, [path.join(ROOT, 'scripts', 'prepare-portable-build.cjs')])
     await run(process.execPath, [electronBuilderCli(), '--win', 'portable', '--x64'])

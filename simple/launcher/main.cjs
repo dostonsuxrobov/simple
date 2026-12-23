@@ -21,6 +21,8 @@ const { getOfficeEngineStatus } = require('../shared/electron/office-engine.cjs'
 
 let mainWindow = null
 let combineBusy = false
+/** The tool that is working (Change many files, Mail merge), with its way to stop. */
+let toolWork = null
 /** Close was asked for during a Combine: done as soon as the PDF is saved. */
 let closeWhenCombined = false
 
@@ -55,6 +57,12 @@ function createWindow() {
     if (url !== mainWindow.webContents.getURL()) event.preventDefault()
   })
   mainWindow.on('close', (event) => {
+    if (toolWork) {
+      event.preventDefault()
+      const leave = dialog.showMessageBoxSync(mainWindow, { type: 'question', title: 'simple', buttons: ['Keep working', 'Stop and close'], defaultId: 0, cancelId: 0, noLink: true, message: 'Simple is still working on your files.', detail: 'Files that are finished stay. The rest is not made.' }) === 1
+      if (leave) { const work = toolWork; toolWork = null; work.abort(); setImmediate(() => mainWindow?.close()) }
+      return
+    }
     if (!combineBusy) return
     event.preventDefault()
     closeWhenCombined = true
@@ -76,7 +84,7 @@ async function buildInfo() {
 /** Combine reads one file after the other, so at most one password is being asked for. */
 let passwordQuestion = null
 let passwordQuestions = 0
-function askPassword(sender, name, wrong) {
+function askPassword(sender, name, wrong, note = 'Enter its password to add it. The combined PDF has no password.') {
   return new Promise((resolve) => {
     if (sender.isDestroyed()) { resolve(null); return }
     const id = passwordQuestions += 1
@@ -88,11 +96,40 @@ function askPassword(sender, name, wrong) {
     const gone = () => answer(null)
     sender.once('destroyed', gone)
     passwordQuestion = { id, sender, answer }
-    sender.send('launcher:password-wanted', { id, name, wrong })
+    sender.send('launcher:password-wanted', { id, name, wrong, note })
   })
 }
 
+/** The home screen's tools; each file exports `actions`: name → (payload, context) => plain result. */
+const TOOLS = Object.freeze({ batch: () => require('./batch-main.cjs'), merge: () => require('./merge-main.cjs') })
+
+async function runToolAction(event, tool, action, payload) {
+  const send = (channel, value) => { if (!event.sender.isDestroyed()) event.sender.send(channel, value) }
+  const working = action === 'run'
+  if (working && (toolWork || combineBusy)) return { ok: false, code: 'BUSY', message: 'Wait for the current work to finish.' }
+  const stop = working ? new AbortController() : null
+  if (working) toolWork = stop
+  try {
+    const actions = Object.hasOwn(TOOLS, tool) ? TOOLS[tool]().actions : {}
+    if (action === 'stop') { toolWork?.abort(); return { ok: true } }
+    if (!Object.hasOwn(actions, action)) throw new CombineError('INVALID', 'Unknown tool.')
+    const result = await actions[action](payload, {
+      owner: BrowserWindow.fromWebContents(event.sender),
+      signal: stop?.signal,
+      askPassword: (name, wrong, note) => askPassword(event.sender, name, wrong, note),
+      progress: (progress) => send('launcher:tool-progress', { tool, progress }),
+      open: (paths) => launchValidatedPaths(paths),
+    })
+    return { ok: true, ...result }
+  } catch (error) {
+    return { ok: false, ...serializeError(error) }
+  } finally {
+    if (working && toolWork === stop) toolWork = null
+  }
+}
+
 function registerIpc() {
+  ipcMain.handle('launcher:tool', runToolAction)
   ipcMain.handle('launcher:info', buildInfo)
   ipcMain.handle('launcher:combine-add', async (event, paths) => {
     try {
@@ -113,7 +150,7 @@ function registerIpc() {
     if (passwordQuestion?.id === id && passwordQuestion.sender === event.sender) passwordQuestion.answer(password)
   })
   ipcMain.handle('launcher:combine-save', async (event, entries) => {
-    if (combineBusy) return combineFailure(new CombineError('BUSY', 'Wait for the current PDF to finish.'))
+    if (combineBusy || toolWork) return combineFailure(new CombineError('BUSY', 'Wait for the current work to finish.'))
     combineBusy = true
     try {
       if (!Array.isArray(entries) || entries.length < 2) throw new CombineError('INVALID', 'Add at least two files.')

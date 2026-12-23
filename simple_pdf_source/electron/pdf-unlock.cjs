@@ -1,16 +1,10 @@
 'use strict'
 
-const fs = require('node:fs')
-const path = require('node:path')
-const { pathToFileURL } = require('node:url')
 const { codedError } = require('./pdf-problems.cjs')
 
 // pdf-lib cannot edit encrypted files, so unlock a copy with mupdf: authenticate,
 // then rewrite without encryption. The original file is never touched.
-async function loadMupdf() {
-  const bundled = path.join(__dirname, '../vendor/mupdf/dist/mupdf.js')
-  return import(pathToFileURL(fs.existsSync(bundled) ? bundled : require.resolve('mupdf')).href)
-}
+const { loadMupdf } = require('./mupdf-loader.cjs')
 
 const ENCRYPT = Buffer.from('/Encrypt')
 const PDF_WHITESPACE = new Set([0x00, 0x09, 0x0a, 0x0c, 0x0d, 0x20])

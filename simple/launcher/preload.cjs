@@ -13,7 +13,12 @@ contextBridge.exposeInMainWorld('simpleLauncher', {
     return () => ipcRenderer.removeListener('launcher:combine-progress', listener)
   },
   onPasswordWanted: (callback) => {
-    ipcRenderer.on('launcher:password-wanted', (_event, { id, name, wrong }) => callback(name, wrong, (password) => ipcRenderer.send('launcher:password-answer', id, password)))
+    ipcRenderer.on('launcher:password-wanted', (_event, { id, name, wrong, note }) => callback(name, wrong, note, (password) => ipcRenderer.send('launcher:password-answer', id, password)))
+  },
+  /** One of the home screen's tools ('batch' or 'merge'); answers {ok, …} or {ok: false, message}. */
+  tool: (tool, action, payload) => ipcRenderer.invoke('launcher:tool', tool, action, payload),
+  onToolProgress: (tool, callback) => {
+    ipcRenderer.on('launcher:tool-progress', (_event, message) => { if (message.tool === tool) callback(message.progress) })
   },
   recent: () => ipcRenderer.invoke('launcher:recent'),
   forgetRecent: (filePath) => ipcRenderer.invoke('launcher:recent-forget', filePath),

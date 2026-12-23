@@ -150,15 +150,17 @@ for (const mode of MODES) {
 }
 
 const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'modules', 'manifest.json'), 'utf8'))
-// The bundled Combine worker records every source esbuild read for it.
-const combineInputs = manifest.shared?.combineInputs
-assert.ok(combineInputs && Object.keys(combineInputs).length, 'The Combine worker was built by an older sync; run npm run sync.')
-for (const [source, recorded] of Object.entries(combineInputs)) {
-  let current = null
-  try { current = crypto.createHash('sha256').update(fs.readFileSync(path.join(ROOT, source))).digest('hex') } catch {}
-  assert.equal(current, recorded, `Combine is stale (${source}); run npm run sync.`)
+// Each bundled launcher worker records every source esbuild read for it.
+for (const name of ['combine', 'batch', 'merge']) {
+  const worker = manifest.shared?.workers?.[name]
+  assert.ok(worker && Object.keys(worker.inputs).length, `The ${name} worker was built by an older sync; run npm run sync.`)
+  for (const [source, recorded] of Object.entries(worker.inputs)) {
+    let current = null
+    try { current = crypto.createHash('sha256').update(fs.readFileSync(path.join(ROOT, source))).digest('hex') } catch {}
+    assert.equal(current, recorded, `The ${name} worker is stale (${source}); run npm run sync.`)
+  }
+  assert.equal(worker.hash, crypto.createHash('sha256').update(fs.readFileSync(path.join(ROOT, 'modules', 'shared', `${name}-worker.cjs`))).digest('hex'), `The bundled ${name} worker differs from the manifest.`)
 }
-assert.equal(manifest.shared?.combineWorkerHash, crypto.createHash('sha256').update(fs.readFileSync(path.join(ROOT, 'modules', 'shared', 'combine-worker.cjs'))).digest('hex'), 'The bundled Combine worker differs from the manifest.')
 assert.deepEqual(Object.keys(manifest.modules).sort(), [...MODES].sort())
 assert.deepEqual(Object.keys(SOURCE_BY_MODE).sort(), [...MODES].sort())
 for (const mode of MODES) {

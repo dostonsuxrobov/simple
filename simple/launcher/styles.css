@@ -41,6 +41,7 @@ main { height: calc(100% - 40px); overflow: auto; padding: 28px 32px; position: 
 #more-menu { width: 240px; padding: 4px; position: absolute; right: 0; top: calc(100% + 6px); z-index: 10; display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--popover); color: var(--popover-foreground); box-shadow: var(--shadow-md); }
 #more-menu[hidden] { display: none; }
 #more-menu button { width: 100%; padding: 8px; border-radius: var(--radius-sm); background: transparent; color: inherit; text-align: left; }
+#more-menu button[hidden] { display: none; }
 #more-menu button:hover { background: var(--accent); }
 #more-menu button.muted { color: var(--muted-foreground); }
 #more-menu p { margin: 0; padding: 6px 8px; color: var(--muted-foreground); font-size: 11px; font-weight: 500; }
@@ -73,16 +74,16 @@ main { height: calc(100% - 40px); overflow: auto; padding: 28px 32px; position: 
 html[data-packaged="false"] #register,
 html[data-packaged="false"] #unregister { opacity: .5; }
 
-#combine-dialog { width: min(760px, calc(100vw - 48px)); max-height: calc(100vh - 74px); padding: 24px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--background); color: var(--foreground); box-shadow: var(--shadow-lg); }
-#combine-dialog::backdrop { background: rgb(0 0 0 / .5); }
+.tool-dialog { width: min(760px, calc(100vw - 48px)); max-height: calc(100vh - 74px); padding: 24px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--background); color: var(--foreground); box-shadow: var(--shadow-lg); }
+.tool-dialog::backdrop { background: rgb(0 0 0 / .5); }
 .combine-header { display: flex; justify-content: space-between; align-items: start; gap: 20px; }
 .combine-header h2 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -.01em; }
 .combine-header p { margin: 6px 0 0; }
 .combine-header p, .combine-hint { color: var(--muted-foreground); line-height: 1.5; }
 .combine-hint { font-size: 12px; }
-#combine-close { width: 28px; height: 28px; padding: 0; color: var(--muted-foreground); font-size: 18px; line-height: 1; }
+.tool-close { width: 28px; height: 28px; padding: 0; color: var(--muted-foreground); font-size: 18px; line-height: 1; }
 .combine-list-head { padding: 16px 160px 8px 0; display: flex; justify-content: space-between; color: var(--muted-foreground); font-size: 12px; font-weight: 500; }
-#combine-list { max-height: 300px; margin: 0; padding: 0; list-style: none; overflow: auto; border-top: 1px solid var(--border); }
+.tool-list { max-height: 300px; margin: 0; padding: 0; list-style: none; overflow: auto; border-top: 1px solid var(--border); }
 .combine-row { padding: 10px 0; display: flex; align-items: center; gap: 8px; border-bottom: 1px solid var(--border); }
 .combine-name { min-width: 0; flex: 1; }
 .combine-name strong { display: block; overflow: hidden; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
@@ -92,10 +93,10 @@ html[data-packaged="false"] #unregister { opacity: .5; }
 .combine-row .text-button { min-width: 26px; padding: 6px; }
 .combine-footer { padding-top: 16px; display: flex; align-items: center; gap: 12px; }
 #combine-count { flex: 1; color: var(--muted-foreground); font-size: 12px; }
-#combine-message { min-height: 18px; font-size: 12px; white-space: pre-wrap; }
-#combine-message[data-kind="error"] { color: var(--destructive); }
-#combine-empty { padding: 28px; color: var(--muted-foreground); text-align: center; }
-#combine-dialog button:disabled { opacity: .5; }
+.tool-message { min-height: 18px; font-size: 12px; white-space: pre-wrap; }
+.tool-message[data-kind="error"] { color: var(--destructive); }
+.tool-empty { padding: 28px; color: var(--muted-foreground); text-align: center; }
+.tool-dialog button:disabled { opacity: .5; }
 #password-dialog { width: min(420px, calc(100vw - 48px)); padding: 24px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--background); color: var(--foreground); box-shadow: var(--shadow-lg); }
 #password-dialog::backdrop { background: rgb(0 0 0 / .5); }
 #password-dialog h2 { margin: 0 0 8px; font-size: 16px; font-weight: 600; }
@@ -103,7 +104,15 @@ html[data-packaged="false"] #unregister { opacity: .5; }
 #password-dialog input { width: 100%; height: 36px; padding: 0 12px; border: 1px solid var(--input); border-radius: var(--radius-md); background: var(--background); color: inherit; font: inherit; }
 #password-dialog #password-wrong { margin: 8px 0 0; color: var(--destructive); }
 #password-dialog .combine-footer { justify-content: flex-end; gap: 8px; margin-top: 18px; }
-button:focus-visible, input:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+/* The other tools of the home screen (batch.js, merge.js). */
+.tool-options { padding: 16px 0 4px; display: grid; grid-template-columns: 130px minmax(0, 1fr); align-items: center; gap: 10px 14px; }
+.tool-options > label { color: var(--muted-foreground); }
+.tool-dialog select, .tool-dialog input:not([type="checkbox"]) { min-width: 0; height: 32px; padding: 0 10px; border: 1px solid var(--input); border-radius: var(--radius-md); background: var(--background); color: inherit; font: inherit; }
+.tool-dialog input[type="checkbox"] { accent-color: var(--primary); }
+.tool-inline { min-width: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tool-path { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-dialog progress { width: 100%; height: 4px; accent-color: var(--primary); }
+button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
 
 @media (prefers-reduced-motion: reduce) {
   * { transition-duration: .01ms !important; }

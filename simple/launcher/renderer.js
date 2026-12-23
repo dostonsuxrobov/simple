@@ -160,8 +160,8 @@ $('#combine-save').addEventListener('click', async () => {
   finally { combining = false; renderCombine() }
 })
 const passwordDialog = $('#password-dialog')
-window.simpleLauncher.onPasswordWanted((name, wrong, answer) => {
-  $('#password-text').textContent = `“${name}” is password-protected. Enter its password to add it. The combined PDF has no password.`
+window.simpleLauncher.onPasswordWanted((name, wrong, note, answer) => {
+  $('#password-text').textContent = `“${name}” is password-protected. ${note}`
   $('#password-wrong').hidden = !wrong
   $('#password-input').value = ''
   passwordDialog.returnValue = ''
@@ -219,7 +219,7 @@ $('#unregister').addEventListener('click', () => run(
 $('#minimize').addEventListener('click', () => window.simpleLauncher.minimize())
 $('#close').addEventListener('click', () => window.simpleLauncher.close())
 document.addEventListener('keydown', (event) => {
-  if (event.ctrlKey && event.key.toLowerCase() === 'o' && !combineDialog.open) {
+  if (event.ctrlKey && event.key.toLowerCase() === 'o' && !$('dialog[open]')) {
     event.preventDefault()
     $('#open').click()
   }

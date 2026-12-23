@@ -185,28 +185,41 @@ async function stageMode(mode, lockHash) {
   }
 }
 
+/** The launcher's background workers, each bundled into modules/shared/<name>-worker.cjs. */
+const LAUNCHER_WORKERS = ['combine', 'batch', 'merge']
+
+/** The PDF workspace finds MuPDF beside its own backend; a worker is told where it is (launcher/tool-mupdf.cjs). */
+const workerMupdf = {
+  name: 'worker-mupdf',
+  setup(build) { build.onResolve({ filter: /[\\/]mupdf-loader\.cjs$/ }, () => ({ path: path.join(ROOT, 'launcher', 'tool-mupdf.cjs') })) },
+}
+
 /**
- * Bundles the launcher's Combine worker into modules/shared/combine-worker.cjs
- * and records the hash of every file esbuild read for it (launcher, shared
- * I/O and workspace sources), so verify.cjs notices any change that would
- * make the bundled worker stale.
- * @returns {Promise<{combineInputs: Record<string, string>, combineWorkerHash: string}>}
+ * Bundles the launcher's workers and records the hash of every file esbuild
+ * read for them (launcher, shared I/O and workspace sources), so verify.cjs
+ * notices any change that would make a bundled worker stale.
+ * @returns {Promise<{workers: Record<string, {inputs: Record<string, string>, hash: string}>}>}
  */
-async function bundleCombineWorker() {
-  const outfile = path.join(MODULES_ROOT, 'shared', 'combine-worker.cjs')
-  const result = await esbuild.build({
-    entryPoints: [path.join(ROOT, 'launcher', 'combine-worker.cjs')],
-    outfile,
-    bundle: true, platform: 'node', format: 'cjs', target: 'node22', legalComments: 'none',
-    metafile: true,
-  })
-  const inputs = Object.keys(result.metafile.inputs)
-    .map((input) => path.resolve(process.cwd(), input))
-    .filter((input) => !input.split(path.sep).includes('node_modules'))
-    .sort()
-  const combineInputs = {}
-  for (const input of inputs) combineInputs[path.relative(ROOT, input).replaceAll('\\', '/')] = await sha256File(input)
-  return { combineInputs, combineWorkerHash: await sha256File(outfile) }
+async function bundleLauncherWorkers() {
+  const workers = {}
+  for (const name of LAUNCHER_WORKERS) {
+    const outfile = path.join(MODULES_ROOT, 'shared', `${name}-worker.cjs`)
+    const result = await esbuild.build({
+      entryPoints: [path.join(ROOT, 'launcher', `${name}-worker.cjs`)],
+      outfile,
+      bundle: true, platform: 'node', format: 'cjs', target: 'node22', legalComments: 'none',
+      external: ['electron'], plugins: [workerMupdf],
+      metafile: true,
+    })
+    const inputs = {}
+    const files = Object.keys(result.metafile.inputs)
+      .map((input) => path.resolve(process.cwd(), input))
+      .filter((input) => !input.split(path.sep).includes('node_modules'))
+      .sort()
+    for (const input of files) inputs[path.relative(ROOT, input).replaceAll('\\', '/')] = await sha256File(input)
+    workers[name] = { inputs, hash: await sha256File(outfile) }
+  }
+  return { workers }
 }
 
 async function readManifest() {
@@ -231,25 +244,25 @@ async function main() {
     try { await fs.access(path.join(sourceRoot, 'package.json')) } catch { throw new Error(`Missing ${mode} source at ${sourceRoot}`) }
   }
 
-  const combineOnly = process.argv.includes('--combine-only')
+  const workersOnly = process.argv.includes('--workers-only')
   const previous = await readManifest()
   let modules = previous.modules || {}
-  if (!combineOnly) {
+  if (!workersOnly) {
     const lockEntries = await Promise.all(modes.map(async (mode) => [mode, await ensureDependencies(sourceRoots[mode])]))
     const lockHashes = Object.fromEntries(lockEntries)
     const results = await Promise.all(modes.map(async (mode) => [mode, await stageMode(mode, lockHashes[mode])]))
     modules = { ...modules, ...Object.fromEntries(results) }
   }
-  const combine = await bundleCombineWorker()
+  const shared = await bundleLauncherWorkers()
   const manifest = {
     schemaVersion: 1,
     generatedAt: new Date().toISOString(),
     modules,
-    shared: combine,
+    shared,
   }
   await fs.writeFile(path.join(MODULES_ROOT, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
   await fs.rm(path.join(ROOT, '.stage'), { recursive: true, force: true })
-  console.log(combineOnly ? `\nRebuilt the Combine worker in ${MODULES_ROOT}` : `\nSynchronized ${modes.join(', ')} into ${MODULES_ROOT}`)
+  console.log(workersOnly ? `\nRebuilt the launcher's workers in ${MODULES_ROOT}` : `\nSynchronized ${modes.join(', ')} into ${MODULES_ROOT}`)
 }
 
 main().catch((error) => {
