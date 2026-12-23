@@ -38,7 +38,7 @@ function pictureMaker() {
     window.webContents.session.webRequest.onBeforeRequest((details, answer) => answer({ cancel: !/^(?:blob|data|about):/.test(details.url) }))
     ipcMain.removeListener('picture:made', made)
     ipcMain.on('picture:made', made)
-    await window.loadURL('about:blank')
+    await window.loadURL('data:text/html,')
   }
   return {
     /** @returns {Promise<{bytes: Uint8Array, pages: number}>} */
