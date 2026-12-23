@@ -309,6 +309,9 @@ const PICTURES: Array<[string, string, (bytes: Uint8Array) => boolean]> = [
 const NAMED = /\/(?:image|hyperlink|chart|chartEx|diagram(?:Data|Layout|QuickStyle|Colors)|package|oleObject|header|footer|video|audio|media|aFChunk|control|subDocument|frame)$/i;
 /** Never in an edited .docx: macros would not be allowed, and a signature is no longer true. */
 const LEFT_OUT = /\/(?:vbaProject|wordVbaData|keyMapCustomizations|digital-signature\/origin)$/i;
+/** The same parts by name and content type, for a file where nothing links to them. */
+const LEFT_OUT_PART = /(?:^|\/)(?:vbaProject\w*\.bin|vbaData\w*\.xml)$|^_xmlsignatures\//i;
+const LEFT_OUT_TYPE = /vbaProject|vbaData|digital-signature/i;
 const COMMENT_TYPES = /\/(?:comments|commentsExtended|commentsIds|commentsExtensible|people)$/;
 const CHANGES = /^w:(?:ins|del|moveFrom|moveTo|rPrChange|pPrChange|tblPrChange|tblPrExChange|trPrChange|tcPrChange|sectPrChange|tblGridChange|numberingChange|cellIns|cellDel|cellMerge)$/;
 
@@ -802,6 +805,8 @@ class PackageMerge {
     const after = await this.reachable();
     const types = child(this.types, "Types")!;
     for (const name of before) if (!after.has(name)) { this.zip.remove(name); this.zip.remove(relationshipsPath(name)); }
+    const barred = new Set(elements(types).filter((kid) => kid.name === "Override" && LEFT_OUT_TYPE.test(attribute(kid, "ContentType") ?? "")).map((kid) => (attribute(kid, "PartName") ?? "").slice(1).toLowerCase()));
+    for (const name of Object.keys(this.zip.files)) if (!after.has(name) && (LEFT_OUT_PART.test(name) || barred.has(name.toLowerCase()))) this.zip.remove(name);
     for (const folder of Object.keys(this.zip.files).filter((name) => this.zip.files[name].dir)) if (!Object.keys(this.zip.files).some((name) => name !== folder && name.startsWith(folder))) this.zip.remove(folder);
     for (const name of after) if (!this.zip.file(name) && !before.has(name)) throw new MergeError("A part of the file is missing.");
     types.kids = types.kids.filter((kid) => !isElement(kid) || kid.name !== "Override" || this.zip.file(decodeURIComponent((attribute(kid, "PartName") ?? "").slice(1))));

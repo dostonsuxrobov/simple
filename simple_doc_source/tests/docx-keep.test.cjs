@@ -252,6 +252,15 @@ test('macros and signatures never get into an edited file', async () => {
   })
   const names = Object.keys((await JSZip.loadAsync(bytes)).files)
   assert.deepEqual(names.filter((name) => /vba|signature/i.test(name)), [])
+
+  // Parts that nothing links to, as some programs leave them.
+  const loose = await edited('last', (doc) => type(doc, 'The end', ' really'), {
+    parts: { 'word/vbaProject.bin': Buffer.from('macros'), 'word/vbaData.xml': '<x/>', '_xmlsignatures/sig1.xml': '<x/>', 'word/other.bin': Buffer.from('macros') },
+    types: '<Default Extension="bin" ContentType="application/vnd.ms-office.vbaProject"/><Override PartName="/word/other.bin" ContentType="application/vnd.ms-office.vbaProjectSignature"/>',
+  })
+  const zip = await JSZip.loadAsync(loose.bytes)
+  assert.deepEqual(Object.keys(zip.files).filter((name) => /vba|signature|other/i.test(name)), [])
+  assert.doesNotMatch(await zip.file('[Content_Types].xml').async('string'), /other\.bin|macroEnabled/)
 })
 
 test('comments and tracked changes made here go into the original paragraph', async () => {
