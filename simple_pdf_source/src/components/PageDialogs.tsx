@@ -13,19 +13,26 @@ interface DialogProps {
   children: ReactNode
   /** An extra action at the left of the footer. */
   extra?: ReactNode
+  /** Leave out the Cancel button when the other two already say it all. */
+  noCancel?: boolean
   onSubmit: () => void
   onClose: () => void
 }
 
 /** A modal form: Tab stays inside, Escape closes, Enter confirms. */
-export function Dialog({ title, submitLabel, submitDisabled, destructive, width = 440, children, extra, onSubmit, onClose }: DialogProps) {
+export function Dialog({ title, submitLabel, submitDisabled, destructive, width = 440, children, extra, noCancel, onSubmit, onClose }: DialogProps) {
   const formRef = useRef<HTMLFormElement>(null)
   useEffect(() => {
     const before = document.activeElement as HTMLElement | null
     const form = formRef.current
     const first = form?.querySelector<HTMLElement>('[data-autofocus]') || form?.querySelector<HTMLElement>('.dialog-body input:not([type=radio]):not([type=checkbox]), .dialog-body select, .dialog-body textarea, .dialog-body input')
     first?.focus()
-    return () => { if (before?.isConnected) before.focus({ preventScroll: true }) }
+    // The click that led here may still hand the focus to the page behind.
+    const keepInside = (event: FocusEvent) => {
+      if (form && event.target instanceof Node && !form.contains(event.target)) first?.focus()
+    }
+    document.addEventListener('focusin', keepInside)
+    return () => { document.removeEventListener('focusin', keepInside); if (before?.isConnected) before.focus({ preventScroll: true }) }
   }, [])
 
   function keepFocus(event: KeyboardEvent<HTMLFormElement>) {
@@ -55,8 +62,8 @@ export function Dialog({ title, submitLabel, submitDisabled, destructive, width 
         <footer>
           {extra}
           <span className="footer-space" />
-          <Button variant="secondary" onClick={onClose}>Cancel</Button>
-          <button type="submit" className={`ui-button${destructive ? ' destructive' : ''}`} disabled={submitDisabled}>{submitLabel}</button>
+          {!noCancel && <Button variant="secondary" onClick={onClose}>Cancel</Button>}
+          <button type="submit" data-autofocus={noCancel || undefined} className={`ui-button${destructive ? ' destructive' : ''}`} disabled={submitDisabled}>{submitLabel}</button>
         </footer>
       </form>
     </div>
@@ -278,6 +285,70 @@ export function ProtectDialog({ onSubmit, onClose }: { onSubmit: (submit: Protec
       )}
       {problem && <p className="dialog-error" role="alert">{problem}</p>}
       <p className="ui-hint">AES-256. A lost password cannot be recovered. The open document is not changed.</p>
+    </Dialog>
+  )
+}
+
+/** Asked once after a signature was placed. Enter and Escape both mean no. */
+export function CertifyQuestion({ onCertify, onClose }: { onCertify: () => void; onClose: () => void }) {
+  return (
+    <Dialog title="Certify the document too?" submitLabel="No, only the signature" noCancel extra={<Button variant="secondary" onClick={onCertify}>Certify…</Button>} onSubmit={onClose} onClose={onClose}>
+      <p>Your signature is on the page. That is all most documents need.</p>
+      <p className="ui-hint">Certifying adds a digital certificate to a copy, so readers can check that nothing was changed afterwards. You can do it later under Fill &amp; sign.</p>
+    </Dialog>
+  )
+}
+
+export interface CertifySubmit { password: string; reason: string; lock: boolean }
+
+export function CertifyDialog({ onSubmit, onClose }: { onSubmit: (submit: CertifySubmit) => Promise<string | null>; onClose: () => void }) {
+  const [file, setFile] = useState<string | null>(null)
+  const [creating, setCreating] = useState(false)
+  const [name, setName] = useState('')
+  const [password, setPassword] = useState('')
+  const [repeat, setRepeat] = useState('')
+  const [reason, setReason] = useState('')
+  const [lock, setLock] = useState(false)
+  const [working, setWorking] = useState(false)
+  const [problem, setProblem] = useState('')
+  useEffect(() => { void window.simple.certificateFile(false).then((found) => setFile(found?.name ?? null)) }, [])
+
+  async function run(work: () => Promise<string | null | void>) {
+    setProblem('')
+    setWorking(true)
+    try { setProblem((await work()) || '') } catch (error) { setProblem(error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '') : String(error)) } finally { setWorking(false) }
+  }
+  const choose = () => run(async () => { const found = await window.simple.certificateFile(true); if (found) { setFile(found.name); setPassword('') } })
+  const create = () => run(async () => {
+    const made = await window.simple.createCertificate({ name: name.trim(), password })
+    if (made) { setFile(made.name); setCreating(false) }
+  })
+  const mismatch = Boolean(repeat) && password !== repeat
+
+  if (creating) {
+    return (
+      <Dialog key="create" title="Create a certificate" submitLabel={working ? 'Creating…' : 'Create and save'} submitDisabled={working || !name.trim() || password.length < 6 || password !== repeat} extra={<Button variant="ghost" onClick={() => { setCreating(false); setProblem('') }}>Back</Button>} onSubmit={() => { void create() }} onClose={onClose}>
+        <label className="dialog-field"><span>Your name</span><input className="ui-input" data-autofocus value={name} maxLength={64} onChange={(event) => setName(event.target.value)} /></label>
+        <div className="dialog-row">
+          <label className="dialog-field"><span>Password (6 characters or more)</span><input className="ui-input" type="password" autoComplete="new-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>
+          <label className="dialog-field"><span>Repeat</span><input className="ui-input" type="password" autoComplete="new-password" value={repeat} aria-invalid={mismatch} onChange={(event) => setRepeat(event.target.value)} /></label>
+        </div>
+        {(problem || mismatch) && <p className="dialog-error" role="alert">{problem || 'The two passwords are not the same.'}</p>}
+        <p className="ui-hint">A certificate you make yourself shows whether a document was changed, but no authority confirms your name: other programs call the signer unknown. For official papers use one from a certificate authority.</p>
+      </Dialog>
+    )
+  }
+  return (
+    <Dialog key="certify" title="Certify a copy" submitLabel={working ? 'Certifying…' : 'Certify and save copy'} submitDisabled={working || !file} onSubmit={() => { void run(() => onSubmit({ password, reason: reason.trim(), lock })) }} onClose={onClose}>
+      <div className="dialog-field">
+        <span>Certificate</span>
+        <div className="certificate-file"><strong title={file ?? undefined}>{file ?? 'None chosen'}</strong><Button variant="secondary" onClick={() => { void choose() }}>Choose…</Button><Button variant="secondary" onClick={() => { setPassword(''); setRepeat(''); setProblem(''); setCreating(true) }}>Create…</Button></div>
+      </div>
+      <label className="dialog-field"><span>Password of the certificate</span><input className="ui-input" data-autofocus type="password" autoComplete="off" value={password} onChange={(event) => setPassword(event.target.value)} /></label>
+      <label className="dialog-field"><span>Reason (optional)</span><input className="ui-input" value={reason} maxLength={500} placeholder="I approve this document" onChange={(event) => setReason(event.target.value)} /></label>
+      <label className="dialog-check"><input type="checkbox" checked={lock} onChange={(event) => setLock(event.target.checked)} /> Lock the copy: no comments, form entries or other changes allowed</label>
+      {problem && <p className="dialog-error" role="alert">{problem}</p>}
+      <p className="ui-hint">The open document stays as it is and can still be changed. Your password is not kept.</p>
     </Dialog>
   )
 }

@@ -3850,3 +3850,5 @@ body[data-dragging-pages] * { cursor: grabbing !important; }
 .form-field-box > i { position: absolute; right: -5px; bottom: -5px; width: 9px; height: 9px; border: 1px solid var(--foreground); border-radius: 2px; background: var(--background); cursor: nwse-resize; opacity: 0; }
 .form-field-box:hover > i, .form-field-box:focus > i { opacity: 1; }
 .dialog-field textarea.ui-input { height: auto; padding: 6px 8px; resize: vertical; line-height: 1.45; }
+.certificate-file { display: flex; align-items: center; gap: 8px; }
+.certificate-file > strong { flex: 1; min-width: 0; overflow: hidden; font-size: 13px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }

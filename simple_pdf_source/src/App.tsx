@@ -30,8 +30,8 @@ import { CommentsPanel } from './components/CommentsPanel'
 import { CompareView } from './components/CompareView'
 import { OrganizePages } from './components/OrganizePages'
 import {
-  CompressDialog, CropDialog, FormFieldDialog, HeaderFooterDialog, LinkDialog, ProtectDialog, RedactDialog, SplitDialog, WatermarkDialog,
-  type LinkTarget, type PageMarkSubmit, type ProtectSubmit, type SplitPart,
+  CertifyDialog, CertifyQuestion, CompressDialog, CropDialog, FormFieldDialog, HeaderFooterDialog, LinkDialog, ProtectDialog, RedactDialog, SplitDialog, WatermarkDialog,
+  type CertifySubmit, type LinkTarget, type PageMarkSubmit, type ProtectSubmit, type SplitPart,
 } from './components/PageDialogs'
 import { ToolOptions } from './components/ToolOptions'
 import { GROUP_TOOLS, ToolRail, groupForTool, type RailAction, type ToolGroup } from './components/ToolRail'
@@ -460,7 +460,7 @@ async function normalizeImageOrientation(dataUrl: string, displayRotation: numbe
   return canvas.toDataURL('image/png')
 }
 
-type PageDialog = 'header-footer' | 'watermark' | 'crop' | 'protect' | 'compress' | 'split' | 'redact'
+type PageDialog = 'header-footer' | 'watermark' | 'crop' | 'protect' | 'compress' | 'split' | 'redact' | 'certify'
 
 /** Colour and line of each markup tool, as last chosen. */
 type MarkStyles = Record<string, { color: [number, number, number]; thickness: number }>
@@ -556,6 +556,9 @@ export default function App() {
   const [author, setAuthor] = useState(commentAuthor)
   const [pageDialog, setPageDialog] = useState<PageDialog | null>(null)
   const [linkDialog, setLinkDialog] = useState<LinkTarget | null>(null)
+  /** Asked once per document, after its first signature is placed. */
+  const [certifyQuestion, setCertifyQuestion] = useState(false)
+  const certifyAskedRef = useRef(false)
   const [fieldDialog, setFieldDialog] = useState<(FormFieldTarget & { pageIndex: number; rect?: PdfRect; rotation?: number }) | null>(null)
   /** The question the last option button belonged to: the next one is most likely its next choice. */
   const lastRadioGroupRef = useRef('')
@@ -1190,6 +1193,7 @@ export default function App() {
     setSaveReport(null)
     startJournal(null)
     setDocumentFile(null)
+    setCertifyQuestion(false)
     setBytes(null)
     setDocumentError('')
     setPasswordProtected(false)
@@ -1278,6 +1282,8 @@ export default function App() {
     setDocumentUpdating(false)
     setBytes(base)
     setPasswordProtected(false)
+    certifyAskedRef.current = false
+    setCertifyQuestion(false)
     setDirty(file.converted || Boolean(restored))
     setPageIndex(0)
     setActiveSearchMatch(null)
@@ -2559,6 +2565,30 @@ export default function App() {
     }
   }
 
+  /** Resolves to what went wrong, so the dialog can stay open for another try. */
+  async function saveCertifiedCopy(options: CertifySubmit): Promise<string | null> {
+    if (!documentFile) return null
+    if (documentOperationRef.current) return 'Please wait for the current document operation to finish.'
+    documentOperationRef.current = true
+    try {
+      const saved = await window.simple.saveCertified(await preparedBytes(), `${withoutExtension(documentFile.name)} (certified)`, { ...options, pageIndex })
+      if (!saved) return null
+      setPageDialog(null)
+      showToast(`Certified copy saved, signed by ${saved.signer}`, 'Show file', () => window.simple.showItem(saved.path))
+      return null
+    } catch (error) {
+      return errorMessage(error)
+    } finally {
+      documentOperationRef.current = false
+    }
+  }
+
+  function openCertify() {
+    if (documentFile?.signatureDetected) showToast('This PDF is already signed. Certifying it again would break the signature it has.')
+    else if (passwordProtected) showToast('Password-protected PDFs are read-only in this version.')
+    else setPageDialog('certify')
+  }
+
   function saveProtectedCopy(options: ProtectSubmit) {
     setPageDialog(null)
     void withPreparedOutput('Protecting…', async (output, name) => {
@@ -2745,7 +2775,11 @@ export default function App() {
     setOverlays((current) => upsertObjectEdit(current, edit))
     setObjectEdit(null)
     setDirty(true)
-    if (announce) showToast(edit.dataUrl ? `${edit.label} updated` : `${edit.label} removed`)
+    if (edit.label === 'Signature' && edit.dataUrl && !edit.overlayId && !certifyAskedRef.current && !documentFile?.signatureDetected) {
+      certifyAskedRef.current = true
+      setCertifyQuestion(true)
+    }
+    if (announce) showToast(edit.dataUrl ? `${edit.label} ${edit.label === 'Signature' && !edit.overlayId ? 'placed' : 'updated'}` : `${edit.label} removed`)
   }
 
   function commitObjectEdit() {
@@ -3686,8 +3720,8 @@ export default function App() {
       else if (event.ctrlKey || event.metaKey) event.preventDefault()
       return
     }
-    if (pageDialog || linkDialog || fieldDialog) {
-      if (event.key === 'Escape') { event.preventDefault(); setPageDialog(null); setLinkDialog(null); setFieldDialog(null) }
+    if (pageDialog || linkDialog || fieldDialog || (certifyQuestion && !busy && !documentUpdating)) {
+      if (event.key === 'Escape') { event.preventDefault(); setCertifyQuestion(false); setPageDialog(null); setLinkDialog(null); setFieldDialog(null) }
       else if (event.ctrlKey || event.metaKey) event.preventDefault()
       return
     }
@@ -4098,6 +4132,7 @@ export default function App() {
             onAddImage={() => { void addImageObject() }}
             onPageMark={setPageDialog}
             redactionCount={redactionMarks.length}
+            onCertify={openCertify}
             onApplyRedactions={() => setPageDialog('redact')}
             onClearRedactions={() => {
               const snapshot = currentSnapshot()
@@ -4342,11 +4377,15 @@ export default function App() {
           case 'watermark': return <WatermarkDialog scope={scope} onSubmit={applyPageMarks} onRemove={() => remove('watermark')} onClose={close} />
           case 'crop': return <CropDialog scope={scope} onSubmit={applyPageMarks} onClose={close} />
           case 'protect': return <ProtectDialog onSubmit={saveProtectedCopy} onClose={close} />
+          case 'certify': return <CertifyDialog onSubmit={saveCertifiedCopy} onClose={close} />
           case 'compress': return <CompressDialog size={bytes.byteLength} onSubmit={saveSmallerCopy} onClose={close} />
           case 'split': return <SplitDialog pageCount={pdf.numPages} chapters={bookmarks.flatMap((bookmark) => !bookmark.depth && typeof bookmark.pageIndex === 'number' ? [{ title: bookmark.label, pageIndex: bookmark.pageIndex }] : [])} onSubmit={(parts) => { void splitDocument(parts) }} onClose={close} />
           default: return <RedactDialog count={redactionMarks.length} pages={new Set(redactionMarks.map((mark) => mark.pageIndex)).size} onSubmit={(drawings) => { void applyRedactions(drawings) }} onClose={close} />
         }
       })()}
+      {certifyQuestion && pdf && !busy && !documentUpdating && !pageDialog && !linkDialog && !fieldDialog && (
+        <CertifyQuestion onCertify={() => { setCertifyQuestion(false); openCertify() }} onClose={() => setCertifyQuestion(false)} />
+      )}
       {fieldDialog && pdf && (
         <FormFieldDialog
           field={fieldDialog}

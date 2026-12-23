@@ -1895,6 +1895,64 @@ function registerIpc() {
     return target
   })
 
+  // The certificate used last is remembered by its place only; the password is asked for every time.
+  const certificateNote = () => path.join(app.getPath('userData'), 'certificate.json')
+  const rememberedCertificate = async () => {
+    try {
+      const { path: file } = JSON.parse(await fs.readFile(certificateNote(), 'utf8'))
+      await fs.access(file)
+      return file
+    } catch { return null }
+  }
+  const rememberCertificate = async (file) => {
+    await fs.writeFile(certificateNote(), JSON.stringify({ path: file }), { mode: 0o600 })
+    return { name: path.basename(file) }
+  }
+
+  ipcMain.handle('pdf:certificate-file', async (event, pick) => {
+    if (!pick) {
+      const file = await rememberedCertificate()
+      return file && { name: path.basename(file) }
+    }
+    const result = await showOpenDialogFor(event, {
+      title: 'Choose a certificate',
+      properties: ['openFile'],
+      filters: [{ name: 'Certificate', extensions: ['p12', 'pfx'] }, { name: 'All files', extensions: ['*'] }],
+    })
+    return result.canceled || !result.filePaths[0] ? null : rememberCertificate(result.filePaths[0])
+  })
+
+  ipcMain.handle('pdf:create-certificate', async (event, options = {}) => {
+    const { createCertificate } = require('./pdf-certify.cjs')
+    const bytes = await createCertificate({ name: options.name, password: options.password })
+    const result = await showSaveDialogFor(event, {
+      title: 'Save the certificate',
+      defaultPath: `${safeBaseName(options.name)}.p12`,
+      filters: [{ name: 'Certificate', extensions: ['p12'] }],
+    })
+    if (result.canceled || !result.filePath) return null
+    const target = withRequiredExtension(result.filePath, '.p12')
+    await atomicWrite(target, bytes)
+    await fs.chmod(target, 0o600)
+    return rememberCertificate(target)
+  })
+
+  ipcMain.handle('pdf:save-certified', async (event, data, suggestedName, options = {}) => {
+    const file = await rememberedCertificate()
+    if (!file) throw new Error('Choose a certificate first.')
+    const { certifyPdf } = require('./pdf-certify.cjs')
+    const { data: output, certificate } = await certifyPdf(toBytes(data), { ...options, certificate: await fs.readFile(file) })
+    const result = await showSaveDialogFor(event, {
+      title: 'Save a certified copy',
+      defaultPath: `${safeBaseName(suggestedName || 'Document')}.pdf`,
+      filters: [{ name: 'PDF file', extensions: ['pdf'] }],
+    })
+    if (result.canceled || !result.filePath) return null
+    const target = withRequiredExtension(result.filePath, '.pdf')
+    await atomicWrite(target, output)
+    return { path: target, signer: certificate.name, selfSigned: certificate.selfSigned }
+  })
+
   ipcMain.handle('pdf:save-compressed', async (event, data, suggestedName, options = {}) => {
     const bytes = toBytes(data)
     const { data: output, report } = await require('./document-tools.cjs').compress(bytes, options)

@@ -36,7 +36,8 @@ A local-first PDF reader and editor. It is the PDF module of the Simple desktop 
 ### Fill, sign and protect
 
 - **Forms**: put text fields, check boxes, option buttons, dropdowns and lists on a page; click one to change it, drag to move, pull its corner to resize. Forms made with Adobe LiveCycle can be filled in but not changed.
-- Fill in forms; place a drawn, typed or imported signature picture. This is not a certificate signature.
+- Fill in forms; place a drawn, typed or imported signature picture. Simple then asks once whether to certify the document too; Enter and Escape mean no.
+- **Certify**: save a copy signed with a digital certificate (.p12 or .pfx with an RSA key), your own or one made here. Readers can then check that nothing was changed. The copy is locked only if you tick that box. A certificate made here is self-signed, so other programs call the signer unknown. PDFs that are signed already are not signed again.
 - Redact: mark areas or text, then remove what is under them from the file: text, picture pixels, form values and comments. Drawings that a mark touches are removed as well unless you choose otherwise. The document title and bookmarks are not checked for you.
 - Remove hidden information: properties, attachments and scripts.
 - Save a protected copy (AES-256) with a password to open and restrictions on printing, copying and changing.

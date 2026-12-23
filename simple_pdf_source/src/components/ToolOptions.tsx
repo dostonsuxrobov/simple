@@ -1,5 +1,5 @@
 import {
-  ChevronsUpDown, CircleDot, Crop, EyeOff, Hand, Highlighter, ImagePlus, Link2, List, MousePointer2, PanelRight, Pencil, Ruler, Shapes, Signature, Square, SquareCheck, SquareDashed, Stamp, StickyNote, Strikethrough, TextCursorInput, TextSelect, Type, Underline, X,
+  BadgeCheck, ChevronsUpDown, CircleDot, Crop, EyeOff, Hand, Highlighter, ImagePlus, Link2, List, MousePointer2, PanelRight, Pencil, Ruler, Shapes, Signature, Square, SquareCheck, SquareDashed, Stamp, StickyNote, Strikethrough, TextCursorInput, TextSelect, Type, Underline, X,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { COMMENT_COLORS, STAMPS } from '../lib/comments'
@@ -29,6 +29,7 @@ interface ToolOptionsProps {
   onApplyRedactions: () => void
   onClearRedactions: () => void
   onRemoveHidden: () => void
+  onCertify: () => void
   measure: MeasureSettings
   onMeasure: (settings: MeasureSettings) => void
 }
@@ -114,6 +115,7 @@ export function ToolOptions(props: ToolOptionsProps) {
         </button>
       ))}
 
+      {group === 'sign' && <button type="button" className="ui-button ghost sm" title="Save a copy signed with a digital certificate" onClick={props.onCertify}><BadgeCheck strokeWidth={1.8} aria-hidden="true" /><span>Certify…</span></button>}
       {colored && (
         <>
           <Separator />

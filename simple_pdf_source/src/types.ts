@@ -629,6 +629,10 @@ export interface SimpleApi {
   cancelImageExport: (id: string) => Promise<boolean>
   exportPages: (data: Uint8Array, indices: number[], suggestedName: string) => Promise<string | null>
   /** Write a copy with a password; null when the user cancelled. */
+  /** The certificate file used last, or one chosen now. Its password is never kept. */
+  certificateFile: (pick: boolean) => Promise<{ name: string } | null>
+  createCertificate: (options: { name: string; password: string }) => Promise<{ name: string } | null>
+  saveCertified: (data: Uint8Array, suggestedName: string, options: { password: string; reason: string; lock: boolean; pageIndex: number }) => Promise<{ path: string; signer: string; selfSigned: boolean } | null>
   saveProtected: (data: Uint8Array, suggestedName: string, options: { openPassword: string; ownerPassword: string; allow: Record<string, boolean> }) => Promise<string | null>
   /** Write a copy with smaller pictures; `path` is null when that would not make it smaller. */
   saveCompressed: (data: Uint8Array, suggestedName: string, options: { dpi: number; quality: number }) => Promise<{ path: string | null; before: number; after: number; images: number } | null>
