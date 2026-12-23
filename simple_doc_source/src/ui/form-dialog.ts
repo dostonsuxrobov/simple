@@ -11,6 +11,8 @@ export interface FormField {
   placeholder?: string;
   /** A multi-line field: Enter adds a line, Ctrl+Enter submits. */
   multiline?: boolean;
+  /** A field whose text is not shown. */
+  password?: boolean;
   hint?: string;
   maxLength?: number;
   spellcheck?: boolean;
@@ -28,6 +30,8 @@ export interface FormDialogOptions {
   cancelLabel?: string;
   /** An extra action left of Cancel, such as "Remove link". The dialog resolves with its id. */
   extraAction?: { id: string; label: string };
+  /** A problem that is there from the start, such as a wrong password. */
+  problem?: string;
   /** A problem to show (and the field to fix), or null when the values can be submitted. */
   validate?: (values: Record<string, string>) => { field?: string; message: string } | null;
   /** Runs after the dialog closed and before the promise settles (focus restoration). */
@@ -95,7 +99,7 @@ export function openFormDialog(options: FormDialogOptions, root: HTMLElement = d
       control.value = field.value ?? "";
       control.spellcheck = field.spellcheck ?? Boolean(field.multiline);
       control.autocomplete = "off";
-      if (control instanceof HTMLInputElement) control.type = "text";
+      if (control instanceof HTMLInputElement) control.type = field.password ? "password" : "text";
       else control.rows = 4;
       if (field.placeholder) control.placeholder = field.placeholder;
       if (field.maxLength) control.maxLength = field.maxLength;
@@ -202,5 +206,6 @@ export function openFormDialog(options: FormDialogOptions, root: HTMLElement = d
     } else {
       submit.focus();
     }
+    if (options.problem) showProblem({ message: options.problem });
   });
 }

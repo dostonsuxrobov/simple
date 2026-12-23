@@ -13,6 +13,16 @@ declare global {
     format?: 'doc' | 'docx';
     sourceData?: Uint8Array;
     sourceHash?: string;
+    /** The id of its password in the main process, for a password-protected document. */
+    protection?: string;
+  }
+
+  /** A document that opens only with its password, which was not given or not right. */
+  interface LockedDocument {
+    locked: true;
+    wrongPassword?: boolean;
+    name: string;
+    path: string | null;
   }
 
   interface SavedFile {
@@ -40,14 +50,14 @@ declare global {
     getDocumentFonts(): Promise<import('@forevka/wordcanvas').CustomFontDef[]>;
     getOriginalLayoutPdf(input: { data: Uint8Array; extension: 'doc' | 'docx' }): Promise<Uint8Array>;
     onDocumentShortcut(callback: (action: 'print' | 'save' | 'save-as' | 'export') => void): () => void;
-    openFile(): Promise<DocumentPayload | null>;
-    openPath(path: string): Promise<DocumentPayload>;
-    openBytes(input: { data: Uint8Array; name: string }): Promise<DocumentPayload>;
+    openFile(): Promise<DocumentPayload | LockedDocument | null>;
+    openPath(path: string, password?: string): Promise<DocumentPayload | LockedDocument>;
+    openBytes(input: { data: Uint8Array; name: string; password?: string }): Promise<DocumentPayload | LockedDocument>;
     openInNewWindow(path?: string): Promise<boolean>;
     newWindow(): Promise<boolean>;
-    saveDocx(input: { data: Uint8Array; path: string | null; name: string; forceDialog: boolean; format?: 'doc' | 'docx'; sourceData?: Uint8Array; expectedHash?: string; protectOriginal?: boolean }): Promise<SavedFile | null>;
+    saveDocx(input: { data: Uint8Array; path: string | null; name: string; forceDialog: boolean; format?: 'doc' | 'docx'; sourceData?: Uint8Array; expectedHash?: string; protectOriginal?: boolean; protection?: string | null; withoutPassword?: boolean }): Promise<SavedFile | { protectionFailed: true } | null>;
     savePdf(input: { data: Uint8Array; name: string }): Promise<SavedFile | null>;
-    saveExport(input: { data: Uint8Array; name: string; format: "docx" | "pdf" | "odt" | "rtf" | "html" | "md" | "txt" }): Promise<SavedFile | null>;
+    saveExport(input: { data: Uint8Array; name: string; format: "docx" | "pdf" | "odt" | "rtf" | "html" | "md" | "txt"; protection?: string | null }): Promise<SavedFile | null>;
     composePrintPdf(input: { data: Uint8Array; name: string; settings: PrintSettings }): Promise<PrintComposition>;
     listPrinters(): Promise<PrinterSummary[]>;
     printPdf(input: {
@@ -66,11 +76,12 @@ declare global {
     }): Promise<PrintResult>;
     getRecents(): Promise<RecentFile[]>;
     removeRecent(path: string): Promise<void>;
-    saveRecovery(input: { id: string; data: Uint8Array; title: string; sourcePath: string | null }): Promise<void>;
+    saveRecovery(input: { id: string; data: Uint8Array; title: string; sourcePath: string | null; protection?: string | null }): Promise<void>;
     getRecoveries(): Promise<RecoveryFile[]>;
-    loadRecovery(id: string): Promise<DocumentPayload>;
+    loadRecovery(id: string, password?: string): Promise<DocumentPayload | LockedDocument>;
     clearRecovery(id: string): Promise<void>;
     pathForFile(file: File): string | null;
+    keepProtection(id: string | null): void;
     setTitle(title: string): void;
     minimize(): void;
     toggleMaximize(): void;

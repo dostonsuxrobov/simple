@@ -42,7 +42,8 @@ contextBridge.exposeInMainWorld('simpleDocs', {
     return () => ipcRenderer.removeListener('document:shortcut', listener)
   },
   openFile: () => ipcRenderer.invoke('file:open-dialog'),
-  openPath: (filePath) => ipcRenderer.invoke('file:open-path', filePath),
+  // Both answer { locked: true } for a protected document until they get its password.
+  openPath: (filePath, password) => ipcRenderer.invoke('file:open-path', filePath, password),
   openBytes: (input) => ipcRenderer.invoke('file:open-bytes', input),
   openInNewWindow: (filePath) => ipcRenderer.invoke('file:open-in-new-window', filePath),
   newWindow: () => ipcRenderer.invoke('app:new-window'),
@@ -62,11 +63,13 @@ contextBridge.exposeInMainWorld('simpleDocs', {
   removeRecent: (filePath) => ipcRenderer.invoke('recent:remove', filePath),
   saveRecovery: (input) => ipcRenderer.invoke('recovery:save', input),
   getRecoveries: () => ipcRenderer.invoke('recovery:list'),
-  loadRecovery: (id) => ipcRenderer.invoke('recovery:load', id),
+  loadRecovery: (id, password) => ipcRenderer.invoke('recovery:load', id, password),
   clearRecovery: (id) => ipcRenderer.invoke('recovery:clear', id),
   pathForFile: (file) => {
     try { return webUtils.getPathForFile(file) || null } catch { return null }
   },
+  // The document this window keeps: the passwords of its earlier ones are forgotten.
+  keepProtection: (id) => ipcRenderer.send('document:protection', id),
   setTitle: (title) => ipcRenderer.send('window:set-title', title),
   minimize: () => ipcRenderer.send('window:minimize'),
   toggleMaximize: () => ipcRenderer.send('window:toggle-maximize'),

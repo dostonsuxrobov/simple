@@ -358,7 +358,7 @@ function documentOpenKind(fileName, data) {
     return { kind: 'docx', renamed: true }
   }
   if (content === 'ole') {
-    // An encrypted (password-protected) Word package is an OLE file too; its reader explains.
+    // (main.cjs decrypts a password-protected package, an OLE file too, before it asks.)
     if (WORD_PACKAGE_FORMATS.has(declared)) return { kind: declared, renamed: false }
     return { kind: 'doc', renamed: true }
   }

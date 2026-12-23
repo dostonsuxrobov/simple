@@ -6,7 +6,7 @@ const crypto = require('node:crypto')
 const { pathToFileURL } = require('node:url')
 const {
   IMPORT_FORMATS, MAX_FILE_BYTES, MAX_IMPORT_BYTES, OPEN_DIALOG_FILTERS, UNSUPPORTED_FILE_MESSAGE,
-  documentOpenKind, isOpenableDocumentPath, validateDocxBytes, wordPackageInfo,
+  documentOpenKind, isOpenableDocumentPath, sniffDocumentBytes, validateDocxBytes, wordPackageInfo,
 } = require('./docx-files.cjs')
 const { needsOfficeLayout } = require('./document-layout.cjs')
 const { availableExportFormats, exportedFile, exportFormat, validateExportContent } = require('./export-files.cjs')
@@ -32,6 +32,7 @@ const officeEngine = require('./simple-io/office-engine.cjs')
 const legacyDoc = () => require('./legacy-doc.cjs')
 const documentFiles = () => require('./document-files.cjs')
 const docxRepair = () => require('./docx-repair.cjs')
+const docxPassword = () => require('./docx-password.cjs')
 const printLayout = () => require('./print-layout.cjs')
 
 const IO_MODULE = 'docs'
@@ -69,6 +70,41 @@ function rememberDocument(sender, context) {
 
 function documentContext(sender) {
   return (sender && documentContexts.get(sender)) || { sourcePath: null, path: null, kind: null }
+}
+
+// The passwords of the protected documents that are open, in memory only. A page holds
+// just the id of its document's entry and hands it over with every save, so a save can
+// never use another document's password or lose the protection unnoticed.
+const protections = new Map()
+
+function protectDocument(sender, password, plain) {
+  const id = crypto.randomUUID()
+  protections.set(id, { password, owner: sender?.id ?? null, plainHash: sha256(plain) })
+  return id
+}
+
+function protectionOf(sender, id) {
+  if (!id) return null
+  const entry = protections.get(id)
+  if (!entry || entry.owner !== sender.id) throw new Error('Simple no longer has the password of this document, so nothing was written. Export it as a Word document or PDF, or open it again.')
+  return entry
+}
+
+/** Forgets the passwords of a window's earlier documents (all of them without an id). */
+function forgetProtections(senderId, keepId = null) {
+  for (const [id, entry] of protections) if (entry.owner === senderId && id !== keepId) protections.delete(id)
+}
+
+/** The encrypted file for a document, opened once more to be sure that its password works. */
+async function sealDocument(data, protection) {
+  try {
+    const { encryptPackage, decryptPackage } = docxPassword()
+    const sealed = encryptPackage(toBytes(data), protection.password)
+    if (sha256(await decryptPackage(sealed, protection.password)) !== sha256(data)) throw new Error('The encrypted copy differs.')
+    return sealed
+  } catch (error) {
+    throw Object.assign(new Error('The document could not be protected with its password, so nothing was written.', { cause: error }), { code: 'PROTECTION_FAILED' })
+  }
 }
 
 function sha256(bytes) {
@@ -135,11 +171,19 @@ const recoveryStore = createRecoveryStore({
  * renderer's native importers as they are (`importFormat`). Only a plain .docx is bound
  * to its path for in-place saving: everything else saves as a separate .docx.
  */
-async function loadDocumentBytes(data, name, sourcePath = null) {
+async function loadDocumentBytes(data, name, { sourcePath = null, sender = null, password = null } = {}) {
   const fileName = path.basename(String(name || ''))
   const bytes = toBytes(data)
   if (!bytes.byteLength) throw new Error('This file is empty.')
   if (bytes.byteLength > MAX_FILE_BYTES) throw new Error('This file is too large to open as a document.')
+  const unlocked = await unlockBytes(bytes, password)
+  if (unlocked?.locked) return { ...unlocked, name: fileName, path: sourcePath }
+  if (unlocked) {
+    if (sniffDocumentBytes(unlocked.data) !== 'word') throw new Error('This password-protected file is not a Word document.')
+    const payload = await loadDocumentBytes(unlocked.data, fileName, { sourcePath })
+    // Page view needs files on disk for LibreOffice; the decrypted document stays in memory.
+    return { ...payload, originalLayout: undefined, sourceHash: sourcePath ? sha256(bytes) : undefined, protection: protectDocument(sender, password, payload.data) }
+  }
   const { kind, renamed } = documentOpenKind(fileName, bytes)
 
   if (kind === 'doc') {
@@ -287,13 +331,26 @@ async function loadWordPackageBytes(bytes, fileName, sourcePath, kind, renamed) 
   }
 }
 
-async function loadDocument(filePath, sender = null) {
+/** Null for a file without a password; what is inside one with a password; or that the (right) password is still needed. */
+async function unlockBytes(bytes, password) {
+  if (bytes[0] !== 0xd0 || !docxPassword().isProtectedPackage(bytes)) return null
+  if (typeof password !== 'string') return { locked: true }
+  try {
+    return { data: await docxPassword().decryptPackage(bytes, password) }
+  } catch (error) {
+    if (error.code === 'WRONG_PASSWORD') return { locked: true, wrongPassword: true }
+    throw error
+  }
+}
+
+async function loadDocument(filePath, sender = null, password = null) {
   const resolved = path.resolve(filePath)
   const stat = await fs.stat(resolved)
   if (!stat.isFile()) throw new Error(UNSUPPORTED_FILE_MESSAGE)
   if (!stat.size) throw new Error('This file is empty.')
   if (stat.size > MAX_FILE_BYTES) throw new Error('This file is too large to open as a document.')
-  const payload = await loadDocumentBytes(await fs.readFile(resolved), path.basename(resolved), resolved)
+  const payload = await loadDocumentBytes(await fs.readFile(resolved), path.basename(resolved), { sourcePath: resolved, sender, password })
+  if (payload.locked) return payload
   // A template is only a starting point: dialogs and saves never point back at it.
   rememberDocument(sender, {
     sourcePath: payload.template ? null : resolved,
@@ -425,7 +482,10 @@ function createWindow(openPath = null) {
   window.removeMenu()
   // A closed, crashed or reloaded window no longer works on its recovery copy: list it again.
   const contentsId = window.webContents.id
-  const releaseRecovery = () => openRecoveries.delete(contentsId)
+  const releaseRecovery = () => {
+    openRecoveries.delete(contentsId)
+    forgetProtections(contentsId)
+  }
   window.webContents.once('destroyed', releaseRecovery)
   window.webContents.on('render-process-gone', releaseRecovery)
   window.webContents.on('did-start-navigation', (details) => { if (details.isMainFrame && !details.isSameDocument) releaseRecovery() })
@@ -510,9 +570,10 @@ function registerIpc() {
     if (result.canceled || !result.filePaths[0]) return null
     return loadDocument(result.filePaths[0], event.sender)
   })
-  ipcMain.handle('file:open-path', (event, filePath) => loadDocument(filePath, event.sender))
+  ipcMain.handle('file:open-path', (event, filePath, password) => loadDocument(filePath, event.sender, password))
   ipcMain.handle('file:open-bytes', async (event, input) => {
-    const payload = await loadDocumentBytes(input?.data, input?.name)
+    const payload = await loadDocumentBytes(input?.data, input?.name, { sender: event.sender, password: input?.password })
+    if (payload.locked) return payload
     rememberDocument(event.sender, {})
     return payload
   })
@@ -536,6 +597,9 @@ function registerIpc() {
     const extension = `.${format}`
     let data = validateDocxBytes(input.data)
     let warnings = []
+    const protection = input.withoutPassword ? null : protectionOf(event.sender, input.protection)
+    const plainHash = sha256(data)
+    const unchanged = protection ? plainHash === protection.plainHash : plainHash === input.expectedHash
     if (format === 'doc' && !input.sourceData && !await findOfficeConverter()) {
       throw new Error('Edits to this Word 97–2003 (.doc) file cannot be written in the .doc format on this computer because no local Office engine is installed. Save a .docx copy beside the original instead; the original .doc stays unchanged.')
     }
@@ -558,33 +622,44 @@ function registerIpc() {
     if (format === 'doc') data = input.sourceData
       ? legacyDoc().validateLegacyDocBytes(input.sourceData)
       : legacyDoc().validateLegacyDocBytes(await convertOfficeBytes({ bytes: data, inputExtension: 'docx', outputExtension: 'doc', filter: 'MS Word 97' }))
-    else if (!input.expectedHash || sha256(data) !== input.expectedHash) {
+    else if (!unchanged) {
       // Never alter bytes identical to the file on disk; repair edited packages.
       const repaired = await docxRepair().repairDocxPackage(data)
       data = repaired.bytes
       warnings = repaired.warnings
     }
     const { path: openPath, sourcePath } = documentContext(event.sender)
-    const backup = await inSaveOrder(async () => {
+    const written = await inSaveOrder(async () => {
       let kept = null
       let changedOutside = false
+      let bytes = null
       if (input.path && input.expectedHash && sameFilePath(input.path, target)) {
         const existing = await fs.readFile(target).catch(() => null)
         changedOutside = !existing || sha256(existing) !== input.expectedHash
         if (changedOutside && !input.forceDialog) throw new Error('This file was changed by another program or another window after you opened it. Use Save as to keep both versions.')
+        // The same text encrypted again would be another file; an unchanged document stays as it is.
+        if (protection && unchanged && !changedOutside) bytes = existing
       }
+      if (!bytes) bytes = protection ? await sealDocument(data, protection) : data
       // A save dialog can point at the opened file too, so the target decides, not the command.
       if (changedOutside || (input.protectOriginal && [input.path, openPath, sourcePath].some((filePath) => sameFilePath(filePath, target)))) {
         try { kept = await keepOriginal(target) } catch (error) {
           if (error.code !== 'ENOENT') throw new Error(backupFailure(error, target))
         }
       }
-      await atomicWrite(target, data)
-      return kept
+      await atomicWrite(target, bytes)
+      return { kept, bytes }
+    }).catch((error) => {
+      // The page asks before anything is written without the password.
+      if (error.code === 'PROTECTION_FAILED') return null
+      throw error
     })
+    if (!written) return { protectionFailed: true }
+    const { kept: backup, bytes } = written
+    if (protection) protection.plainHash = sha256(data)
     rememberDocument(event.sender, { sourcePath: target, path: target, kind: format })
     await noteRecentFile(target)
-    return { path: target, name: path.basename(target), format, sourceHash: sha256(data), ...(format === 'doc' ? { sourceData: new Uint8Array(data) } : {}), ...(backup ? { backupName: path.basename(backup) } : {}), ...(warnings.length ? { warnings } : {}) }
+    return { path: target, name: path.basename(target), format, sourceHash: sha256(bytes), ...(format === 'doc' ? { sourceData: new Uint8Array(data) } : {}), ...(backup ? { backupName: path.basename(backup) } : {}), ...(warnings.length ? { warnings } : {}) }
   })
   // Legacy .doc (and RTF/HTML saved as .doc) without a local Office engine:
   // the renderer asks the user, then edits go to name.docx (or
@@ -601,14 +676,17 @@ function registerIpc() {
     if (!sourcePath) throw new Error('Simple does not know where the original document is. Use Save as to choose a location.')
     if (input?.sourcePath && !sameFilePath(input.sourcePath, sourcePath)) throw new Error('This window’s original document has changed. Use Save as to choose a location.')
     const repaired = await docxRepair().repairDocxPackage(validateDocxBytes(input?.data))
-    const target = await writeBesideSource(sourcePath, repaired.bytes, atomicWrite)
+    const protection = protectionOf(event.sender, input?.protection)
+    const bytes = protection ? await sealDocument(repaired.bytes, protection) : repaired.bytes
+    const target = await writeBesideSource(sourcePath, bytes, atomicWrite)
+    if (protection) protection.plainHash = sha256(repaired.bytes)
     rememberDocument(event.sender, { sourcePath: target, path: target, kind: 'docx' })
     await noteRecentFile(target)
     return {
       path: target,
       name: path.basename(target),
       format: 'docx',
-      sourceHash: sha256(repaired.bytes),
+      sourceHash: sha256(bytes),
       originalPath: sourcePath,
       ...(repaired.warnings.length ? { warnings: repaired.warnings } : {}),
     }
@@ -634,6 +712,10 @@ function registerIpc() {
       data = repaired.bytes
       warnings = repaired.warnings
     }
+    // A Word copy keeps the password; the page asks before it exports another format.
+    const protection = protectionOf(event.sender, input?.protection)
+    const plainHash = sha256(data)
+    if (protection && definition.id === 'docx') data = await sealDocument(data, protection)
     const context = documentContext(event.sender)
     const target = await askSaveTarget(event, {
       title: `Export as ${definition.label}`,
@@ -641,7 +723,7 @@ function registerIpc() {
       filters: [{ name: definition.label, extensions: [definition.extension.slice(1)] }],
     }, definition.extension)
     if (!target) return null
-    if (definition.id === 'doc') data = legacyDoc().validateLegacyDocBytes(await convertOfficeBytes({ bytes: data, inputExtension: 'docx', outputExtension: 'doc', filter: 'MS Word 97' }))
+    if (definition.id === 'doc') data = legacyDoc().validateLegacyDocBytes(await convertOfficeBytes({ bytes: data, inputExtension: 'docx', outputExtension: 'doc', filter: 'MS Word 97' }, { cache: !protection }))
     await inSaveOrder(async () => {
       // An export can be pointed at the opened file itself; what the export cannot hold would be gone.
       if ([context.path, context.sourcePath].some((filePath) => sameFilePath(filePath, target))) {
@@ -651,6 +733,7 @@ function registerIpc() {
       }
       await atomicWrite(target, data)
     })
+    if (protection && definition.id === 'docx' && sameFilePath(context.path, target)) protection.plainHash = plainHash
     return { ...exportedFile(target, context.path, data, definition.id), ...(warnings.length ? { warnings } : {}) }
   })
   ipcMain.handle('file:compose-print-pdf', (_event, input) => printLayout().composePrintPdf(input))
@@ -662,20 +745,25 @@ function registerIpc() {
   ipcMain.handle('recent:list', () => recentFiles.list())
   ipcMain.handle('recent:remove', (_event, filePath) => recentFiles.remove(filePath))
   ipcMain.handle('recovery:save', (event, input) => {
+    const protection = protectionOf(event.sender, input.protection)
+    const data = validateDocxBytes(input.data)
     openRecoveries.set(event.sender.id, safeRecoveryId(input.id))
     return recoveryStore.save({
       id: input.id,
       title: safeStem(input.title),
       sourcePath: input.sourcePath,
-      data: validateDocxBytes(input.data),
+      // The recovery copy of a protected document has the same password.
+      data: protection ? docxPassword().encryptPackage(data, protection.password) : data,
     })
   })
   ipcMain.handle('recovery:list', () => recoveryStore.list())
-  ipcMain.handle('recovery:load', async (event, id) => {
+  ipcMain.handle('recovery:load', async (event, id, password) => {
     const { metadata, bytes } = await recoveryStore.load(id)
-    const data = validateDocxBytes(bytes)
+    const unlocked = await unlockBytes(bytes, password)
+    if (unlocked?.locked) return { ...unlocked, name: metadata.title, path: null }
+    const data = validateDocxBytes(unlocked?.data ?? bytes)
     rememberDocument(event.sender, { sourcePath: metadata.sourcePath || null, path: null, kind: 'recovery' })
-    return { data: new Uint8Array(data), name: `${metadata.title}.docx`, path: metadata.sourcePath || null, size: data.byteLength }
+    return { data: new Uint8Array(data), name: `${metadata.title}.docx`, path: metadata.sourcePath || null, size: data.byteLength, ...(unlocked ? { protection: protectDocument(event.sender, password, data) } : {}) }
   })
   ipcMain.handle('recovery:clear', (_event, id) => recoveryStore.clear(id))
   ipcMain.handle('shell:open-external', async (_event, url) => {
@@ -683,6 +771,7 @@ function registerIpc() {
     if (!['http:', 'https:', 'mailto:'].includes(parsed.protocol)) throw new Error('This link type is not allowed.')
     await shell.openExternal(parsed.toString())
   })
+  ipcMain.on('document:protection', (event, id) => forgetProtections(event.sender.id, id))
   ipcMain.on('window:set-title', (event, title) => callingWindow(event)?.setTitle(String(title).slice(0, 260)))
   ipcMain.on('window:minimize', (event) => callingWindow(event)?.minimize())
   ipcMain.on('window:toggle-maximize', (event) => {

@@ -417,6 +417,8 @@ type DocumentSnapshot = { revision: number; model: WordDocument; review: string 
 let originalDocument: DocumentSnapshot & { data: Uint8Array; sourceData?: Uint8Array } | null = null;
 /** The Word package behind this document: what the editor does not hold is copied from it on export. */
 let packageSource: Uint8Array | null = null;
+/** For a password-protected document: the id under which the main process keeps its password. */
+let protection: string | null = null;
 let carryFailed = false;
 /** What the last export could not write of the comments and suggestions. */
 let reviewLeftOut = { failed: false, untracked: 0 };
@@ -458,7 +460,7 @@ type SiblingPlan = { sourcePath: string; path: string; name: string; officeEngin
 // file does not depend on when src/types.d.ts gains them.
 type SaveBesideSourceBridge = {
   planSaveBesideSource?: () => Promise<SiblingPlan | null>;
-  saveBesideSource?: (input: { data: Uint8Array; sourcePath?: string | null }) => Promise<SaveResult>;
+  saveBesideSource?: (input: { data: Uint8Array; sourcePath?: string | null; protection?: string | null }) => Promise<SaveResult>;
 };
 // The system user name for comment authors, once main exposes it (feature-detected).
 type UserNameBridge = { getUserName?: () => Promise<string | null | undefined> | string | null | undefined };
@@ -972,9 +974,11 @@ async function checkpointRecovery() {
 
   recoveryInFlight = true;
   const checkpointRevision = revision;
+  const checkpointProtection = protection;
   let snapshotSaved = false;
   try {
     await window.simpleDocs.saveRecovery({
+      protection: checkpointProtection,
       id: sessionId,
       data: await exportDocxBytes(),
       title: documentName,
@@ -1038,6 +1042,7 @@ async function forgetAllRecoveries() {
  * What main returns for a file (electron/main.cjs loadDocumentBytes); declared here so
  * this file does not depend on when src/types.d.ts gains the import fields.
  */
+type OpenResult = OpenPayload | LockedDocument | null | undefined;
 type OpenPayload = Omit<DocumentPayload, "convertedFrom"> & {
   convertedFrom?: string;
   /** RTF, OpenDocument, web page, Markdown or text: `data` is the file itself, for the native importers. */
@@ -1076,6 +1081,11 @@ function fidelityNotice(items: FidelityItem[]) {
   return currentPath
     ? `Simple can't keep some content in this file: ${list}. Saving offers a copy, so the original stays intact.`
     : `Simple can't keep some content in this file: ${list}. It won't be in the saved copy.`;
+}
+
+function setProtection(id: string | null) {
+  protection = id;
+  window.simpleDocs.keepProtection(id);
 }
 
 /** Opens a payload in this window. Throws, with nothing changed, when the editor cannot read it. */
@@ -1137,6 +1147,7 @@ async function loadPayload(payload: OpenPayload, options: { recoveryId?: string 
   documentSourcePath = template ? null : payload.sourcePath ?? payload.path ?? null;
   documentOrigin = recovered ? "recovered" : convertedOriginal ? "converted" : "file";
   documentName = recovered ? recoveredDocumentName(payload.name) : template ? "Untitled document" : fileNameWithoutExtension(payload.name);
+  setProtection(payload.protection ?? null);
   documentOpen = true;
   restoredRecoveryId = options.recoveryId ?? null;
   // Recovered work has never been saved anywhere, so it starts unsaved.
@@ -1221,21 +1232,47 @@ async function loadPayload(payload: OpenPayload, options: { recoveryId?: string 
   focusEditor();
 }
 
+/** The password for a protected document, or null when the user cancels. */
+async function askPassword(document: LockedDocument): Promise<string | null> {
+  const answer = await openFormDialog({
+    title: "This document has a password",
+    message: `Type the password to open “${document.name}”.`,
+    fields: [{ id: "password", label: "Password", password: true, maxLength: 255 }],
+    submitLabel: "Open",
+    problem: document.wrongPassword ? "This password is not correct. Try again." : undefined,
+    validate: ({ password }) => (password ? null : { field: "password", message: "Type the password." }),
+  });
+  return answer?.values.password ?? null;
+}
+
 /**
  * Runs one open. Every failure is shown in plain words and leaves the window
  * as it was: no file path is bound and no 'Document opened' is reported.
  */
-async function openWith(load: () => Promise<OpenPayload | null | undefined>, options: { recoveryId?: string; onError?: (error: unknown) => boolean } = {}) {
+async function openWith(load: (password?: string) => Promise<OpenResult>, options: { recoveryId?: string; onError?: (error: unknown) => boolean } = {}) {
   if (opening) {
     notify("Another document is still opening. Try again when it is ready.", "error");
     return false;
   }
   opening = true;
   // Main may be converting a legacy file for a while; show progress if so.
-  const loader = window.setTimeout(() => showLoading("Opening document", "Reading the file…"), 400);
-  try {
-    const payload = await load();
+  let loader = 0;
+  const read = async (step: () => Promise<OpenResult>) => {
+    loader = window.setTimeout(() => showLoading("Opening document", "Reading the file…"), 400);
+    const result = await step();
     window.clearTimeout(loader);
+    return result;
+  };
+  try {
+    let payload = await read(load);
+    while (payload && "locked" in payload) {
+      if (!loadingOverlay.hidden) hideLoading();
+      const { path } = payload;
+      const password = await askPassword(payload);
+      if (password === null) return false;
+      // A file chosen in the Open dialog is read again from its path.
+      payload = await read(() => (path ? window.simpleDocs.openPath(path, password) : load(password)));
+    }
     if (!payload) return false;
     await loadPayload(payload, options);
     return true;
@@ -1268,6 +1305,7 @@ function beginBlankDocument() {
   resetFidelity();
   originalDocument = null;
   packageSource = null;
+  setProtection(null);
   cachedDocumentPdf = null;
   documentOpen = true;
   currentPath = null;
@@ -1390,10 +1428,11 @@ async function saveDocument(forceDialog = false): Promise<boolean> {
       const data = await currentDocxBytes();
       let result: SaveResult | null;
       if (mode === "beside") {
-        result = await docsBridge.saveBesideSource!({ data, sourcePath: besideSource });
+        result = await docsBridge.saveBesideSource!({ data, sourcePath: besideSource, protection });
       } else {
-        result = await window.simpleDocs.saveDocx({
+        const request = {
           data,
+          protection,
           path: currentPath,
           name: `${dialogName}.docx`,
           forceDialog: mode === "dialog" && currentPath !== null,
@@ -1402,7 +1441,19 @@ async function saveDocument(forceDialog = false): Promise<boolean> {
           expectedHash: currentSourceHash,
           // Save as can point back at the original too; then it keeps a backup as well.
           protectOriginal: !unchanged && (protectOriginal || (mode === "dialog" && (documentOrigin === "recovered" || (await fidelityScan).length > 0))),
-        }) as SaveResult | null;
+        };
+        let answer = await window.simpleDocs.saveDocx(request);
+        if (answer && "protectionFailed" in answer) {
+          const choice = await askChoice({
+            title: "Save without a password?",
+            message: `“${documentName}” could not be protected with its password, so nothing was saved. Without a password anyone can open the file.`,
+            choices: [{ id: "save", label: "Save without a password" }, { id: "cancel", label: "Cancel", primary: true }],
+          });
+          if (choice !== "save") return false;
+          answer = await window.simpleDocs.saveDocx({ ...request, withoutPassword: true });
+          if (answer) setProtection(null);
+        }
+        result = answer as SaveResult | null;
       }
       if (!result) return false;
       const propertiesLost = !unchanged && carryFailed;
@@ -1691,6 +1742,15 @@ async function nativeExport(format: "odt" | "rtf", model: WordDocument): Promise
 
 async function exportDocument(format: DocumentExportFormat) {
   if (!handle || !documentOpen || saving || saveFlowActive) return;
+  if (protection && format !== "docx") {
+    saveFlowActive = true;
+    const choice = await askChoice({
+      title: `Export as ${EXPORT_LABELS[format]} without a password?`,
+      message: `“${documentName}” is protected with a password. This copy can’t have one, so anyone can open it.`,
+      choices: [{ id: "cancel", label: "Cancel" }, { id: "export", label: "Export", primary: true }],
+    }).finally(() => { saveFlowActive = false; });
+    if (choice !== "export") return;
+  }
   saving = true;
   setTitle();
   const exportedRevision = revision;
@@ -1708,6 +1768,7 @@ async function exportDocument(format: DocumentExportFormat) {
       freshExport = data !== originalDocument?.data;
       failedToCarry = freshExport && carryFailed;
       if (freshExport) warnings.push(...reviewLeftOutNotes());
+      if (protection) warnings.push("The copy has the same password");
     } else if (format === "pdf") {
       const pdf = await currentPdf();
       data = pdf.data;
@@ -1723,7 +1784,7 @@ async function exportDocument(format: DocumentExportFormat) {
       data = new TextEncoder().encode(serialized.text);
       warnings.push(...serialized.warnings);
     }
-    const result = await window.simpleDocs.saveExport({ data, name: documentName, format }) as SaveResult | null;
+    const result = await window.simpleDocs.saveExport({ data, name: documentName, format, protection }) as SaveResult | null;
     if (result) {
       warnings.push(...(result.warnings ?? []));
       if (failedToCarry) warnings.push("The document properties and custom data of the opened file could not be copied into it");
@@ -2119,6 +2180,8 @@ async function createEnvelope() {
   resetFidelity();
   envelopeModal.hidden = true;
   originalDocument = null;
+  packageSource = null;
+  setProtection(null);
   currentPath = null;
   currentFormat = 'docx';
   currentSourceHash = undefined;
@@ -2172,7 +2235,7 @@ async function refreshWelcomeLists() {
         }
         return;
       }
-      await openWith(() => window.simpleDocs.openPath(filePath), { onError: forgetIfMissing });
+      await openWith((password) => window.simpleDocs.openPath(filePath, password), { onError: forgetIfMissing });
     });
   });
 
@@ -2188,7 +2251,7 @@ async function refreshWelcomeLists() {
   recoveryList.querySelectorAll<HTMLButtonElement>("[data-recovery-id]").forEach((button) => {
     button.addEventListener("click", () => {
       const recoveryId = button.dataset.recoveryId!;
-      void openWith(() => window.simpleDocs.loadRecovery(recoveryId), {
+      void openWith((password) => window.simpleDocs.loadRecovery(recoveryId, password), {
         recoveryId,
         onError: (error) => {
           notify(`That recovery copy could not be opened. ${sentence(cleanErrorMessage(error, ""))}`.trim(), "error");
@@ -3167,8 +3230,8 @@ async function openDroppedDocument(file: File) {
     return;
   }
   await openWith(filePath
-    ? () => window.simpleDocs.openPath(filePath)
-    : async () => window.simpleDocs.openBytes({ data: new Uint8Array(await file.arrayBuffer()), name: file.name }));
+    ? (password) => window.simpleDocs.openPath(filePath, password)
+    : async (password) => window.simpleDocs.openBytes({ data: new Uint8Array(await file.arrayBuffer()), name: file.name, password }));
 }
 
 /** A document to drop into: a new one from the start screen, the editing view from Page view. */
@@ -3259,7 +3322,7 @@ window.simpleDocs.onOpenExternal((filePath) => {
     return;
   }
   if (documentOpen) void openInNewWindow(filePath);
-  else void openWith(() => window.simpleDocs.openPath(filePath));
+  else void openWith((password) => window.simpleDocs.openPath(filePath, password));
 });
 
 // ---------------------------------------------------------------------------
@@ -3796,7 +3859,7 @@ async function initialize() {
   if (pendingExternalPath) {
     const filePath = pendingExternalPath;
     pendingExternalPath = null;
-    await openWith(() => window.simpleDocs.openPath(filePath));
+    await openWith((password) => window.simpleDocs.openPath(filePath, password));
   }
   await welcomeLists;
 }

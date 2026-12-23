@@ -201,7 +201,7 @@ async function executeOfficeConversion(input, options = {}) {
 
 async function convertOfficeBytes(input, options = {}) {
   input = validateConversionInput(input)
-  if (options.run) return executeOfficeConversion(input, options)
+  if (options.run || options.cache === false) return executeOfficeConversion(input, options)
   const executable = options.executable || await findOfficeConverter()
   if (!executable) return executeOfficeConversion(input, options)
   const fingerprint = crypto.createHash('sha256').update(Buffer.from(input.bytes)).digest('hex')

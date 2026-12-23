@@ -31,6 +31,12 @@ Unsaved work is copied to a local recovery folder 12 seconds after the last chan
 
 In **Suggesting** what is typed is added as an insertion and what is deleted stays, struck through, until the deletion is accepted. Deleting an own insertion just removes it. PDF, print and every export except Word show the document with all suggestions accepted and without comments; the message says so. Word has no comments in headers and footers, so a comment made there is saved at the start of the text. Changes to table columns are saved without being tracked.
 
+## Password-protected Word files
+
+A DOCX with a password (Office's agile and standard encryption, through `officecrypto-tool`; `electron/docx-password.cjs`) asks for it when it opens. The decrypted document and the password stay in memory: they are not written to the disk, to logs or to the list of recent files, and Page view, which needs LibreOffice, is left out. Save, Save as and an exported Word copy keep the same password, always written as AES-256; an unchanged document is saved byte for byte. If a file could not be protected, Simple asks before it writes one without a password. Every other export asks first, because the copy has none. Recovery copies have the same password as the document and ask for it. Printing hands the finished pages to the system as a temporary PDF, which is removed afterwards.
+
+Not supported: old `.doc` files with a password (converting them would put the decrypted text on the disk), adding, changing or removing a password, and files protected by an organization's rights management.
+
 ## Exports
 
 ODT and RTF keep paragraphs, lists, right-to-left text, table spans, shading, borders and repeated header rows, links, bookmarks, notes and page headers, and Simple reads all of these back. Cropped and rotated pictures are drawn as the page shows them, so cut-off parts do not reappear. PDF export and printing also embed only the visible part of a cropped picture; only DOCX keeps the whole picture inside the file. Picture descriptions are kept in DOCX, ODT, RTF, web page and Markdown files, but not in PDF, because the PDF writer makes untagged files. The message after an export names what the format could not hold: shapes, equations, text around pictures, tables inside table cells (RTF), pictures that could not be embedded, and comments. When an ODT or RTF file changes its page headers between sections, Simple uses those of the first section and says so.
