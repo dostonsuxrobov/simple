@@ -63,6 +63,11 @@ app.whenReady().then(async () => {
     put('report.pdf', await pdf('Report page', 3))
     put('broken.docx', 'nothing')
     fs.writeFileSync(path.join(directory, 'locked.pdf'), await protect(await pdf('Locked page', 2), { openPassword: 'open' }))
+    const { buildHeic, picture: heicPicture } = require('../../simple_image_source/tests/heic-fixtures.cjs')
+    const { buildTiff, pageTags, quarters } = require('../../simple_image_source/tests/tiff-fixtures.cjs')
+    const scan = { tags: pageTags(200, 120), pieces: [quarters(200, 120)] }
+    fs.writeFileSync(path.join(directory, 'camera.heic'), buildHeic({ items: [heicPicture(1, 'quad')] }))
+    fs.writeFileSync(path.join(directory, 'fax.tif'), buildTiff([scan, scan]))
     fs.writeFileSync(path.join(directory, 'long.pdf'), await pdf('Long page', 400))
 
     let picked = [input]
@@ -118,6 +123,23 @@ app.whenReady().then(async () => {
     assert.match(await message(), /^Made 6 new files/)
     const webp = fs.readFileSync(path.join(output, 'photo.webp'))
     assert.equal(webp.subarray(8, 12).toString(), 'WEBP')
+
+    // Pictures of cameras and scanners: HEIC, and a TIFF of two pages, also as PDF.
+    await clear()
+    picked = [path.join(directory, 'camera.heic'), path.join(directory, 'fax.tif')]
+    await choose('format', 'jpeg')
+    await click('add')
+    await until("document.querySelectorAll('#batch-list li').length === 2", 'two pictures')
+    await click('run')
+    await finished()
+    assert.match(await message(), /^Made 3 new files\.$/, await js("document.querySelector('#batch-list').textContent"))
+    assert.equal(nativeImage.createFromPath(path.join(output, 'camera.jpg')).getSize().width, 96)
+    assert.ok(fs.existsSync(path.join(output, 'fax - page 002.jpg')))
+    await choose('action', 'pdf')
+    await click('run')
+    await until("/^Made 2 new files/.test(document.querySelector('#batch-message').textContent)", 'two PDFs')
+    assert.equal((await PDFDocument.load(fs.readFileSync(path.join(output, 'fax.pdf')))).getPageCount(), 2)
+    await choose('action', 'pictures')
 
     // Stop half way: what is finished stays, and no unfinished file is left.
     await clear()
