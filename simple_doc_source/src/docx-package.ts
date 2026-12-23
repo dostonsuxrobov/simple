@@ -451,6 +451,22 @@ async function carryPictureDetails(from: JSZipType, to: JSZipType, sourceStories
   return touched;
 }
 
+/** The package without the settings that ask others not to change it (documentProtection, writeProtection). */
+export async function withoutEditingRestriction(bytes: Uint8Array): Promise<Uint8Array> {
+  const zip = await loadZip(bytes);
+  const read = async (name: string) => await zip.file(name)?.async("string") ?? null;
+  const main = await mainPart(read);
+  const settings = [...parseRelationships(await read(relationshipsPath(main))).values()].find((item) => /\/settings$/i.test(item.type) && !item.external);
+  const name = settings && resolveTarget(main, settings.target);
+  const xml = name ? await read(name) : null;
+  if (!name || !xml) return bytes;
+  zip.file(name, xml.replace(/<((?:[\w.-]+:)?(?:documentProtection|writeProtection))\b[^>]*?(?:\/>|>\s*<\/\1>)/g, ""), { createFolders: false });
+  // The same request as a number in the document properties.
+  const properties = await read("docProps/app.xml");
+  if (properties) zip.file("docProps/app.xml", properties.replace(/(<DocSecurity>)\d+(?=<)/, "$10"), { createFolders: false });
+  return zip.generateAsync({ type: "uint8array", compression: "DEFLATE", compressionOptions: { level: 6 } });
+}
+
 /** The written package with what the original package held beside the document text. */
 export async function carryPackageParts(written: Uint8Array, original: Uint8Array | null | undefined): Promise<Uint8Array> {
   if (!original) return written;

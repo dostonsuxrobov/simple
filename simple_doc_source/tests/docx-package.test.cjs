@@ -84,6 +84,40 @@ test('properties, custom XML and protection are carried into the saved file', as
   assert.match(await part(saved, 'word/_rels/document.xml.rels'), /customXml\/item1\.xml/)
 })
 
+test('a document that asks others not to change it says so, keeps that after a save, and can drop it', async () => {
+  const { withoutEditingRestriction } = await modules()
+  const { scanDocxFidelity, editingRestriction } = await import('../src/ui-guards.js')
+  const make = (inner) => docx({
+    body: paragraph(run('text')),
+    rels: [['rId7', 'settings', 'settings.xml']],
+    types: '<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>',
+    parts: { 'word/settings.xml': `${DECLARATION}<w:settings ${NS}>${inner}</w:settings>`, 'docProps/app.xml': '<Properties><DocSecurity>4</DocSecurity></Properties>' },
+  })
+  const cases = [
+    ['<w:documentProtection w:edit="readOnly" w:enforcement="1"/>', /not to change it$/, false],
+    ['<w:documentProtection w:edit="comments" w:enforcement="true"/>', /only add comments/, false],
+    ['<w:documentProtection w:edit="forms" w:enforcement="1" w:cryptSpinCount="100000" w:hash="AAAA" w:salt="AAAA"/>', /form fields/, true],
+    ['<w:writeProtection w:recommended="1"/>', /reading only/, false],
+    ['<w:writeProtection w:hashValue="AAAA" w:saltValue="AAAA" w:spinCount="100000"/>', /without a password/, true],
+  ]
+  for (const [inner, asks, password] of cases) {
+    const bytes = await make(inner)
+    for (const version of [bytes, new Uint8Array(await throughEngine(bytes))]) {
+      const { restriction, items } = await scanDocxFidelity(version)
+      assert.match(restriction?.asks ?? '', asks, inner)
+      assert.equal(restriction.password, password)
+      assert.deepEqual(items, [])
+    }
+    const freed = await withoutEditingRestriction(bytes)
+    assert.equal((await scanDocxFidelity(freed)).restriction, null)
+    assert.doesNotMatch(await part(freed, 'word/settings.xml'), /Protection/)
+    assert.match(await part(freed, 'docProps/app.xml'), /<DocSecurity>0</)
+    assert.equal(await part(freed, 'word/document.xml'), await part(bytes, 'word/document.xml'))
+  }
+  // Prepared but not switched on, or absent: nothing is asked.
+  for (const settings of ['<w:settings><w:documentProtection w:edit="readOnly" w:enforcement="0"/></w:settings>', '<w:settings><w:writeProtection w:recommended="0"/></w:settings>', '<w:settings/>', null]) assert.equal(editingRestriction(settings), null)
+})
+
 test('a section without headers of its own keeps the ones it inherits', async () => {
   const bytes = await docx({
     body: `<w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="rId80"/><w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/></w:sectPr></w:pPr>${run('one')}</w:p>${paragraph(run('two'))}`,

@@ -22,9 +22,10 @@ import {
   reviewSummary,
   scanDocxFidelity,
   UNCHECKED_ITEM,
+  type EditingRestriction,
   type FidelityItem,
 } from "./ui-guards.js";
-import { carryPackageParts, prepareDocxForEditor } from "./docx-package.ts";
+import { carryPackageParts, prepareDocxForEditor, withoutEditingRestriction } from "./docx-package.ts";
 import { adoptReview, markForExport, ReviewReader, writeReview, type Review } from "./docx-review.ts";
 import * as reviewRules from "./review-rules.ts";
 import { hasCroppedPictures, normalizeDocumentImages, renderEditedPictures } from "./exporters/images.js";
@@ -172,6 +173,7 @@ document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
           <button role="menuitem" id="export-menu-item">${icons.export}<span><strong>Export As…</strong><small>Word, PDF, OpenDocument, web page and more</small></span></button>
           <button role="menuitem" id="save-as-button">${icons.saveAs}<span><strong>Save as</strong><small>F12 or Ctrl+Shift+S</small></span></button>
           <button role="menuitem" id="password-button">${icons.lock}<span><strong id="password-label">Protect with password</strong><small id="password-hint">Only the password opens the file</small></span></button>
+          <button role="menuitem" id="restriction-button" hidden>${icons.lock}<span><strong>Remove editing restriction</strong><small>The file asks others not to change it</small></span></button>
           <button role="menuitem" id="author-button" title="The name shown on your comments and suggestions">${icons.person}<span><strong>Author name</strong><small id="author-name-label">Author</small></span></button>
         </div>
       </nav>
@@ -457,7 +459,7 @@ let ownRecoveryExists = false;
 let opening = false;
 let saveFlowActive = false;
 let printReviewNote = "";
-const documentNotice = { conversion: "", fidelity: "", recovery: "", tone: "info" as "info" | "warning" };
+const documentNotice = { conversion: "", restriction: "", fidelity: "", recovery: "", tone: "info" as "info" | "warning" };
 
 type SaveResult = SavedFile & { warnings?: string[]; originalPath?: string; backupName?: string };
 type SiblingPlan = { sourcePath: string; path: string; name: string; officeEngine: boolean };
@@ -771,7 +773,7 @@ function sentence(text: string) {
 
 function refreshDocumentNotice() {
   const notice = $("document-compatibility");
-  const text = [documentNotice.recovery, documentNotice.conversion, documentNotice.fidelity].filter(Boolean).join(" ");
+  const text = [documentNotice.recovery, documentNotice.conversion, documentNotice.restriction, documentNotice.fidelity].filter(Boolean).join(" ");
   $("document-notice-text").textContent = text;
   notice.classList.toggle("is-warning", documentNotice.tone === "warning");
   notice.hidden = !text;
@@ -934,6 +936,7 @@ function adoptDocumentModel(saved: boolean) {
   savedProtection = protection;
   lastSeenModel = model;
   lastSeenReview = review;
+  showRestriction(null);
   contentCleanModel = null;
   if (contentCheckTimer !== null) window.clearTimeout(contentCheckTimer);
   contentCheckTimer = null;
@@ -1096,6 +1099,40 @@ function fidelityNotice(items: FidelityItem[]) {
     : `Simple can't keep some content in this file: ${list}. It won't be in the saved copy.`;
 }
 
+/** A document can ask others not to change it. That is a request: it opens and saves as any other. */
+function showRestriction(restriction: EditingRestriction | null) {
+  // (A password for this request is not checked here, so lifting it is left to Word; a .doc file is written by LibreOffice.)
+  const removable = Boolean(restriction && !restriction.password && currentFormat === "docx");
+  $("restriction-button").hidden = !removable;
+  documentNotice.restriction = restriction
+    ? `This file ${restriction.asks}. You can change it here, and the setting stays in the saved file${removable ? "; More › Remove editing restriction takes it out" : ""}.`
+    : "";
+  refreshDocumentNotice();
+}
+
+async function removeRestriction() {
+  if (!documentOpen || $("restriction-button").hidden) return;
+  if (saving || saveFlowActive) { notify("Wait for the current save, export or print preparation to finish.", "error"); return; }
+  const generation = documentGeneration;
+  try {
+    const source = packageSource && await withoutEditingRestriction(packageSource);
+    const original = originalDocument && await withoutEditingRestriction(originalDocument.data);
+    if (generation !== documentGeneration || saving) return;
+    packageSource = source;
+    if (originalDocument && original) originalDocument = { ...originalDocument, data: original };
+  } catch (error) {
+    console.error(error);
+    notify("The editing restriction could not be removed.", "error");
+    return;
+  }
+  // What is in the file is no longer what the next save writes.
+  if (savedState) savedState = { ...savedState, model: null };
+  showRestriction(null);
+  syncDirty("restriction");
+  scheduleRecovery();
+  notify("The editing restriction is removed when you save.");
+}
+
 function setProtection(id: string | null) {
   protection = id;
   window.simpleDocs.keepProtection(id);
@@ -1189,6 +1226,7 @@ async function loadPayload(payload: OpenPayload, options: { recoveryId?: string 
     // (The notice of a template or a macro-enabled document already names its macros.)
     const namedMacros = template || payload.convertedFrom === "docm";
     fidelityScan = scanDocxFidelity(payload.data).then((report) => {
+      if (generation === documentGeneration) showRestriction(report.restriction);
       const found = reader ? keptReviewItems(report.items, reader.unkept) : report.items;
       const items = found.filter((item) => item.kind !== "macros" || !namedMacros);
       return unprepared && !items.some((item) => item.kind === "unchecked") ? [{ ...UNCHECKED_ITEM }, ...items] : items;
@@ -2456,6 +2494,7 @@ $("redo-button").addEventListener("click", () => { if (editorShown() && bridge?.
 // Like the ribbon, the title bar's Undo and Redo leave the caret where it is.
 for (const id of ["undo-button", "redo-button"]) $(id).addEventListener("mousedown", (event) => event.preventDefault());
 $("author-button").addEventListener("click", () => void editAuthorName());
+$("restriction-button").addEventListener("click", () => { toggleMenu(false); void removeRestriction(); });
 $("password-button").addEventListener("click", () => { toggleMenu(false); void editPassword(); });
 $("discard-close").addEventListener("click", async () => {
   closeModal.hidden = true;
@@ -2754,6 +2793,7 @@ function searchCommands(): SearchCommand[] {
     { id: "simple:redo", label: "Redo", group: "Edit", shortcut: "Ctrl+Y", enabled: !$<HTMLButtonElement>("redo-button").disabled, run: () => { bridge?.redo(); } },
     { id: "simple:focus", label: "Focus mode", group: "View", keywords: ["full screen", "distraction free"], shortcut: "F11", enabled: true, run: () => window.simpleDocs.toggleFullscreen() },
     { id: "simple:password", label: protection ? "Change or remove the password" : "Protect with password", group: "File", keywords: ["encrypt", "lock", "secure", "protect document", "remove password"], enabled: documentOpen && !saving, hint: "Open or create a document first.", run: () => void editPassword() },
+    ...($("restriction-button").hidden ? [] : [{ id: "simple:restriction", label: "Remove editing restriction", group: "File", keywords: ["read only", "protection", "stop protection", "unlock"], enabled: documentOpen && !saving, run: () => void removeRestriction() }]),
     { id: "simple:author", label: "Author name for comments", group: "Review", keywords: ["user name", "my name", "initials", "suggestions"], enabled: true, run: () => void editAuthorName() },
     { id: "simple:close", label: "Close window", group: "File", keywords: ["exit", "quit"], shortcut: "Ctrl+W", enabled: true, run: () => requestClose() },
   );

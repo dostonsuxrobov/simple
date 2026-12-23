@@ -238,8 +238,33 @@ const STORY_RELATIONSHIPS = [
 ];
 
 /**
+ * What a document's settings ask of people who change it: `{ asks, password }`, or null.
+ * This is a request, not encryption; `password` says that lifting it needs one.
+ */
+export function editingRestriction(settings) {
+  const attributes = (name) => new RegExp(`<(?:[\\w.-]+:)?${name}\\b([^>]*)>`).exec(settings ?? "")?.[1];
+  const value = (source, name) => attributeValue(source ?? "", `(?:[\\w.-]+:)?${name}`);
+  const on = (text) => /^(?:1|true|on)$/i.test(text ?? "");
+  const [locked, reserved] = [attributes("documentProtection"), attributes("writeProtection")];
+  const password = [locked, reserved].some((source) => value(source, "hash") || value(source, "hashValue"));
+  if (locked !== undefined && on(value(locked, "enforcement"))) {
+    const kinds = {
+      comments: "asks others to only add comments",
+      trackedChanges: "asks others to keep their changes tracked",
+      forms: "asks others to only fill in its form fields",
+      none: "asks others not to change its formatting",
+    };
+    return { asks: kinds[value(locked, "edit") ?? "none"] ?? "asks others not to change it", password };
+  }
+  if (reserved === undefined) return null;
+  if (password) return { asks: "asks others not to change it without a password", password };
+  return on(value(reserved, "recommended")) ? { asks: "asks to be opened for reading only", password } : null;
+}
+
+/**
  * Lists what in a .docx the editor cannot keep. Resolves to
  * `{ items: [{ kind, count, label }] }`; an unreadable package yields no items.
+ * `restriction` is what editingRestriction finds in the document's settings.
  */
 export async function scanDocxFidelity(data) {
   const entries = listZipEntries(data);
@@ -259,11 +284,14 @@ export async function scanDocxFidelity(data) {
     seen.add(name);
     parts.push({ name, kind, xml: await read(name), unread: entries.has(name), relationships: parseRelationships(await read(relationshipsPathFor(name))) });
   }
+  const settings = [...mainRelationships.values()].find((relationship) => /\/settings$/i.test(relationship.type) && !relationship.external);
+  const restriction = settings ? editingRestriction(await read(resolvePartPath(mainDirectory, settings.target))) : null;
   const names = [...entries.keys()];
-  return analyzeDocxParts(parts, {
+  const report = analyzeDocxParts(parts, {
     macros: names.some((name) => /(?:^|\/)vbaProject\.bin$/i.test(name)),
     signature: names.some((name) => /^_xmlsignatures\/.*\.xml$/i.test(name)),
   });
+  return { ...report, restriction };
 }
 
 /** Said when a file could not be scanned: it may hold anything, so a save asks first. */

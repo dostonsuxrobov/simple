@@ -70,6 +70,11 @@ export interface FidelityReport {
   items: FidelityItem[];
 }
 
+export interface EditingRestriction {
+  asks: string;
+  password: boolean;
+}
+
 export interface Relationship {
   type: string;
   target: string;
@@ -89,7 +94,8 @@ export const UNCHECKED_ITEM: Readonly<FidelityItem>;
 export function listZipEntries(data: Uint8Array | ArrayBuffer): Map<string, ZipEntry>;
 export function readZipText(data: Uint8Array | ArrayBuffer, entry: ZipEntry | undefined): Promise<string | null>;
 export function parseRelationships(xml: string | null | undefined): Map<string, Relationship>;
-export function scanDocxFidelity(data: Uint8Array | ArrayBuffer): Promise<FidelityReport>;
+export function editingRestriction(settings: string | null | undefined): EditingRestriction | null;
+export function scanDocxFidelity(data: Uint8Array | ArrayBuffer): Promise<FidelityReport & { restriction: EditingRestriction | null }>;
 export function analyzeDocxParts(parts: readonly DocxPart[], packageFlags?: { macros?: boolean; signature?: boolean }): FidelityReport;
 export function keptReviewItems(items: readonly FidelityItem[], unkept: { formatting: number; other: number }): FidelityItem[];
 export function describeFidelityItems(items: readonly FidelityItem[]): string;

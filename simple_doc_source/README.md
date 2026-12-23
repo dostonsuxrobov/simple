@@ -42,6 +42,10 @@ Two more formats open with their password and are saved as a `.docx` with the sa
 - **OpenDocument text** (AES and Blowfish of ODF 1.2 and older, and LibreOffice's Argon2id encryption; `electron/simple-io/odf-password.cjs`).
 - **Word 97–2003 `.doc`** (XOR, RC4 and RC4 CryptoAPI; `electron/doc-password.cjs`). It is decrypted in memory and never handed to LibreOffice, so only its text opens, without formatting, pictures and tables. These old formats have no integrity check: damage inside the text cannot be noticed. An XOR password counts to its 15th letter.
 
+**Editing restrictions** are not encryption. A Word file that asks others not to change it, to only comment or fill in forms, or to be opened for reading only (`documentProtection` and `writeProtection`) opens and can be edited; a notice says what the file asks, and the setting stays in the saved file. **More › Remove editing restriction** takes it out with the next save. When the restriction has a password of its own, Simple keeps it and leaves removing it to Word.
+
+Page view and dragging out stay off for documents with a password: LibreOffice and the system's drag both need a readable file on the disk.
+
 Not supported: Word 95 and older files, files encrypted for a certificate, and files protected by an organization's rights management. A forgotten password cannot be found out.
 
 ## Exports
