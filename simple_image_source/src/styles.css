@@ -33,6 +33,8 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .document-title { min-width: 0; overflow: hidden; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
 .save-state { flex: none; color: var(--muted-foreground); font-size: 12px; }
 .save-state.is-dirty { padding: 2px 8px; border: 1px solid var(--border-strong); border-radius: 999px; color: var(--foreground); font-size: 11px; font-weight: 500; }
+.document-title.is-draggable { -webkit-app-region: no-drag; cursor: grab; }
+body[data-dragging-out], body[data-dragging-out] * { cursor: grabbing !important; user-select: none; }
 .title-actions { position: relative; display: flex; align-items: center; gap: 4px; padding: 0 8px; -webkit-app-region: no-drag; }
 .title-actions > button, .save-group > button, .export-group > button { height: 32px; padding: 0 10px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; border: 1px solid transparent; border-radius: var(--radius-md); background: transparent; cursor: default; font-size: 13px; font-weight: 500; }
 .title-actions button:hover:not(:disabled) { background: var(--accent); }

@@ -23,6 +23,7 @@ const {
   validateImageDimensions,
 } = require('./image-files.cjs')
 const { decodeForWindow } = require('./decoded-image.cjs')
+const { createDragTemp, sweepStale } = require('./drag-temp.cjs')
 const { droppedWarnings, extractMetadata, fidelityWarnings, metadataSize, spliceMetadata } = require('./image-metadata.cjs')
 const { ensurePdfExtension, imageToPdfBytes } = require('./pdf-export.cjs')
 const { buildPrintHtml, computePrintLayout, electronPrintOptions } = require('./print-layout.cjs')
@@ -47,6 +48,14 @@ async function atomicWrite(targetPath, value, options) {
 }
 
 const closeApprovedWindows = new WeakSet()
+const dragTemp = createDragTemp()
+
+/** Linux refuses to start a drag without a picture for the pointer. */
+let cachedDragIcon = null
+function dragIcon() {
+  cachedDragIcon ||= nativeImage.createFromPath(path.join(__dirname, '..', 'dist', 'brand-icon.png')).resize({ width: 48 })
+  return cachedDragIcon
+}
 const productionRendererUrl = pathToFileURL(path.join(__dirname, '..', 'dist', 'index.html')).href
 
 function developmentRendererUrl() {
@@ -233,6 +242,56 @@ async function checkDiskConflict(event, source, targetPath) {
   // Replace means the version the question was about: the write checks this stamp once more.
   if (answer === 'replace') return { action: 'write', stamp: comparison.stamp }
   return { action: answer === 'save-as' ? 'save-as' : 'cancel' }
+}
+
+/**
+ * Gives a picture made from the editor's pixels the notes of the file it came from (camera, date, resolution).
+ * `replaced`: the bytes of the file it goes over, if any.
+ */
+async function carryMetadata(value, contentFormat, source, input, replaced = null) {
+  let bytes = value
+  const warnings = []
+  let metadata = { kept: [], dropped: [] }
+  const extension = outputExtension(contentFormat)
+  if (contentFormat !== 'psd') {
+    // A PSD's own blocks describe the layered file, not the flattened picture saved from it.
+    let original = (source?.format !== 'psd' && source?.metadata) || null
+    // Several other images were opened since: read the blocks again if the file is still the one that was opened.
+    if (!original && source && !source.metadata && source.path && metadataFormat(source.format) && source.format !== 'psd') {
+      const again = await readExistingImage(source.path)
+      if (again && source.digest && await digestOf(again) === await source.digest) original = await metadataAgain(again, source)
+    }
+    if (!original && replaced) original = extractMetadata(replaced)
+    if (!original && !source && typeof input?.sourcePath === 'string' && input.sourcePath.length <= 32_768) {
+      const sourceBytes = await readExistingImage(input.sourcePath)
+      if (sourceBytes) original = extractMetadata(sourceBytes)
+    }
+    // An unchanged save writes the original bytes, which already carry everything.
+    const unchanged = (replaced && replaced.equals(bytes)) || (source?.digest && await source.digest === await digestOf(bytes))
+    if (original?.format && !unchanged) {
+      warnings.push(...fidelityWarnings(original, contentFormat))
+      if (input?.preserveMetadata !== false) {
+        const spliced = spliceMetadata(bytes, original, { colorProfile: input?.colorProfile })
+        metadata = { kept: spliced.kept, dropped: spliced.dropped }
+        warnings.push(...droppedWarnings(original, spliced.dropped))
+        if (spliced.bytes !== bytes) {
+          try {
+            validateImageBytes(spliced.bytes, extension)
+            validateImageDimensions(spliced.bytes, extension)
+            bytes = spliced.bytes
+          } catch {
+            metadata = { kept: [], dropped: ['All metadata (the result failed validation)'] }
+          }
+        }
+      }
+    }
+  }
+  return { bytes, metadata, warnings }
+}
+
+/** The page of a TIFF belongs in the name of a picture saved from it, once. */
+function pageSuffix(source, name) {
+  return source?.page > 1 && !/\(page \d+\)$/i.test(safeStem(name)) ? ` (page ${source.page})` : ''
 }
 
 /** `decoded`: the picture of a format Chromium cannot show (decoded-image.cjs), else null. */
@@ -553,7 +612,7 @@ function registerIpc() {
       const fromPath = (typeof input?.path === 'string' && input.path) || source?.path
         || (typeof input?.sourcePath === 'string' && input.sourcePath) || null
       const baseName = input?.name || (fromPath && path.basename(fromPath))
-      const frameSuffix = stillOfAnimation && !/\(frame 1\)$/i.test(safeStem(baseName)) ? ' (frame 1)' : source?.page > 1 ? ` (page ${source.page})` : ''
+      const frameSuffix = stillOfAnimation && !/\(frame 1\)$/i.test(safeStem(baseName)) ? ' (frame 1)' : pageSuffix(source, baseName)
       const fileName = nameWithFormat(baseName, contentFormat, frameSuffix)
       const folder = fromPath && await existingDirectory(path.dirname(fromPath)) ? path.dirname(fromPath) : null
       const result = await showSaveDialogFor(event, {
@@ -568,41 +627,9 @@ function registerIpc() {
       targetPath = ensureOutputExtension(result.filePath, format)
     }
 
-    const warnings = []
-    let metadata = { kept: [], dropped: [] }
-    if (contentFormat !== 'psd') {
-      // A PSD's own blocks describe the layered file, not the flattened picture saved from it.
-      let original = (source?.format !== 'psd' && source?.metadata) || null
-      // Several other images were opened since: read the blocks again if the file is still the one that was opened.
-      if (!original && source && !source.metadata && source.path && metadataFormat(source.format) && source.format !== 'psd') {
-        const again = await readExistingImage(source.path)
-        if (again && source.digest && await digestOf(again) === await source.digest) original = await metadataAgain(again, source)
-      }
-      if (!original && replaced) original = extractMetadata(replaced)
-      if (!original && !source && typeof input?.sourcePath === 'string' && input.sourcePath.length <= 32_768) {
-        const sourceBytes = await readExistingImage(input.sourcePath)
-        if (sourceBytes) original = extractMetadata(sourceBytes)
-      }
-      // An unchanged save writes the original bytes, which already carry everything.
-      const unchanged = (replaced && replaced.equals(bytes)) || (source?.digest && await source.digest === await digestOf(bytes))
-      if (original?.format && !unchanged) {
-        warnings.push(...fidelityWarnings(original, contentFormat))
-        if (input?.preserveMetadata !== false) {
-          const spliced = spliceMetadata(bytes, original, { colorProfile: input?.colorProfile })
-          metadata = { kept: spliced.kept, dropped: spliced.dropped }
-          warnings.push(...droppedWarnings(original, spliced.dropped))
-          if (spliced.bytes !== bytes) {
-            try {
-              validateImageBytes(spliced.bytes, extension)
-              validateImageDimensions(spliced.bytes, extension)
-              bytes = spliced.bytes
-            } catch {
-              metadata = { kept: [], dropped: ['All metadata (the result failed validation)'] }
-            }
-          }
-        }
-      }
-    }
+    const carried = await carryMetadata(bytes, contentFormat, source, input, replaced)
+    const { metadata, warnings } = carried
+    bytes = carried.bytes
     const written = await atomicWrite(targetPath, bytes, { expectedStamp })
     // What is on disk now is what the next save of this document may replace. An export leaves the document on
     // its own file (but if it went over that very file, the document knows that version too).
@@ -628,6 +655,38 @@ function registerIpc() {
       /** True when the source was animated and this save wrote a single-frame still. */
       stillOfAnimation,
     }
+  })
+  // Dragging the picture out by its name: the file is made while the pointer leaves the window, and the system's
+  // drag starts the moment it is out. Without `data` the file on disk is the picture: a copy of it, or null when
+  // it is no longer the file this document knows.
+  ipcMain.handle('file:prepare-drag', async (event, input) => {
+    requireCallingWindow(event)
+    const source = rememberedSource(event.sender, input?.sourceToken)
+    let fileName
+    let bytes
+    if (input?.data) {
+      const contentFormat = input.format === 'jpeg' ? 'jpeg' : 'png'
+      const extension = outputExtension(contentFormat)
+      bytes = validateImageBytes(input.data, extension)
+      validateImageDimensions(bytes, extension)
+      bytes = (await carryMetadata(bytes, contentFormat, source, input)).bytes
+      fileName = nameWithFormat(input.name, contentFormat, pageSuffix(source, input.name))
+    } else {
+      // A picture that cannot be saved in place (HEIC, GIF, an animation) has no path of its own.
+      const disk = knownDisk(source, typeof input?.path === 'string' ? input.path : source?.path)
+      bytes = disk && await readExistingImage(disk.path)
+      if (!bytes || await digestOf(bytes) !== (await stampOf(disk, source)).sha256) return null
+      fileName = path.basename(disk.path)
+    }
+    const targetPath = path.join(dragTemp.next(), fileName)
+    await atomicWrite(targetPath, bytes)
+    return targetPath
+  })
+  // Answers when the drag is over.
+  ipcMain.handle('file:start-drag', (event, filePath) => {
+    requireCallingWindow(event)
+    if (!dragTemp.holds(filePath)) throw new Error('This picture is not ready to be dragged.')
+    event.sender.startDrag({ file: filePath, icon: dragIcon() })
   })
   ipcMain.handle('image:convert-to-pdf', async (event, input) => {
     requireCallingWindow(event)
@@ -711,6 +770,7 @@ if (!gotLock) {
     }
   })
   app.whenReady().then(async () => {
+    void sweepStale()
     registerIpc()
     registerSharedIo({
       ipcMain,
@@ -730,6 +790,8 @@ if (!gotLock) {
     })
   })
 }
+
+app.on('will-quit', () => dragTemp.removeAll())
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit()

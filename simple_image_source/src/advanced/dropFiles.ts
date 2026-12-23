@@ -10,6 +10,7 @@ import type { LayerId, ToolContext } from './types.ts'
 import { LIMITS } from './types.ts'
 import { ensureMemory } from './memory.ts'
 import type { DroppedImages } from './dropTransfer.ts'
+import { pathOfFileAddress } from './dropTransfer.ts'
 import type { PlacedImage } from './commands.ts'
 import { placeImages, runDocumentJob } from './commands.ts'
 import { fitInside } from './toolGeometry.ts'
@@ -138,7 +139,7 @@ async function decodeItem(source: File | string, canvas: Size, add: (image: Plac
   if (typeof source === 'string') {
     if (/^data:image\//i.test(source)) return decodeAddress(source, 'Image', canvas, add)
     if (/^file:/i.test(source)) {
-      const path = decodeURIComponent(source.replace(/^file:\/\/(localhost)?/i, '').replace(/^\/([a-z]:)/i, '$1'))
+      const path = pathOfFileAddress(source)
       const name = path.split(/[\\/]/).pop() || 'Image'
       const payload = await window.simpleImage.openPath(path)
       return decodeItem(new File([payload.data as BlobPart], name, { type: payload.mime }), canvas, add, true)

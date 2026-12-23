@@ -38,6 +38,8 @@ Chromium cannot read these two, so the main process decodes them in a worker and
 - Basic painting with brush color and 1–120 px size, plus a transparency eraser.
 - Memory-bounded undo and redo.
 - Atomic Save and Save As to PNG, JPEG, or WebP.
+- Drag the file name in the title bar out of the window to give the picture to another program: an unchanged picture leaves as a copy of its file, an edited one as a PNG (a JPEG if it was one, with its camera notes).
+- Drop a file on the open picture: the left half opens it, the right half adds it as a layer.
 - One-click conversion of the current edited image to a one-page PDF.
 - Two-pane print setup for the current edited canvas: live Letter/A4/Legal paper preview, portrait or landscape orientation, preset/custom margins, fit/fill/actual/custom scaling, five placement anchors, transparency background color, whole-composition grayscale, and 1–99 copies. The preview and the hidden print renderer share the same physical layout calculations. The print window lists the printers of the computer (paused ones are marked). It starts on the system default, or when that is missing or paused on the printer used last, then on any that takes jobs; where the printers cannot be listed, the system default prints. Print sends directly to the chosen printer without opening the native print dialog. Background editing, shortcuts, and drops are isolated while the dialog is open; submitted controls freeze until the job is handed over; focus returns to the invoking control; and owned temporary print folders are never swept from another live process.
 - Save / Don't save / Cancel protection before close or replacement.
@@ -85,6 +87,7 @@ npm run smoke:print
 npm run smoke:print-render
 npm run smoke:psd
 npm run smoke:formats
+npm run smoke:drag-out
 npm run build:dir
 npm run smoke:packaged-print
 npm run build

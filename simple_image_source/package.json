@@ -19,6 +19,7 @@
     "smoke:print-render": "electron qa/print-render-smoke.cjs",
     "smoke:packaged-print": "node qa/packaged-print-smoke.cjs",
     "smoke:psd": "electron qa/psd-smoke.cjs",
+    "smoke:drag-out": "node qa/drag-out-smoke.cjs",
     "smoke:formats": "electron qa/photo-formats-smoke.cjs",
     "smoke:advanced": "electron qa/advanced-smoke.cjs",
     "perf:advanced": "electron qa/advanced-perf.cjs"

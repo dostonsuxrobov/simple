@@ -40,7 +40,7 @@ import type { ExportFormat, OpenImage, RevisionClock, SaveFormat } from './share
 import './simple-io/shadcn.css'
 import './styles.css'
 import './simple/simple.css'
-import { carriesImages } from './advanced/dropTransfer.ts'
+import { carriesImages, linksOf, pathOfFileAddress } from './advanced/dropTransfer.ts'
 import { pixelsHaveAlpha, useAdvancedMode } from './advanced/useAdvancedMode.tsx'
 import type { LookId, PixelBuffer, QuickAdjust, ResampleMethod } from './imaging/types.ts'
 import { cropBuffer, hasTransparency } from './imaging/buffer.ts'
@@ -82,6 +82,7 @@ import { createImageItem, markupBounds, nextMarkupId, paintableItems, textStyleO
 import { autoEnhance } from './imaging/autoEnhance.ts'
 import { albumFor, albumIndexOf } from './simple/album.ts'
 import { MAX_READY_PIXELS, createReadAhead } from './simple/readAhead.ts'
+import { useDragOut } from './simple/useDragOut.ts'
 import type { WorkTicket } from './simple/workGuard.ts'
 import { createWorkGuard } from './simple/workGuard.ts'
 import { getSimpleIO } from './simple-io/io-client.ts'
@@ -1143,6 +1144,7 @@ function App() {
       const nextImage: OpenImage = {
         name: payload.name,
         path: payload.directSave && !animated ? payload.path : null,
+        openedFrom: payload.path,
         size: payload.size,
         sourceFormat: payload.format,
         saveFormat,
@@ -1952,8 +1954,40 @@ function App() {
     const file = files[index]
     const directory = Boolean(event.dataTransfer.items[index]?.webkitGetAsEntry?.()?.isDirectory)
     if (files.length > 1) notify(`Opening ${file.name} only. Drop several pictures on Add as layer to use them all.`)
-    if (file) void openDroppedFile(file, directory)
-  }, [advanced, image, notify, openDroppedFile])
+    if (file) return void openDroppedFile(file, directory)
+    // Some programs hand over only an address.
+    const address = linksOf(event.dataTransfer.getData('text/html'), event.dataTransfer.getData('text/uri-list'))[0] ?? ''
+    if (/^file:/i.test(address)) void openPath(pathOfFileAddress(address))
+    else notify(/^https?:/i.test(address)
+      ? 'That picture is only a web link here. Save it first, or copy the image and paste it.'
+      : 'There is no picture in what was dropped. Drop a picture file.', 'error')
+  }, [advanced, image, notify, openDroppedFile, openPath])
+
+  const dragOut = useDragOut({
+    version: () => pendingSessionRef.current ? '' : `${documentIdRef.current}:${contentRevisionRef.current}:${imageRef.current?.path}`,
+    prepare: async () => {
+      if (!(await commitPendingRef.current({ keepStrokeAlive: true }))) return null
+      if (advanced.mode === 'advanced') await advanced.settle()
+      const current = imageRef.current
+      if (!current) return null
+      const { sourceToken } = documentMeta()
+      const token = sourceToken ? { sourceToken } : {}
+      // Nothing to save: the file itself, not a new encoding of it.
+      if (!dirtyRef.current && sourceToken) {
+        const copy = await window.simpleImage.prepareDrag({ path: current.path, sourceToken })
+        if (copy) return copy
+      }
+      const format = current.saveFormat === 'jpeg' && !(await advanced.outputHasTransparency()) ? 'jpeg' : 'png'
+      const original = originalImageRef.current
+      const blob = isPristine() && original?.format === format && original.blob.type === outputMime(format)
+        ? original.blob
+        : await advanced.withOutputCanvas((output) => canvasToBlob(output, format, saveQuality(format, documentMeta().hints)))
+      const source = pdfSourceRef.current ? { sourcePath: pdfSourceRef.current } : {}
+      return window.simpleImage.prepareDrag({ data: new Uint8Array(await blob.arrayBuffer()), name: current.name, format, ...token, ...source })
+    },
+    onNotice: notify,
+    onProblem: (error) => notify(error instanceof Error ? error.message : 'The picture could not be dragged out.', 'error'),
+  })
 
   const confirmDiscard = useCallback(async () => {
     const state = confirmState
@@ -2358,7 +2392,9 @@ function App() {
           <img className="brand-mark" src="./brand-icon.png" alt="" />
           <span className="app-name">simple</span>
           <span className="title-divider" />
-          <span className="document-title">{image?.name || 'Image'}</span>
+          {image && !toolsDisabled && !printSnapshot
+            ? <span className="document-title is-draggable" title={`${image.name}\nDrag out of the window for ${dirty || pendingSession || pdfSource || !(image.path || image.openedFrom) ? `a ${image.saveFormat === 'jpeg' ? 'JPEG' : 'PNG'} of the picture as it is now` : 'a copy of the file'}`} onPointerDown={dragOut}>{image.name}</span>
+            : <span className="document-title">{image?.name || 'Image'}</span>}
           {image && <span className={`save-state ${dirty || cropAdjusted || pendingSession ? 'is-dirty' : ''}`}>{stateLabel}</span>}
         </div>
         <div className="title-actions">

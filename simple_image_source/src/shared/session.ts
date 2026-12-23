@@ -11,6 +11,8 @@ export type EditorMode = 'simple' | 'advanced'
 export interface OpenImage {
   readonly name: string
   readonly path: string | null
+  /** The file the picture came from, also when Save cannot write that kind (path is null then). */
+  readonly openedFrom?: string | null
   readonly size: number
   readonly sourceFormat: string
   readonly saveFormat: SaveFormat

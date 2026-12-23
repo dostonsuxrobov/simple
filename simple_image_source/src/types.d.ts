@@ -77,6 +77,13 @@ interface SimpleImageBridge {
   openInNewWindow(path?: string): Promise<boolean>
   newWindow(): Promise<boolean>
   saveImage(input: SaveImageInput): Promise<SavedImage | null>
+  /**
+   * Makes the file for dragging the picture out and returns its path. Without `data`: a copy of the file at
+   * `path` (null: the one it was opened from), or null when that is no longer what this document read or wrote.
+   */
+  prepareDrag(input: { path: string | null; sourceToken: string } | { data: Uint8Array; name: string; format: 'png' | 'jpeg'; sourceToken?: string; sourcePath?: string }): Promise<string | null>
+  /** Hands the file to the system's drag; resolves when it is dropped. */
+  startDrag(path: string): Promise<void>
   convertToPdf(input: { data: Uint8Array; name: string }): Promise<ConvertedPdf | null>
   printImage(input: { data: Uint8Array; name: string; width: number; height: number; settings: ImagePrintSettings; deviceName?: string }): Promise<boolean>
   /** The printers of this computer and the one to start with. Optional: older test hosts lack it. */

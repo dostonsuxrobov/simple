@@ -622,6 +622,34 @@ test('HEIC and TIFF open as bitmaps, keep their camera notes when saved, and are
   }
 })
 
+test('dragging out: a copy of the file while it is the one that was opened, else the edited picture with its notes', async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'simple-image-dragout-'))
+  try {
+    const { invoke } = await loadMain(directory, [])
+    const heic = buildHeic({ items: [picture(1, 'quad')] })
+    for (const [name, bytes] of [['photo.jpg', cameraJpeg()], ['phone.heic', heic]]) {
+      const file = path.join(directory, name)
+      await fs.writeFile(file, bytes)
+      const { sourceToken } = await invoke('file:open-path', file)
+      const copy = await invoke('file:prepare-drag', { path: file, sourceToken })
+      assert.equal(path.basename(copy), name)
+      assert.notEqual(copy, file)
+      assert.deepEqual(await fs.readFile(copy), bytes)
+      assert.deepEqual(await fs.readFile(await invoke('file:prepare-drag', { path: null, sourceToken })), bytes, 'without a place to save: the file it was opened from')
+      assert.equal(await invoke('file:prepare-drag', { path: null }), null)
+      const edited = await invoke('file:prepare-drag', { data: new Uint8Array(makeJpeg({ width: 5, height: 7 })), name, format: 'jpeg', sourceToken })
+      assert.equal(path.basename(edited), name.replace(/\..*/, '.jpg'))
+      if (name === 'photo.jpg') assert.equal(readTiff(extractMetadata(await fs.readFile(edited)).exif).ifd0[0x010f], 'Canon')
+      assert.equal(await invoke('file:prepare-drag', { path: '/etc/hostname', sourceToken }), null, 'only files of this document')
+      await fs.writeFile(file, makeJpeg())
+      assert.equal(await invoke('file:prepare-drag', { path: file, sourceToken }), null, 'the file is another picture by now')
+    }
+    await assert.rejects(async () => invoke('file:start-drag', path.join(directory, 'photo.jpg')), /not ready/)
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true })
+  }
+})
+
 test('an export keeps the metadata and says what is lost, also after many other images were opened', async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'simple-image-export-'))
   try {

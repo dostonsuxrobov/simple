@@ -2,6 +2,7 @@
 // programs, cameras and image editors save: 1 to 16 bits per sample, grey, palette, RGB, CMYK, strips and
 // tiles, one or several pages, classic and BigTIFF. JPEG pieces are decoded by jpeg-js (BSD-3-Clause).
 const { Worker, isMainThread, parentPort, workerData } = require('node:worker_threads')
+const path = require('node:path')
 const zlib = require('node:zlib')
 const { convertIccToSrgb } = require('./heic-decode.cjs')
 
@@ -573,18 +574,30 @@ function exifOf({ bytes, little, first, readDirectory }, tags) {
 
 // #endregion EXIF
 
+/** Decodes and throws only errors that can be shown. */
+function decodeExplained(bytes, options) {
+  try {
+    return decodeTiff(bytes, options)
+  } catch (error) {
+    if (String(error?.code || '').startsWith('TIFF_')) throw error
+    if (error instanceof RangeError && /alloc/i.test(error.message)) throw Object.assign(new Error('There is not enough free memory to open this TIFF image.'), { code: 'TIFF_NO_MEMORY' })
+    throw damaged()
+  }
+}
+
 if (!isMainThread && workerData?.simpleTiffDecode) {
   try {
-    const decoded = decodeTiff(workerData.bytes, workerData.options)
+    const decoded = decodeExplained(workerData.bytes, workerData.options)
     parentPort.postMessage({ decoded }, [decoded.rgba.buffer])
   } catch (error) {
-    const failure = String(error?.code || '').startsWith('TIFF_') ? error : error instanceof RangeError && /alloc/i.test(error.message) ? new Error('There is not enough free memory to open this TIFF image.') : damaged()
-    parentPort.postMessage({ failure: { code: failure.code || 'TIFF_NO_MEMORY', message: failure.message } })
+    parentPort.postMessage({ failure: { code: error.code, message: error.message } })
   }
 }
 
 /** decodeTiff on a worker thread. An AbortSignal stops the work at once. */
 async function decodeTiffFile(input, { signal, ...options } = {}) {
+  // Bundled into another file there is no file of its own to start a worker from: decode here.
+  if (path.basename(__filename) !== 'tiff-decode.cjs') return decodeExplained(input, options)
   const bytes = new Uint8Array(input)
   let worker = null
   let stop = null

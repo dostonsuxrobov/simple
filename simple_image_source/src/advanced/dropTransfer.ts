@@ -23,6 +23,11 @@ export function linksOf(html: string, uriList: string): string[] {
   return [...new Set(uriList.split(/\r?\n/).map((line) => line.trim()).filter((line) => line && !line.startsWith('#')))]
 }
 
+/** The path in a file: address. */
+export function pathOfFileAddress(address: string): string {
+  return decodeURIComponent(address.replace(/^file:\/\/(localhost)?/i, '').replace(/^\/([a-z]:)/i, '$1'))
+}
+
 /** Everything a drop carries, read while its event is still being handled. */
 export function readTransfer(transfer: DataTransfer): DroppedImages {
   const files = Array.from(transfer.files)
