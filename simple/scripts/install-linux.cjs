@@ -9,7 +9,8 @@
  *
  * The launcher (~/.local/bin/simple), the .desktop entry and the default-app
  * settings all point at the install folder, so only its resources/ (the app
- * code) is replaced. The Electron binaries and the root-owned chrome-sandbox
+ * code) is replaced. New file types are then added to the .desktop entry
+ * (scripts/desktop-entry.cjs). The Electron binaries and the root-owned chrome-sandbox
  * stay; that is only valid while the build uses the same Electron version,
  * which is checked first. A build that fails its self-test is never
  * installed, and an install that fails its self-test is rolled back.
@@ -20,6 +21,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { spawn, spawnSync } = require('node:child_process')
+const { updateDesktop } = require('./desktop-entry.cjs')
 
 const ROOT = path.resolve(__dirname, '..')
 const INSTALL_DIR = path.resolve(process.env.SIMPLE_INSTALL_DIR || path.join(ROOT, '..', '..', 'app'))
@@ -162,6 +164,10 @@ async function main() {
   console.log(`Healthy (${installed.report.checks} checks).`)
 
   pruneBackups()
+
+  step('Updating file types and icons')
+  // The app is installed and healthy by now; a desktop that can't be updated is only reported.
+  try { for (const line of updateDesktop()) console.log(line) } catch (error) { console.log(`Not updated: ${error.message}`) }
   console.log('\nDone. The next time simple opens, it runs the new build.')
 }
 

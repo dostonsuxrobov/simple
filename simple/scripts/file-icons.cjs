@@ -76,26 +76,34 @@ function drawAll() {
   return Object.fromEntries([...new Set(iconTypes().map((type) => type.label))].sort().map((label) => [`${label}.svg`, iconSvg(label)]))
 }
 
-/** Icon file name (a MIME type with "-" for "/") → label, using the names this computer gives each extension. */
-function themeNames(globs) {
-  const byExtension = new Map()
+/** The computer's own list of which extension is which type: the system's and the user's. */
+function readGlobs(data) {
+  return ['/usr/share/mime/globs2', path.join(data, 'mime', 'globs2')].map((file) => { try { return fs.readFileSync(file, 'utf8') } catch { return '' } }).join('\n')
+}
+
+/** extension → the MIME types this computer gives it (the ones with the highest weight). */
+function mimesByExtension(globs) {
+  const all = new Map()
   for (const line of globs.split('\n')) {
     const [weight, mime, pattern] = line.split(':')
     if (!pattern?.startsWith('*.')) continue
     const extension = pattern.slice(1).toLowerCase()
-    if (!byExtension.has(extension)) byExtension.set(extension, [])
-    byExtension.get(extension).push({ mime, weight: Number(weight) })
+    if (!all.has(extension)) all.set(extension, [])
+    all.get(extension).push({ mime, weight: Number(weight) })
   }
+  return new Map([...all].map(([extension, known]) => {
+    const best = Math.max(...known.map((entry) => entry.weight))
+    return [extension, [...new Set(known.filter((entry) => entry.weight === best).map((entry) => entry.mime))]]
+  }))
+}
+
+/** Icon file name (a MIME type with "-" for "/") → label, using the names this computer gives each extension. */
+function themeNames(globs) {
+  const byExtension = mimesByExtension(globs)
   const names = new Map()
   const add = (mime, label) => { const name = mime.replace('/', '-'); if (!names.has(name)) names.set(name, label) }
   for (const { mime, label } of iconTypes()) add(mime, label)
-  for (const { extensions, label } of iconTypes()) {
-    for (const extension of extensions) {
-      const known = byExtension.get(extension) || []
-      const best = Math.max(...known.map((entry) => entry.weight))
-      for (const entry of known) if (entry.weight === best) add(entry.mime, label)
-    }
-  }
+  for (const { extensions, label } of iconTypes()) for (const extension of extensions) for (const mime of byExtension.get(extension) || []) add(mime, label)
   return names
 }
 
@@ -106,16 +114,25 @@ function withThemeFolder(index) {
   return `${index.replace(/^Directories=/m, () => `Directories=${THEME_FOLDER},`).trimEnd()}\n\n[${THEME_FOLDER}]\nContext=MimeTypes\nSize=32\nMinSize=8\nMaxSize=512\nType=Scalable\n`
 }
 
+function currentTheme() {
+  return process.env.SIMPLE_ICON_THEME
+    || execFileSync('gsettings', ['get', 'org.gnome.desktop.interface', 'icon-theme'], { encoding: 'utf8' }).trim().replace(/^'|'$/g, '')
+}
+
+/** True when the desktop's theme already has Simple's icons, so an update may refresh them. */
+function isInstalled(data) {
+  try { return fs.existsSync(path.join(data, 'icons', currentTheme(), THEME_FOLDER)) } catch { return false }
+}
+
 function install() {
   const data = process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share')
-  const theme = process.env.SIMPLE_ICON_THEME
-    || execFileSync('gsettings', ['get', 'org.gnome.desktop.interface', 'icon-theme'], { encoding: 'utf8' }).trim().replace(/^'|'$/g, '')
+  const theme = currentTheme()
   const folder = path.join(data, 'icons', theme)
   const indexPath = path.join(folder, 'index.theme')
   if (!fs.existsSync(indexPath)) throw new Error(`"${theme}" is not a theme in ${path.join(data, 'icons')}, so it was left as it is.`)
   const index = fs.readFileSync(indexPath, 'utf8')
   const next = withThemeFolder(index)
-  const globs = ['/usr/share/mime/globs2', path.join(data, 'mime', 'globs2')].map((file) => { try { return fs.readFileSync(file, 'utf8') } catch { return '' } }).join('\n')
+  const globs = readGlobs(data)
   const target = path.join(folder, THEME_FOLDER)
   fs.rmSync(target, { recursive: true, force: true })
   fs.mkdirSync(target, { recursive: true })
@@ -129,7 +146,7 @@ function install() {
   console.log(`${names.size} file types in "${theme}" now use Simple's icons.`)
 }
 
-module.exports = { OUTPUT, drawAll, iconTypes, themeNames, withThemeFolder }
+module.exports = { OUTPUT, THEME_FOLDER, drawAll, iconTypes, install, isInstalled, mimesByExtension, readGlobs, themeNames, withThemeFolder }
 
 if (require.main === module) {
   if (process.argv.includes('--install')) install()
