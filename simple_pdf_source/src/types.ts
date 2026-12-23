@@ -436,9 +436,14 @@ export interface PageTextEdit {
 }
 
 /** Pages added from other files. A file that could not be added is listed in `skipped`. */
+/** A dropped file: its path when it is on disk, else its bytes. */
+export type DroppedFile = { name: string; path: string } | { name: string; data: ArrayBuffer }
+
 export interface InsertResult {
   data: Uint8Array
   added: number
+  /** What was added, in order. */
+  files?: Array<{ name: string; pages: number; converted: boolean }>
   skipped?: Array<{ name: string; code?: string | null; reason: string }>
   warnings?: string[]
   /** Bookmarks of the added files, with their new page numbers. */
@@ -579,7 +584,9 @@ export interface SimpleApi {
     documentEdits?: DocumentEdits,
   ): Promise<Uint8Array>
   insertFiles: (data: Uint8Array, insertIndex: number) => Promise<InsertResult | null>
-  insertDroppedFiles: (data: Uint8Array, insertIndex: number, files: Array<{ name: string; data: ArrayBuffer }>) => Promise<InsertResult>
+  insertDroppedFiles: (data: Uint8Array, insertIndex: number, files: DroppedFile[]) => Promise<InsertResult>
+  /** Files dropped together on the home screen, as one new document. */
+  combineDropped: (files: DroppedFile[]) => Promise<DocumentPayload & Pick<InsertResult, 'files' | 'skipped' | 'warnings'>>
   pickImage: () => Promise<{ dataUrl: string; name: string } | null>
   exportAsPdf: (input: { data: Uint8Array; indices: number[]; fullDocument: boolean; suggestedName: string }) => Promise<string | null>
   exportTextDocument: (input: { format: 'docx' | 'txt' | 'md' | 'html'; pages: ExportTextPage[]; title: string; baseName: string }) => Promise<string | null>
@@ -595,7 +602,10 @@ export interface SimpleApi {
   /** Write each part as its own PDF in a new folder. */
   splitPdf: (data: Uint8Array, parts: Array<{ name: string; indices: number[] }>, suggestedName: string) => Promise<{ path: string; count: number } | null>
   pickForCompare: () => Promise<{ name: string; data: Uint8Array } | null>
-  startPageDrag: (data: Uint8Array, indices: number[], suggestedName: string) => Promise<string | null>
+  /** Makes the file for dragging pages out (`indices` null: the whole document) and answers its path. */
+  preparePageDrag: (data: Uint8Array, indices: number[] | null, suggestedName: string) => Promise<string>
+  /** Hands a prepared file to the system's drag and drop; answers when the drag is over. */
+  startPageDrag: (filePath: string) => Promise<void>
   listPrinters: () => Promise<PrinterSummary[]>
   printPdfDirect: (data: Uint8Array, name: string, options: PrintDirectOptions) => Promise<PrintDirectResult>
   /**

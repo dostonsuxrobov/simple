@@ -21,6 +21,11 @@ function createDragTemp({ root = os.tmpdir() } = {}) {
     return fs.mkdtempSync(path.join(directory, 'drag-'))
   }
 
+  /** True for a file made for a drag in this session. */
+  function holds(filePath) {
+    return Boolean(directory && typeof filePath === 'string' && path.resolve(filePath).startsWith(directory + path.sep))
+  }
+
   /** Synchronous: the process ends before an asynchronous removal would run. */
   function removeAll() {
     if (!directory) return
@@ -28,7 +33,7 @@ function createDragTemp({ root = os.tmpdir() } = {}) {
     directory = null
   }
 
-  return { next, removeAll }
+  return { next, holds, removeAll }
 }
 
 /** Removes drag folders of this user that a crash left behind more than a day ago. */

@@ -24,6 +24,7 @@ import { PrintDialog, type PrintDialogSubmission } from './components/PrintDialo
 import { SignaturePanel, type SignatureImage } from './components/SignaturePanel'
 import { Sidebar } from './components/Sidebar'
 import { TitleBar } from './components/TitleBar'
+import { usePageTransfer } from './components/PageTransfer'
 import { Toolbar } from './components/Toolbar'
 import { CommentsPanel } from './components/CommentsPanel'
 import { CompareView } from './components/CompareView'
@@ -46,8 +47,9 @@ import {
   pastedTextBoxSize,
   type EditClipboardPayload,
 } from './lib/editClipboard'
-import { pageIndicesForTransfer } from './lib/pageTransfer'
-import { convertImageToPng, isConvertibleImage } from './lib/imageTransfer'
+import { addedMessage, addingMessage, pageIndicesForTransfer } from './lib/pageTransfer'
+import { textCaretAtPoint } from './lib/textSelection'
+import { convertImageToPng } from './lib/imageTransfer'
 import { extractPdfText, renderPdfPageImage } from './lib/pdfExport'
 import {
   bookmarkSubtreeSize,
@@ -85,6 +87,7 @@ import type {
   DisplayRotation,
   DocumentPayload,
   FlattenReport,
+  DroppedFile,
   InsertResult,
   OpenDocument,
   PageMarkupSelection,
@@ -603,6 +606,7 @@ export default function App() {
   const undoStackRef = useRef<Snapshot[]>([])
   const redoStackRef = useRef<Snapshot[]>([])
   const dragExportBytesRef = useRef<Uint8Array | null>(null)
+  const preparedDragsRef = useRef(new Map<string, Promise<string>>())
   const documentOperationRef = useRef(false)
   const awaitingDocumentSwapRef = useRef(false)
   const pendingDocumentSwapRef = useRef<{ commit: () => void; rollback: () => void } | null>(null)
@@ -629,6 +633,7 @@ export default function App() {
 
   useEffect(() => {
     dragExportBytesRef.current = null
+    preparedDragsRef.current = new Map()
   }, [bytes, overlays, formValues, bookmarks, bookmarksDirty, pageRotations, textEdit, objectEdit])
 
   // A scan edit brought back without its preparation (an undo step taken
@@ -1368,8 +1373,14 @@ export default function App() {
     const files = Array.from(event.dataTransfer.files)
     const file = files[0]
     if (!file) return
-    setBusy('Opening document…')
+    setBusy(files.length > 1 ? `Combining ${files.length} files into one document…` : 'Opening document…')
     try {
+      if (files.length > 1) {
+        const combined = await window.simple.combineDropped(await droppedFiles(files))
+        await openPayload(combined)
+        reportImport(`${combined.files?.length || 0} of ${files.length} files are now one new document. Save it to keep it`, combined)
+        return
+      }
       // A file dropped from disk opens by its path, exactly like Open: Save
       // writes back to it and it joins Recent files. Files without one
       // (dragged out of a browser or an archive) open from their bytes.
@@ -1380,7 +1391,6 @@ export default function App() {
       // null: another window already shows this file and came to the front.
       if (!payload) return
       await openPayload(payload)
-      if (files.length > 1) showToast(`Opened ${file.name} — ${files.length - 1} more ${files.length === 2 ? 'file' : 'files'} ignored`)
     } catch (error) {
       showToast(errorMessage(error))
     } finally {
@@ -1929,21 +1939,26 @@ export default function App() {
   }
 
   /** Pages were added; name the files that could not be, and anything that changed on the way in. */
-  function reportImport(message: string, result: InsertResult) {
-    const skipped = result.skipped || []
-    const warnings = result.warnings || []
-    if (!skipped.length && !warnings.length) {
-      showToast(message)
-      return
-    }
+  function reportImport(message: string, result: Pick<InsertResult, 'skipped' | 'warnings'>, undoable = false) {
     const notes = [
-      ...skipped.map((item) => `${item.name} was not added: ${item.reason}`),
-      ...warnings,
+      ...(result.skipped || []).map((item) => `${item.name} was not added: ${item.reason}`),
+      ...(result.warnings || []),
     ]
-    showToast(`${message}. ${notes.slice(0, 3).join(' ')}${notes.length > 3 ? ` (and ${notes.length - 3} more)` : ''}`, undefined, undefined, { sticky: true })
+    const text = notes.length ? `${message}. ${notes.slice(0, 3).join(' ')}${notes.length > 3 ? ` (and ${notes.length - 3} more)` : ''}` : `${message}.`
+    // It stays until it is read: someone else's file is now in this document.
+    showToast(text, undoable ? 'Undo' : undefined, undoable ? () => { setToast(null); historyActionsRef.current.undo() } : undefined, { sticky: true })
   }
 
-  async function addPages() {
+  /** Files as the main process takes them: by path when they are on disk. */
+  async function droppedFiles(files: File[]): Promise<DroppedFile[]> {
+    return Promise.all(files.map(async (file) => {
+      const path = window.simple.getPathForFile?.(file) || ''
+      return path ? { name: file.name, path } : { name: file.name, data: await file.arrayBuffer() }
+    }))
+  }
+
+  /** Adds pages at `insertIndex`; `insert` answers null when the user cancelled. */
+  async function insertPages(insertIndex: number, label: string, insert: (data: Uint8Array) => Promise<InsertResult | null>) {
     if (!bytes || !pdf) return
     if (documentOperationRef.current) {
       showToast('Please wait for the current document operation to finish.')
@@ -1953,14 +1968,13 @@ export default function App() {
       showToast('Password-protected PDFs are read-only in this version.')
       return
     }
-    const insertIndex = pageIndex + 1
     const { overlays: sourceOverlays, snapshot } = capturePageMutation()
     documentOperationRef.current = true
     setDocumentUpdating(true)
     let awaitingSwap = false
-    setBusy('Adding pages…')
+    setBusy(label)
     try {
-      const result = await window.simple.insertFiles(await bytes.read(), insertIndex)
+      const result = await insert(await bytes.read())
       if (!result) return
       pendingDocumentSwapRef.current = {
         commit: () => {
@@ -1979,7 +1993,7 @@ export default function App() {
           setTextEdit(null)
           setObjectEdit(null)
           setDirty(true)
-          reportImport(`${result.added} ${result.added === 1 ? 'page' : 'pages'} added`, result)
+          reportImport(addedMessage(result.files || [], insertIndex), result, Boolean(snapshot))
         },
         rollback: () => rollbackDocumentBytes(bytes),
       }
@@ -1987,7 +2001,7 @@ export default function App() {
       awaitingSwap = true
       setBytes(new DocumentBytes(normalizeBytes(result.data)))
     } catch (error) {
-      showToast(errorMessage(error))
+      showToast(errorMessage(error), undefined, undefined, { sticky: true })
     } finally {
       if (!awaitingSwap) {
         documentOperationRef.current = false
@@ -1997,82 +2011,22 @@ export default function App() {
     }
   }
 
-  async function importPagesAt(files: File[], insertIndex: number) {
-    if (!bytes || !pdf || !files.length) return
-    if (documentOperationRef.current) {
-      showToast('Please wait for the current document operation to finish.')
-      return
-    }
-    if (passwordProtected) {
-      showToast('Password-protected PDFs are read-only in this version.')
-      return
-    }
-    const { overlays: sourceOverlays, snapshot } = capturePageMutation()
-    documentOperationRef.current = true
-    setDocumentUpdating(true)
-    let awaitingSwap = false
-    setBusy('Adding dropped pages…')
-    try {
-      const inputs = await Promise.all(files.map(async (file) => isConvertibleImage(file)
-        ? convertImageToPng(file)
-        : { name: file.name, data: await file.arrayBuffer() }))
-      const result = await window.simple.insertDroppedFiles(await bytes.read(), insertIndex, inputs)
-      pendingDocumentSwapRef.current = {
-        commit: () => {
-          if (snapshot) addUndoSnapshot(snapshot)
-          setOverlays(sourceOverlays.map((overlay) => ({
-            ...overlay,
-            pageIndex: overlay.pageIndex >= insertIndex ? overlay.pageIndex + result.added : overlay.pageIndex,
-          })))
-          setPageRotations((current) => Object.fromEntries(Object.entries(current).map(([rawIndex, amount]) => {
-            const index = Number(rawIndex)
-            return [index >= insertIndex ? index + result.added : index, amount]
-          })))
-          setBookmarks((current) => bookmarksAfterInsert(current, insertIndex, result.added, bookmarksReadOnly ? [] : result.bookmarks, () => makeId('bookmark')))
-          if (result.bookmarks?.length && !bookmarksReadOnly) setBookmarksDirty(true)
-          setPageIndex(insertIndex)
-          const insertedPages = Array.from({ length: result.added }, (_, offset) => insertIndex + offset)
-          setSelectedPages(new Set(insertedPages))
-          lastSelectedPage.current = insertedPages.at(-1) ?? insertIndex
-          setTextEdit(null)
-          setObjectEdit(null)
-          setDirty(true)
-          reportImport(`${result.added} ${result.added === 1 ? 'page' : 'pages'} added where dropped`, result)
-        },
-        rollback: () => rollbackDocumentBytes(bytes),
-      }
-      awaitingDocumentSwapRef.current = true
-      awaitingSwap = true
-      setBytes(new DocumentBytes(normalizeBytes(result.data)))
-    } catch (error) {
-      showToast(errorMessage(error))
-    } finally {
-      if (!awaitingSwap) {
-        documentOperationRef.current = false
-        setDocumentUpdating(false)
-      }
-      setBusy('')
-    }
+  async function addPages() {
+    await insertPages(pageIndex + 1, 'Adding files to this document…', (data) => window.simple.insertFiles(data, pageIndex + 1))
   }
 
   function importDroppedPages(files: File[], insertIndex: number) {
-    if (!files.length) {
-      showToast('Dropped files must be PDF, image, Word, or text documents.')
-      return
-    }
-    void importPagesAt(files, insertIndex)
+    if (!documentFile || !files.length) return
+    void insertPages(insertIndex, addingMessage(files.map((file) => file.name), documentFile.name), async (data) => window.simple.insertDroppedFiles(data, insertIndex, await droppedFiles(files)))
   }
 
-  async function startPageDrag(index: number, event: DragEvent<HTMLElement>) {
-    if (!bytes || !documentFile) return
-    event.preventDefault()
-    try {
-      const indices = pageIndicesForTransfer(selectedPages, index)
-      if (!selectedPages.has(index)) {
-        setPageIndex(index)
-        setSelectedPages(new Set([index]))
-        lastSelectedPage.current = index
-      }
+  /** Pages as a PDF file ready to be dragged out; kept until the document changes. */
+  function preparePageDrag(indices: number[] | null): Promise<string> {
+    const key = indices ? indices.join(',') : 'all'
+    const known = preparedDragsRef.current.get(key)
+    if (known) return known
+    const ready = (async () => {
+      if (!bytes || !documentFile) throw new Error('No document is open.')
       let output = dragExportBytesRef.current
       if (!output) {
         const prepared = await preparedDocument()
@@ -2080,11 +2034,14 @@ export default function App() {
         // Kept for the next drag only when it took work to make.
         if (!prepared.unchanged) dragExportBytesRef.current = output
       }
-      const suggested = `${withoutExtension(documentFile.name)} - ${indices.length === 1 ? `page ${indices[0] + 1}` : `${indices.length} pages`}.pdf`
-      await window.simple.startPageDrag(output, indices, suggested)
-    } catch (error) {
-      showToast(errorMessage(error))
-    }
+      const name = withoutExtension(documentFile.name)
+      const suggested = !indices ? name : `${name} - ${indices.length === 1 ? `page ${indices[0] + 1}` : `${indices.length} pages`}`
+      return window.simple.preparePageDrag(output, indices, `${suggested}.pdf`)
+    })()
+    const drags = preparedDragsRef.current
+    drags.set(key, ready)
+    ready.catch(() => drags.delete(key))
+    return ready
   }
 
   async function exportPages() {
@@ -3888,7 +3845,41 @@ export default function App() {
     if (typeof first.pageIndex === 'number' && pdf) goToPage(first.pageIndex)
   }
 
-  const titleBar = <TitleBar fileName={documentFile?.name} dirty={Boolean(dirty || textEdit?.modified || objectEdit?.modified)} onClose={closeWindow} />
+  const pageTransfer = usePageTransfer({
+    enabled: Boolean(pdf && documentFile) && !comparison && !documentUpdating && !busy,
+    pageCount: documentFile && pdf ? pdf.numPages : 0,
+    currentPage: pageIndex,
+    pagesFor: (index) => pageIndicesForTransfer(selectedPages, index),
+    onPick: (index) => {
+      if (selectedPages.has(index)) return
+      setPageIndex(index)
+      setSelectedPages(new Set([index]))
+      lastSelectedPage.current = index
+    },
+    onMove: (indices, insertIndex) => { void reorderPages(indices, insertIndex) },
+    onImport: importDroppedPages,
+    onPlacePicture: (file, target, at) => { void placeDroppedImage(file, target, at) },
+    prepare: preparePageDrag,
+    quickToPrepare: Boolean(bytes && bytes.byteLength < 20 * 1024 * 1024),
+    onProblem: (error) => showToast(errorMessage(error)),
+    onNotice: showToast,
+  })
+
+  /**
+   * A page is picked up from anywhere on it. Where a drag already means something (selecting text, moving the
+   * view with the hand) the press is held for a moment first; other tools leave the page to the tool.
+   */
+  function pressOnPage(event: ReactPointerEvent<HTMLElement>) {
+    const target = event.target as Element
+    const slot = target.closest<HTMLElement>('.continuous-page-slot')
+    if (!slot || target.closest('button,input,textarea,select,a,[contenteditable="true"],[data-edit-ui="true"],.comment-frame,.comment-bar')) return
+    const onPaper = Boolean(target.closest('.page-surface'))
+    if (onPaper && tool !== 'select' && tool !== 'hand') return
+    const hold = tool === 'hand' || (onPaper && Boolean(viewerRef.current && textCaretAtPoint(viewerRef.current, event.clientX, event.clientY)))
+    pageTransfer.press(Number(slot.dataset.pageIndex), event, hold)
+  }
+
+  const titleBar = <TitleBar onDocumentPress={pdf && documentFile ? (event) => pageTransfer.press(null, event) : undefined} fileName={documentFile?.name} dirty={Boolean(dirty || textEdit?.modified || objectEdit?.modified)} onClose={closeWindow} />
   const pendingEditModified = Boolean(textEdit?.modified || objectEdit?.modified)
   const canUndoNow = Boolean(undoStack.length || pendingEditModified)
   const canRedoNow = Boolean((redoStack.length && !pendingEditModified) || ((textEdit || objectEdit) && pendingEditHistoryRef.current.future.length))
@@ -4084,15 +4075,13 @@ export default function App() {
             onClose={() => { setActiveSearchMatch(null); setSidebarOpen(false) }}
             onPage={goToPage}
             onSelectPage={selectPage}
-            onReorder={reorderPages}
             onInsertBlank={insertBlankPage}
             onAddPages={addPages}
             onDuplicatePages={duplicatePages}
             onRotateLeft={(indices) => rotatePages(-90, indices)}
             onRotateRight={(indices) => rotatePages(90, indices)}
             onDeletePages={deletePages}
-            onPageDragStart={startPageDrag}
-            onImportPagesAt={importDroppedPages}
+            onPagePress={pageTransfer.press}
             onExportPages={exportPages}
             bookmarksEditable={!bookmarksReadOnly && !passwordProtected}
             onOpenBookmark={openBookmark}
@@ -4107,6 +4096,7 @@ export default function App() {
         <main
           ref={viewerRef}
           className={`viewer${isPanning ? ' is-panning' : ''}`}
+          data-tool={tool}
           tabIndex={-1}
           style={{ outline: 'none' }}
           onPointerDownCapture={(event) => {
@@ -4114,7 +4104,7 @@ export default function App() {
             // ink, crop, rectangle, artwork-region, or transform gesture.
             if (event.button === 2) event.stopPropagation()
           }}
-          onPointerDown={beginPan}
+          onPointerDown={(event) => { pressOnPage(event); beginPan(event) }}
           onPointerMove={updatePan}
           onPointerUp={endPan}
           onPointerCancel={endPan}
@@ -4169,8 +4159,7 @@ export default function App() {
               selectingObjectRegion={selectingObjectRegion}
               onCurrentPage={updateCurrentPageFromScroll}
               onSelectPage={selectPage}
-              onPageDragStart={startPageDrag}
-              onImportPagesAt={importDroppedPages}
+              onPagePress={pageTransfer.press}
               onRequestTextEdit={beginTextEdit}
               onTextEditChange={setTextEdit}
               onCommitTextEdit={commitTextEdit}
@@ -4189,7 +4178,6 @@ export default function App() {
               onSelectComment={(index, id) => setSelectedComment(id ? { pageIndex: index, id } : null)}
               onCommentAction={handleCommentAction}
               onCommentGeometry={changeCommentGeometry}
-              onPlaceImageAt={(file, index, at) => { void placeDroppedImage(file, index, at) }}
               onCrop={(index, rect) => cropPage(rect, index)}
               onPlaceSignature={(index, point, displayRotation) => { void placePoint(index, point, displayRotation) }}
               onNavigate={goToPage}
@@ -4280,13 +4268,12 @@ export default function App() {
             onSelect={selectPage}
             onSelectAll={() => setSelectedPages(new Set(Array.from({ length: pdf.numPages }, (_, index) => index)))}
             onOpenPage={(index) => { setOrganizing(false); goToPage(index) }}
-            onReorder={reorderPages}
+            onPagePress={pageTransfer.press}
             onRotate={(degrees) => rotatePages(degrees)}
             onDelete={() => { void deletePages() }}
             onDuplicate={() => { void duplicatePages() }}
             onInsertBlank={() => { void insertBlankPage() }}
             onInsertFiles={() => { void addPages() }}
-            onImportFiles={importDroppedPages}
             onExtract={() => { void exportPages() }}
             onSplit={() => setPageDialog('split')}
             onClose={() => setOrganizing(false)}
@@ -4445,6 +4432,7 @@ export default function App() {
           )}
         </div>
       )}
+      {pageTransfer.layer}
       {documentUpdating && <div className="document-update-guard" aria-hidden="true" />}
       {busy && !passwordRequest && <BusyOverlay label={busy} onCancel={imageExporting ? cancelImageExportRun : undefined} />}
       {saveReportDialog}

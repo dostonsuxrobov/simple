@@ -1,10 +1,3 @@
-const NATIVE_IMAGE = /\.(png|jpe?g)$/i
-const CONVERTIBLE_IMAGE = /\.(gif|webp|bmp|avif|svg|tiff?|ico)$/i
-
-export function isConvertibleImage(file: Pick<File, 'name' | 'type'>) {
-  return !NATIVE_IMAGE.test(file.name) && (CONVERTIBLE_IMAGE.test(file.name) || /^image\/(gif|webp|bmp|avif|svg\+xml|tiff|x-icon)$/i.test(file.type))
-}
-
 /** Rasterise formats the PDF writer cannot embed directly into a PNG the main process accepts. */
 export async function convertImageToPng(file: File): Promise<{ name: string; data: ArrayBuffer }> {
   const url = URL.createObjectURL(file)

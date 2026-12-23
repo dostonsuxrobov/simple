@@ -1,13 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import type { DragEvent, MouseEvent } from 'react'
+import type { MouseEvent, PointerEvent } from 'react'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import { CopyPlus, FileOutput, FilePlus2, RotateCcw, RotateCw, Split, SquarePlus, Trash2 } from 'lucide-react'
 import { emptyCanvas, holdPage } from '../lib/pageMemory'
-import { isImportableTransferFile, pageIndicesForTransfer } from '../lib/pageTransfer'
 import { cx } from '../lib/utils'
 import { Separator } from './ui'
-
-const PAGE_DRAG_TYPE = 'application/x-simple-pdf-page'
 
 interface OrganizePagesProps {
   pdf: PDFDocumentProxy
@@ -17,13 +14,13 @@ interface OrganizePagesProps {
   onSelect: (index: number, event: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }) => void
   onSelectAll: () => void
   onOpenPage: (index: number) => void
-  onReorder: (indices: number[], insertIndex: number) => void
+  /** The press that may become a drag of this page, or of the selection it is part of. */
+  onPagePress: (index: number, event: PointerEvent<HTMLElement>) => void
   onRotate: (degrees: number) => void
   onDelete: () => void
   onDuplicate: () => void
   onInsertBlank: () => void
   onInsertFiles: () => void
-  onImportFiles: (files: File[], insertIndex: number) => void
   onExtract: () => void
   onSplit: () => void
   onClose: () => void
@@ -51,6 +48,9 @@ function PagePicture({ pdf, index, rotation, visible }: { pdf: PDFDocumentProxy;
       canvas.style.height = `${viewport.height / ratio}px`
       const context = canvas.getContext('2d', { alpha: false })
       if (!context) return
+      // An opaque canvas is black until the page is drawn.
+      context.fillStyle = '#fff'
+      context.fillRect(0, 0, canvas.width, canvas.height)
       task = page.render({ canvasContext: context, viewport })
       await task.promise
     })().catch(() => { /* cancelled, or a page that cannot be drawn: its number still shows */ }).finally(release)
@@ -67,9 +67,7 @@ function PagePicture({ pdf, index, rotation, visible }: { pdf: PDFDocumentProxy;
 export function OrganizePages(props: OrganizePagesProps) {
   const { pdf, current, selected, rotations } = props
   const gridRef = useRef<HTMLDivElement>(null)
-  const draggedRef = useRef<number[]>([])
   const [near, setNear] = useState<Set<number>>(new Set())
-  const [drop, setDrop] = useState<number | null>(null)
 
   useEffect(() => {
     const grid = gridRef.current
@@ -93,22 +91,6 @@ export function OrganizePages(props: OrganizePagesProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  function edgeIndex(event: DragEvent<HTMLElement>, index: number) {
-    const bounds = event.currentTarget.getBoundingClientRect()
-    return event.clientX < bounds.left + bounds.width / 2 ? index : index + 1
-  }
-
-  function dropAt(event: DragEvent<HTMLElement>, insertIndex: number) {
-    event.preventDefault()
-    event.stopPropagation()
-    setDrop(null)
-    const dragged = draggedRef.current
-    draggedRef.current = []
-    if (Array.from(event.dataTransfer.types).includes(PAGE_DRAG_TYPE)) {
-      if (dragged.length) props.onReorder(dragged, insertIndex)
-    } else if (event.dataTransfer.files.length) props.onImportFiles(Array.from(event.dataTransfer.files).filter(isImportableTransferFile), insertIndex)
-  }
-
   const count = selected.size
   const action = (label: string, Icon: typeof RotateCw, run: () => void, disabled = !count) => (
     <button type="button" className="ui-button ghost sm" disabled={disabled} onClick={run}><Icon strokeWidth={1.8} aria-hidden="true" /><span>{label}</span></button>
@@ -130,7 +112,7 @@ export function OrganizePages(props: OrganizePagesProps) {
         <Separator />
         {action('Extract', FileOutput, props.onExtract)}
         {action('Split', Split, props.onSplit, pdf.numPages < 2)}
-        <span className="tool-hint">Drag pages to move them</span>
+        <span className="tool-hint" title="Drag pages to move them, or out of the window to save them as a PDF. Drop files here to add them.">Drag pages in or out</span>
         <button type="button" className="ui-button sm" onClick={props.onClose}>Done</button>
       </div>
       <div
@@ -139,8 +121,6 @@ export function OrganizePages(props: OrganizePagesProps) {
         role="listbox"
         aria-label="Pages"
         aria-multiselectable="true"
-        onDragOver={(event) => event.preventDefault()}
-        onDrop={(event) => dropAt(event, pdf.numPages)}
       >
         {Array.from({ length: pdf.numPages }, (_, index) => (
           <div
@@ -151,8 +131,7 @@ export function OrganizePages(props: OrganizePagesProps) {
             aria-label={`Page ${index + 1}`}
             tabIndex={index === current ? 0 : -1}
             className={cx('organize-card', selected.has(index) && 'is-selected')}
-            data-drop={drop === index ? 'before' : drop === index + 1 && index === pdf.numPages - 1 ? 'after' : undefined}
-            draggable
+            onPointerDown={(event) => props.onPagePress(index, event)}
             onClick={(event: MouseEvent) => props.onSelect(index, event)}
             onDoubleClick={() => props.onOpenPage(index)}
             onKeyDown={(event) => {
@@ -168,21 +147,6 @@ export function OrganizePages(props: OrganizePagesProps) {
               if (event.key === 'Enter') { event.preventDefault(); props.onOpenPage(index) }
               if (event.key === 'Delete' && count && count < pdf.numPages) { event.preventDefault(); event.stopPropagation(); props.onDelete() }
             }}
-            onDragStart={(event) => {
-              const indices = pageIndicesForTransfer(selected, index)
-              draggedRef.current = indices
-              event.dataTransfer.effectAllowed = 'move'
-              event.dataTransfer.setData(PAGE_DRAG_TYPE, indices.join(','))
-            }}
-            onDragEnd={() => { draggedRef.current = []; setDrop(null) }}
-            onDragOver={(event) => {
-              event.preventDefault()
-              event.stopPropagation()
-              event.dataTransfer.dropEffect = Array.from(event.dataTransfer.types).includes('Files') ? 'copy' : 'move'
-              const next = edgeIndex(event, index)
-              setDrop((previous) => previous === next ? previous : next)
-            }}
-            onDrop={(event) => dropAt(event, edgeIndex(event, index))}
           >
             <span className="organize-paper"><PagePicture pdf={pdf} index={index} rotation={rotations[index] || 0} visible={near.has(index)} /></span>
             <span className="organize-number">{index + 1}</span>

@@ -33,13 +33,13 @@ export function Welcome({ recentFiles, isDragging, onOpen, onOpenRecent, onRemov
         <p>Read, edit, comment, sign, redact and organize pages. Files stay on this device.</p>
         <div className={`drop-card ${isDragging ? 'is-dragging' : ''}`}>
           <div className="drop-icon"><FolderOpen size={24} strokeWidth={1.6} /></div>
-          <strong>{isDragging ? 'Drop to open this file' : 'Open a document'}</strong>
-          <span>Drop a file here, or choose one from your device.</span>
+          <strong>{isDragging ? 'Drop to open' : 'Open a document'}</strong>
+          <span>Drop a file here, or several to combine them into one PDF.</span>
           <Button icon={FolderOpen} variant="primary" onClick={onOpen}>Choose file</Button>
           <div className="file-types">
             <span><FileType2 size={14} /> PDF</span>
-            <span><FileImage size={14} /> JPG / PNG</span>
-            <span><FileText size={14} /> Word / TXT</span>
+            <span><FileImage size={14} /> Pictures</span>
+            <span><FileText size={14} /> Word, Excel, text and more</span>
           </div>
         </div>
       </section>

@@ -1,14 +1,17 @@
 import { useEffect, useState } from 'react'
-import { Minus, Square, Copy, X } from 'lucide-react'
+import type { PointerEvent } from 'react'
+import { FileText, Minus, Square, Copy, X } from 'lucide-react'
 import { IconButton } from './ui'
 
 interface TitleBarProps {
   fileName?: string
   dirty?: boolean
+  /** The press on the name that may become a drag of the whole document. */
+  onDocumentPress?: (event: PointerEvent<HTMLElement>) => void
   onClose: () => void
 }
 
-export function TitleBar({ fileName, dirty, onClose }: TitleBarProps) {
+export function TitleBar({ fileName, dirty, onDocumentPress, onClose }: TitleBarProps) {
   const [maximized, setMaximized] = useState(false)
 
   useEffect(() => window.simple.onMaximized(setMaximized), [])
@@ -20,7 +23,11 @@ export function TitleBar({ fileName, dirty, onClose }: TitleBarProps) {
         {fileName && (
           <>
             <span className="title-divider">/</span>
-            <span className="document-title" title={fileName}>{fileName}</span>
+            {onDocumentPress ? (
+              <span className="document-title is-draggable" title={`${fileName}\nDrag out of the window to save a copy`} onPointerDown={onDocumentPress}>
+                <FileText size={13} strokeWidth={1.8} aria-hidden="true" /><span>{fileName}</span>
+              </span>
+            ) : <span className="document-title" title={fileName}>{fileName}</span>}
             {dirty && <span className="dirty-dot" aria-label="Unsaved changes" title="Unsaved changes" />}
           </>
         )}

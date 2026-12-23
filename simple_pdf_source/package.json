@@ -16,7 +16,7 @@
     "test:edit:ui": "npm run build:web && node scripts/run-edit-productivity-regression.mjs",
     "test:print:ui": "npm run build:web && node scripts/run-print-dialog-smoke.mjs",
     "test:export:ui": "npm run build:web && node scripts/run-export-dialog-smoke.mjs",
-    "test:page-transfer:ui": "npm run build:web && node scripts/run-page-transfer-regression.mjs",
+    "test:page-transfer:ui": "npm run build:web && xvfb-run -a -s \"-screen 0 1800x900x24\" node scripts/page-drag-smoke.cjs",
     "test:page-stability:ui": "npm run build:web && node scripts/run-page-operation-stability.mjs",
     "test:ocr": "node --test tests/ocr-*.test.cjs && node scripts/test-ocr-accuracy.mjs",
     "test:ocr:engine": "npm run build:web && node scripts/smoke-ocr-engine.mjs",

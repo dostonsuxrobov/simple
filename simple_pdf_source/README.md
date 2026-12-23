@@ -27,7 +27,9 @@ A local-first PDF reader and editor. It is the PDF module of the Simple desktop 
 ### Organize
 
 - A page grid and the thumbnails: reorder by dragging one or several pages, turn, duplicate, delete, insert blank pages or files at a chosen place.
-- Extract the selected pages, or split into files by page count, page ranges or top-level bookmarks. Dragging a page's grip out of the window exports it as a PDF.
+- Extract the selected pages, or split into files by page count, page ranges or top-level bookmarks. 
+- Drag pages from anywhere: a thumbnail, a card in Organize, or the page itself. Inside the window they move; dropped outside (a folder, a mail, another window) they are saved as a PDF. Over text, hold still for a moment first, because a plain drag selects the text. The document's name in the title bar drags out the whole document.
+- Drop files anywhere in the window to add them as pages. Other formats are converted to PDF, folders give their files, and a message names what became part of the document, with Undo. A single picture dropped in the middle of a page is placed on that page. On the home screen, several files dropped together become one new document.
 - Page changes keep form fields, comments with their replies, links and bookmarks. Fields that would clash with a name in the open document are renamed, and the app says so.
 - Bookmarks can be added, renamed (`F2`), nested, dragged or moved with `Alt`+arrow keys, and deleted.
 

@@ -50,6 +50,9 @@ function ComparePage({ pdf, index, width, words, kind, active, root }: { pdf: PD
       canvas.height = Math.floor(viewport.height)
       const context = canvas.getContext('2d', { alpha: false })
       if (!context) return
+      // An opaque canvas is black until the page is drawn.
+      context.fillStyle = '#fff'
+      context.fillRect(0, 0, canvas.width, canvas.height)
       const render = page.render({ canvasContext: context, viewport })
       task = render
       await render.promise

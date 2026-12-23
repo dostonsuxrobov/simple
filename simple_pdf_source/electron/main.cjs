@@ -520,7 +520,7 @@ function withoutNamePrefix(error, name) {
  * @param {{name: string, sourcePath?: string, read: () => Promise<Buffer>}[]} sources
  * Bookmarks of the sources are returned, not written: the window keeps the
  * list and its undo history, and writes it when the document is saved.
- * @returns {Promise<{data: Uint8Array, added: number, skipped: {name: string, code: string|null, reason: string}[], warnings: string[], bookmarks: object[]}>}
+ * @returns {Promise<{data: Uint8Array, added: number, files: {name: string, pages: number, converted: boolean}[], skipped: {name: string, code: string|null, reason: string}[], warnings: string[], bookmarks: object[]}>}
  */
 async function insertSources(baseData, insertIndex, sources) {
   const baseDoc = await loadPdf(baseData)
@@ -530,6 +530,7 @@ async function insertSources(baseData, insertIndex, sources) {
   const skipped = []
   const warnings = []
   const bookmarks = []
+  const files = []
   let firstError = null
   for (const source of sources) {
     try {
@@ -540,6 +541,7 @@ async function insertSources(baseData, insertIndex, sources) {
       const { pages, renamedFields } = copyPagesRemapped(baseDoc, sourceDoc, sourceDoc.getPageIndices(), { catalog: true })
       const firstPage = targetIndex
       for (const page of pages) baseDoc.insertPage(targetIndex++, page)
+      files.push({ name: source.name, pages: pages.length, converted: converted.converted })
       const outline = outlineEntries(sourceDoc, getPdfLib())
       if (outline.length) {
         bookmarks.push({ title: safeBaseName(source.name), depth: 0, pageIndex: firstPage })
@@ -561,6 +563,7 @@ async function insertSources(baseData, insertIndex, sources) {
   return {
     data: await baseDoc.save({ useObjectStreams: true }),
     added: baseDoc.getPageCount() - originalCount,
+    files,
     skipped,
     warnings,
     bookmarks,
@@ -575,11 +578,58 @@ function insertDocuments(baseData, insertIndex, paths) {
   })))
 }
 
-function insertDocumentPayloads(baseData, insertIndex, inputs) {
-  return insertSources(baseData, insertIndex, (Array.isArray(inputs) ? inputs : []).map((input) => ({
-    name: String(input?.name || 'document.pdf'),
-    read: async () => toBytes(input?.data ?? []),
-  })))
+/** Files taken from one dropped folder at most. */
+const MAX_FOLDER_FILES = 500
+
+/** The files of a dropped folder and its subfolders in name order ("page 2" before "page 10"). */
+async function folderFiles(directory, found = [], depth = 0) {
+  const entries = (await fs.readdir(directory, { withFileTypes: true }))
+    .filter((entry) => !entry.name.startsWith('.'))
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }))
+  for (const entry of entries) {
+    if (found.length >= MAX_FOLDER_FILES) break
+    const target = path.join(directory, entry.name)
+    if (entry.isFile()) found.push(target)
+    else if (entry.isDirectory() && depth < 8) await folderFiles(target, found, depth + 1)
+  }
+  return found
+}
+
+/**
+ * Dropped files: those on disk come as their path and are read here, which also lets a web page find its
+ * pictures; the others (dragged out of a browser or an archive) as their bytes. Folders give their files.
+ */
+async function droppedSources(inputs) {
+  const sources = []
+  for (const input of Array.isArray(inputs) ? inputs : []) {
+    const name = String(input?.name || 'document.pdf')
+    const filePath = typeof input?.path === 'string' && path.isAbsolute(input.path) ? input.path : ''
+    if (!filePath) {
+      sources.push({ name, read: async () => toBytes(input?.data ?? []) })
+      continue
+    }
+    const isFolder = await fs.stat(filePath).then((stat) => stat.isDirectory(), () => false)
+    const paths = isFolder ? await folderFiles(filePath) : [filePath]
+    if (isFolder && !paths.length) sources.push({ name, read: async () => { throw codedError('EMPTY_FOLDER', 'This folder has no files.') } })
+    for (const one of paths) sources.push({ name: path.basename(one), sourcePath: one, read: () => fs.readFile(one) })
+  }
+  return sources
+}
+
+async function insertDocumentPayloads(baseData, insertIndex, inputs) {
+  return insertSources(baseData, insertIndex, await droppedSources(inputs))
+}
+
+/** Several files as one new document. */
+async function combineDropped(inputs) {
+  const { PDFDocument } = getPdfLib()
+  const empty = await PDFDocument.create()
+  empty.addPage()
+  const inserted = await insertSources(await empty.save(), 0, await droppedSources(inputs))
+  const combined = await loadPdf(inserted.data)
+  combined.removePage(combined.getPageCount() - 1)
+  if (inserted.bookmarks.length) replacePdfOutlines(combined, inserted.bookmarks, getPdfLib())
+  return { ...inserted, data: await combined.save({ useObjectStreams: true }) }
 }
 
 let cachedPageDragIcon = null
@@ -1758,6 +1808,23 @@ function registerIpc() {
     return { ...inserted, data: serializableBytes(inserted.data) }
   })
 
+  // Files dropped together on the home screen: one new, unsaved document.
+  ipcMain.handle('file:combine-dropped', async (_event, inputs) => {
+    const combined = await combineDropped(inputs)
+    return {
+      data: serializableBytes(combined.data),
+      name: 'Combined.pdf',
+      path: null,
+      sourcePath: null,
+      converted: true,
+      signatureDetected: false,
+      encrypted: false,
+      files: combined.files,
+      skipped: combined.skipped,
+      warnings: combined.warnings,
+    }
+  })
+
   // Any picture format becomes PNG or JPEG here (WebP, GIF, BMP, AVIF, ICO and
   // SVG through Chromium, TIFF's first page directly), so the editor and the
   // flattener only ever see those two.
@@ -1860,13 +1927,20 @@ function registerIpc() {
     return { name: path.basename(result.filePaths[0]), data: serializableBytes(readableCopy ? await readableCopy(bytes) : bytes) }
   })
 
-  ipcMain.handle('pdf:start-page-drag', async (event, data, indices, suggestedName) => {
-    const dragDirectory = dragTemp.next()
+  // Dragging pages out takes two steps: the file is made while the pointer is still on its way out of the
+  // window, and the system's drag starts the moment it leaves. `indices` null: the whole document as it is.
+  ipcMain.handle('pdf:prepare-page-drag', async (_event, data, indices, suggestedName) => {
     const fileName = `${safeBaseName(suggestedName || 'Exported page')}.pdf`
-    const targetPath = path.join(dragDirectory, fileName)
-    await atomicWrite(targetPath, await exportedPages(data, indices, fileName))
-    event.sender.startDrag({ file: targetPath, icon: pageDragIcon() })
+    const output = Array.isArray(indices) ? await exportedPages(data, indices, fileName) : toBytes(data)
+    const targetPath = path.join(dragTemp.next(), fileName)
+    await atomicWrite(targetPath, output)
     return targetPath
+  })
+
+  // Answers when the drag is over.
+  ipcMain.handle('pdf:start-page-drag', (event, filePath) => {
+    if (!dragTemp.holds(filePath)) throw new Error('These pages are not ready to be dragged.')
+    event.sender.startDrag({ file: filePath, icon: pageDragIcon() })
   })
 
   ipcMain.handle('print:list-printers', async (event) => {

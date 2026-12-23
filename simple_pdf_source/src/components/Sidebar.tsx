@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { DragEvent as ReactDragEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent } from 'react'
+import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent, PointerEvent as ReactPointerEvent } from 'react'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import {
   Bookmark as BookmarkIcon,
@@ -9,7 +9,6 @@ import {
   ExternalLink,
   File,
   FilePlus2,
-  GripVertical,
   MoreHorizontal,
   PanelLeftClose,
   Pencil,
@@ -24,7 +23,7 @@ import type { ActiveSearchMatch, Bookmark, SearchResult } from '../types'
 import { bookmarkTargetLabel, type BookmarkMove } from '../lib/bookmarks'
 import { emptyCanvas, holdPage } from '../lib/pageMemory'
 import { getPageTextContent } from '../lib/pdf'
-import { isImportableTransferFile, pageIndicesForTransfer } from '../lib/pageTransfer'
+import { pageIndicesForTransfer } from '../lib/pageTransfer'
 import { normalizeSearchValue } from '../lib/search'
 import { createDocumentSearch } from '../lib/documentSearch'
 import { cx, errorMessage } from '../lib/utils'
@@ -34,7 +33,6 @@ type SidebarTab = 'pages' | 'bookmarks' | 'search'
 
 const THUMBNAIL_ROW_HEIGHT = 222
 const THUMBNAIL_OVERSCAN = 2
-const INTERNAL_PAGE_DRAG_TYPE = 'application/x-simple-pdf-page'
 const BOOKMARK_DRAG_TYPE = 'application/x-simple-pdf-bookmark'
 
 // Pages the search index read without any text: scans that may need recognising.
@@ -87,10 +85,7 @@ interface PageThumbnailProps {
   canDelete: boolean
   exportPageCount: number
   onClick: (event: MouseEvent) => void
-  onDragStart: (event: ReactDragEvent<HTMLDivElement>) => void
-  onExportDragStart: (event: ReactDragEvent<HTMLButtonElement>) => void
-  onDragEnd: () => void
-  onDrop: (event: ReactDragEvent<HTMLDivElement>, insertIndex: number) => void
+  onPress: (event: ReactPointerEvent<HTMLDivElement>) => void
   onRotateLeft: () => void
   onRotateRight: () => void
   onDelete: () => void
@@ -103,7 +98,7 @@ function rotateLabel(index: number, selectedCount: number, direction: 'left' | '
 
 function PageThumbnail({
   pdf, index, selected, current, bookmarked, rotation, canDelete, exportPageCount, onClick,
-  onDragStart, onExportDragStart, onDragEnd, onDrop, onRotateLeft, onRotateRight, onDelete,
+  onPress, onRotateLeft, onRotateRight, onDelete,
 }: PageThumbnailProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const attachCanvas = useCallback((canvas: HTMLCanvasElement | null) => {
@@ -112,7 +107,6 @@ function PageThumbnail({
   }, [])
   const paperRef = useRef<HTMLDivElement>(null)
   const [error, setError] = useState(false)
-  const [dropEdge, setDropEdge] = useState<'before' | 'after' | null>(null)
 
   useEffect(() => {
     let cancelled = false
@@ -123,6 +117,8 @@ function PageThumbnail({
     if (canvasRef.current) {
       canvasRef.current.width = 1
       canvasRef.current.height = 1
+      // An empty opaque canvas would show as a black page.
+      canvasRef.current.style.visibility = 'hidden'
     }
     async function render() {
       try {
@@ -144,6 +140,10 @@ function PageThumbnail({
         }
         const context = canvas.getContext('2d', { alpha: false })
         if (!context) return
+        // An opaque canvas is black until the page is drawn.
+        context.fillStyle = '#fff'
+        context.fillRect(0, 0, canvas.width, canvas.height)
+        canvas.style.visibility = ''
         release = holdPage(pdf, index)
         renderTask = page.render({
           canvasContext: context,
@@ -172,29 +172,10 @@ function PageThumbnail({
       role="option"
       aria-selected={selected}
       tabIndex={current ? 0 : -1}
-      draggable
-      onDragStart={onDragStart}
-      onDragEnd={() => { setDropEdge(null); onDragEnd() }}
-      onDragOver={(event) => {
-        event.preventDefault()
-        const externalFiles = Array.from(event.dataTransfer.types).includes('Files')
-        event.dataTransfer.dropEffect = externalFiles ? 'copy' : 'move'
-        const bounds = event.currentTarget.getBoundingClientRect()
-        setDropEdge(event.clientY < bounds.top + bounds.height / 2 ? 'before' : 'after')
-      }}
-      onDragLeave={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropEdge(null)
-      }}
-      onDrop={(event) => {
-        event.preventDefault()
-        event.stopPropagation()
-        const bounds = event.currentTarget.getBoundingClientRect()
-        const insertIndex = event.clientY < bounds.top + bounds.height / 2 ? index : index + 1
-        setDropEdge(null)
-        onDrop(event, insertIndex)
-      }}
+      data-page-index={index}
+      title={exportPageCount > 1 ? `Drag to move ${exportPageCount} pages, or out of the window to save them as a PDF` : 'Drag to move, or out of the window to save as a PDF'}
+      onPointerDown={(event) => { if (!(event.target as Element).closest('button')) onPress(event) }}
       onClick={onClick}
-      data-drop-edge={dropEdge || undefined}
     >
       <div className="thumbnail-paper" ref={paperRef}>
         {error ? <span className="thumbnail-error">Preview unavailable</span> : <canvas ref={attachCanvas} />}
@@ -228,19 +209,6 @@ function PageThumbnail({
         )}
       </div>
       <div className="thumbnail-meta">
-        <button
-          type="button"
-          className="thumbnail-export-handle"
-          draggable
-          title={exportPageCount > 1 ? `Drag to export ${exportPageCount} selected pages as one PDF file` : `Drag to export page ${index + 1} as a PDF file`}
-          aria-label={exportPageCount > 1 ? `Drag to export ${exportPageCount} selected pages as one PDF file` : `Drag to export page ${index + 1} as a PDF file`}
-          onPointerDown={(event) => event.stopPropagation()}
-          onClick={(event) => event.stopPropagation()}
-          onDragStart={(event) => {
-            event.stopPropagation()
-            onExportDragStart(event)
-          }}
-        ><GripVertical size={13} /></button>
         <span>{index + 1}</span>
         {current && <small>Current</small>}
       </div>
@@ -259,7 +227,6 @@ interface SidebarProps {
   onClose: () => void
   onPage: (index: number) => void
   onSelectPage: (index: number, event: MouseEvent) => void
-  onReorder: (indices: number[], insertIndex: number) => void
   onInsertBlank: () => void
   onAddPages: () => void
   onDuplicatePages: () => void
@@ -267,8 +234,7 @@ interface SidebarProps {
   onRotateLeft: (indices: number[]) => void
   onRotateRight: (indices: number[]) => void
   onDeletePages: () => void
-  onPageDragStart?: (index: number, event: ReactDragEvent<HTMLButtonElement>) => void
-  onImportPagesAt?: (files: File[], insertIndex: number) => void
+  onPagePress: (index: number, event: ReactPointerEvent<HTMLElement>) => void
   onExportPages: () => void
   /** False when the outline could not be read (or the PDF is read-only): no rename or delete. */
   bookmarksEditable: boolean
@@ -286,8 +252,8 @@ interface SidebarProps {
 
 export function Sidebar({
   pdf, pageIndex, selectedPages, pageRotations, bookmarks, searchRequestId, onClose, onPage, onSelectPage,
-  onReorder, onInsertBlank, onAddPages, onDuplicatePages, onRotateLeft, onRotateRight,
-  onDeletePages, onPageDragStart, onImportPagesAt, onExportPages,
+  onInsertBlank, onAddPages, onDuplicatePages, onRotateLeft, onRotateRight,
+  onDeletePages, onPagePress, onExportPages,
   bookmarksEditable, onOpenBookmark, onDeleteBookmark, onRenameBookmark, onAddBookmark, onMoveBookmark, onDropBookmark, onActiveSearchMatch, onRecognizeText,
 }: SidebarProps) {
   const [tab, setTab] = useState<SidebarTab>('pages')
@@ -297,9 +263,6 @@ export function Sidebar({
   const renamingBookmarkRef = useRef<string | null>(null)
   const draggedBookmarkRef = useRef<string | null>(null)
   const [bookmarkDrop, setBookmarkDrop] = useState<{ id: string; where: 'before' | 'after' | 'inside' } | null>(null)
-  const [draggedPage, setDraggedPage] = useState<number | null>(null)
-  const draggedIndicesRef = useRef<number[]>([])
-  const autoScrollRef = useRef({ velocity: 0, lastOver: 0, frame: 0 })
   const [query, setQuery] = useState('')
   const [searching, setSearching] = useState(false)
   const [searchError, setSearchError] = useState('')
@@ -317,55 +280,11 @@ export function Sidebar({
     start: 0,
     end: Math.min(pdf.numPages, 8),
   }))
-  // The row being dragged must stay mounted while the list auto-scrolls away from it.
-  const visibleThumbnailRows = useMemo(() => {
-    const rows = Array.from({ length: Math.max(0, thumbnailWindow.end - thumbnailWindow.start) }, (_, offset) => thumbnailWindow.start + offset)
-    if (draggedPage !== null && draggedPage < pdf.numPages && !rows.includes(draggedPage)) rows.push(draggedPage)
-    return rows
-  }, [thumbnailWindow, draggedPage, pdf.numPages])
+  const visibleThumbnailRows = useMemo(() => (
+    Array.from({ length: Math.max(0, thumbnailWindow.end - thumbnailWindow.start) }, (_, offset) => thumbnailWindow.start + offset)
+  ), [thumbnailWindow])
   const searchOccurrences = useMemo(() => flattenSearchResults(results), [results])
   const activeResultIndex = searchOccurrences[activeMatchIndex]?.resultIndex ?? -1
-
-  const stopAutoScroll = useCallback(() => {
-    const state = autoScrollRef.current
-    state.velocity = 0
-    if (state.frame) { cancelAnimationFrame(state.frame); state.frame = 0 }
-  }, [])
-
-  const autoScrollWhileDragging = useCallback((event: ReactDragEvent<HTMLElement>) => {
-    const element = currentRef.current
-    if (!element) return
-    const state = autoScrollRef.current
-    const bounds = element.getBoundingClientRect()
-    const zone = Math.min(90, bounds.height / 3)
-    const fromTop = event.clientY - bounds.top
-    const fromBottom = bounds.bottom - event.clientY
-    // Speed ramps up the closer the pointer gets to the edge.
-    state.velocity = fromTop < zone ? -Math.ceil((1 - Math.max(0, fromTop) / zone) * 28)
-      : fromBottom < zone ? Math.ceil((1 - Math.max(0, fromBottom) / zone) * 28) : 0
-    state.lastOver = performance.now()
-    if (state.velocity && !state.frame) {
-      const tick = () => {
-        state.frame = 0
-        if (!state.velocity || performance.now() - state.lastOver > 250) { state.velocity = 0; return }
-        element.scrollTop += state.velocity
-        state.frame = requestAnimationFrame(tick)
-      }
-      state.frame = requestAnimationFrame(tick)
-    }
-  }, [])
-
-  useEffect(() => stopAutoScroll, [stopAutoScroll])
-
-  const dropOnPages = useCallback((event: ReactDragEvent<HTMLElement>, insertIndex: number) => {
-    stopAutoScroll()
-    const internal = Array.from(event.dataTransfer.types).includes(INTERNAL_PAGE_DRAG_TYPE)
-    const dragged = draggedIndicesRef.current
-    draggedIndicesRef.current = []
-    setDraggedPage(null)
-    if (internal && dragged.length) onReorder(dragged, insertIndex)
-    else if (event.dataTransfer.files.length) onImportPagesAt?.(Array.from(event.dataTransfer.files).filter(isImportableTransferFile), insertIndex)
-  }, [onImportPagesAt, onReorder, stopAutoScroll])
 
   const updateThumbnailWindow = useCallback((element: HTMLDivElement) => {
     const visibleStart = Math.floor(element.scrollTop / THUMBNAIL_ROW_HEIGHT)
@@ -604,13 +523,6 @@ export function Sidebar({
             aria-label="PDF pages"
             aria-multiselectable="true"
             onScroll={(event) => updateThumbnailWindow(event.currentTarget)}
-            onDragOver={(event) => {
-              event.preventDefault()
-              event.dataTransfer.dropEffect = Array.from(event.dataTransfer.types).includes('Files') ? 'copy' : 'move'
-              autoScrollWhileDragging(event)
-            }}
-            onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) stopAutoScroll() }}
-            onDrop={(event) => { event.preventDefault(); dropOnPages(event, pdf.numPages) }}
           >
             <div className="thumbnail-virtual-spacer" style={{ height: pdf.numPages * THUMBNAIL_ROW_HEIGHT }}>
               {visibleThumbnailRows.map((index) => (
@@ -630,20 +542,7 @@ export function Sidebar({
                     onRotateLeft={() => onRotateLeft(pageIndicesForTransfer(selectedPages, index))}
                     onRotateRight={() => onRotateRight(pageIndicesForTransfer(selectedPages, index))}
                     onDelete={onDeletePages}
-                    onDragStart={(event) => {
-                      const indices = pageIndicesForTransfer(selectedPages, index)
-                      draggedIndicesRef.current = indices
-                      event.dataTransfer.effectAllowed = 'move'
-                      event.dataTransfer.setData(INTERNAL_PAGE_DRAG_TYPE, indices.join(','))
-                      // Re-rendering inside dragstart can make Chromium cancel the drag.
-                      window.setTimeout(() => setDraggedPage(index), 0)
-                    }}
-                    onExportDragStart={(event) => {
-                      event.dataTransfer.effectAllowed = 'copy'
-                      onPageDragStart?.(index, event)
-                    }}
-                    onDragEnd={() => { stopAutoScroll(); draggedIndicesRef.current = []; setDraggedPage(null) }}
-                    onDrop={dropOnPages}
+                    onPress={(event) => onPagePress(index, event)}
                   />
                 </div>
               ))}
