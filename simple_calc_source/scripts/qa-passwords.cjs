@@ -372,6 +372,61 @@ test('a format without passwords is written only after the user agreed, and ever
   assert.ok((await decryptWorkbook(xlsx.bytes, 'pw')).bytes.length)
 })
 
+test('a password to modify is needed to save over the file, not for a copy', async () => {
+  const reserved = async (attributes) => {
+    const zip = await JSZip.loadAsync(await richPackage())
+    zip.file('xl/workbook.xml', (await zip.file('xl/workbook.xml').async('string')).replace('<workbookPr', () => `<fileSharing userName="Ann" ${attributes}/><workbookPr`))
+    return zip.generateAsync({ type: 'nodebuffer' })
+  }
+  const verify = (protection, password) => call('protection:verify', { protection, password })
+  const modern = await call('protection:hash', 'change me')
+  const bytes = await reserved(Object.entries(modern).map(([name, value]) => `${name}="${value}"`).join(' '))
+  const target = write('Reserved.xlsx', bytes)
+  let opened = await call('workbook:open-path', target)
+  opened.workbook.sheets[0].cells.B2 = { value: 11 }
+  const asked = { modifyPasswordRequired: true, name: 'Reserved.xlsx' }
+  assert.deepEqual(await call('workbook:save', saveRequest(opened)), asked)
+  assert.deepEqual(await call('workbook:save', saveRequest(opened, { modifyPassword: 'wrong' })), asked)
+  assert.ok(read(target).equals(bytes), 'nothing is written')
+  // Also when the same file is chosen in the dialog; the dialog is not shown again.
+  nextSavePath = target
+  assert.deepEqual(await call('workbook:save', saveRequest(opened, { saveAs: true })), asked)
+  nextSavePath = null
+  assert.equal((await call('workbook:save', saveRequest(opened, { saveAs: true, modifyPassword: 'change me' }))).path, target)
+  opened.workbook.sheets[0].cells.B2 = { value: 12 }
+  assert.equal((await call('workbook:save', saveRequest(opened))).path, target, 'asked once while it is open')
+  const again = await call('workbook:open-path', target)
+  assert.equal(again.workbook.sheets[0].cells.B2.value, 12)
+  assert.equal(await verify(again.workbook.metadata.fileSharing, 'change me'), true, 'the setting stays in the file')
+  assert.deepEqual(await call('workbook:save', saveRequest(again)), asked, 'and is asked for after opening it again')
+  // The export dialog does not go around it.
+  nextSavePath = target
+  await assert.rejects(call('workbook:export', { ...saveRequest(again, { format: 'xlsx' }), displayValues: {}, selection: { top: 0, bottom: 0, left: 0, right: 0 }, options: {}, name: 'Reserved.xlsx' }), /password to modify/)
+  // A copy needs no password and keeps the setting.
+  nextSavePath = path.join(files, 'Reserved copy.xlsx')
+  assert.equal((await call('workbook:save', saveRequest(again, { saveAs: true }))).path, nextSavePath)
+  assert.equal(await verify((await call('workbook:open-path', nextSavePath)).workbook.metadata.fileSharing, 'change me'), true)
+
+  // Together with a password to open; older hash; removed after the page checked the password.
+  const both = write('Both.xlsx', encryptWorkbook(await reserved('reservationPassword="DAA7"'), 'open me'))
+  opened = await unlock('workbook:open-path', both, 'open me')
+  assert.equal((await call('workbook:save', saveRequest(opened))).modifyPasswordRequired, true)
+  const saved = await call('workbook:save', saveRequest(opened, { modifyPassword: 'secret' }))
+  assert.deepEqual([saved.path, saved.passwordProtected], [both, true])
+  opened = await unlock('workbook:open-path', both, 'open me')
+  assert.equal(await verify(opened.workbook.metadata.fileSharing, 'secret'), true)
+  delete opened.workbook.metadata.fileSharing
+  assert.equal((await call('workbook:save', saveRequest(opened))).path, both)
+  assert.equal((await unlock('workbook:open-path', both, 'open me')).workbook.metadata.fileSharing, undefined)
+
+  // A hash nobody here can compare: a message, no change; a copy is still possible.
+  const odd = write('Odd.xlsx', await reserved('algorithmName="WHIRLPOOL" hashValue="AAAA" saltValue="AAAA" spinCount="1"'))
+  opened = await call('workbook:open-path', odd)
+  await assert.rejects(call('workbook:save', saveRequest(opened, { modifyPassword: 'any' })), /"WHIRLPOOL", which is not supported/)
+  nextSavePath = path.join(files, 'Odd copy.xlsx')
+  assert.equal((await call('workbook:save', saveRequest(opened, { saveAs: true }))).path, nextSavePath)
+})
+
 test('a file that would not open with the password never replaces the original', async () => {
   const target = write('Safe.xlsx', encryptWorkbook(await richPackage(), 'pw'))
   const before = read(target)
@@ -446,7 +501,7 @@ test('setting a password drops the readable recovery copy made before', async ()
 })
 
 test('nothing readable is left on the disk', () => {
-  const known = new Set(['Rich plain.xlsx', 'Change.xlsm', 'Plain.xls', 'Budget.csv', 'Unchanged copy.ods', 'Export.csv', 'Export.ods', 'Later.xlsx'])
+  const known = new Set(['Rich plain.xlsx', 'Change.xlsm', 'Plain.xls', 'Budget.csv', 'Unchanged copy.ods', 'Export.csv', 'Export.ods', 'Later.xlsx', 'Reserved.xlsx', 'Reserved copy.xlsx', 'Odd.xlsx', 'Odd copy.xlsx'])
   for (const file of filesBelow(sandbox)) {
     if (known.has(path.basename(file))) continue
     const bytes = read(file)

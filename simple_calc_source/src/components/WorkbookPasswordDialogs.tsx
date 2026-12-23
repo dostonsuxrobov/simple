@@ -10,6 +10,13 @@ export interface PasswordRequest {
   attempt: (password: string) => Promise<boolean>
   resolve: (opened: boolean) => void
   reject: (error: unknown) => void
+  /** Without these, the dialog is about opening the file. */
+  title?: string
+  message?: string
+  confirmLabel?: string
+  busyLabel?: string
+  /** Another way to go on, without the password. */
+  alternative?: { label: string; choose: () => void }
 }
 
 /** Asks for the password of a file until it opens or the user cancels. */
@@ -34,8 +41,8 @@ export function WorkbookPasswordDialog({ request, onClose }: { request: Password
   const cancel = () => { onClose(); request.resolve(false) }
   return (
     <DataToolsDialog
-      title="Password needed"
-      subtitle={`“${request.name}” is password-protected.`}
+      title={request.title || 'Password needed'}
+      subtitle={request.message || `“${request.name}” is password-protected.`}
       icon={<KeyRound size={16} />}
       width={380}
       className="workbook-password-dialog"
@@ -44,9 +51,9 @@ export function WorkbookPasswordDialog({ request, onClose }: { request: Password
       onConfirm={() => { void submit() }}
       footer={(
         <>
-          <span className="dt-footer-start" />
+          <span className="dt-footer-start">{request.alternative && <button type="button" className="dt-button" disabled={busy} onClick={() => { request.alternative?.choose(); cancel() }}>{request.alternative.label}</button>}</span>
           <button type="button" className="dt-button" disabled={busy} onClick={cancel}>Cancel</button>
-          <button type="button" className="dt-button is-primary" disabled={busy || !password} onClick={() => { void submit() }}>{busy ? 'Opening…' : 'Open'}</button>
+          <button type="button" className="dt-button is-primary" disabled={busy || !password} onClick={() => { void submit() }}>{busy ? request.busyLabel || 'Opening…' : request.confirmLabel || 'Open'}</button>
         </>
       )}
     >

@@ -526,6 +526,8 @@ export interface SaveResult {
   unprotected?: boolean
   /** Nothing is written yet: save again with `acceptUnprotected` once the user agrees. */
   unprotectedCopy?: boolean
+  /** Nothing is written yet: the file can be replaced only with `modifyPassword`. */
+  modifyPasswordRequired?: boolean
 }
 
 export type SpreadsheetExportFormat = 'xlsx' | 'xls' | 'ods' | 'csv' | 'tsv' | 'pdf' | 'html'
@@ -616,6 +618,8 @@ export interface SimpleCalcAPI {
     /** Protects the file with this password from now on; '' removes the password. */
     password?: string
     acceptUnprotected?: boolean
+    /** The password to modify of the file that is replaced. */
+    modifyPassword?: string
   }) => Promise<SaveResult | null>
   exportWorkbook: (input: {
     documentId: string
@@ -657,7 +661,7 @@ export interface SimpleCalcAPI {
   showItem: (filePath: string) => Promise<void>
   openExternal: (target: string) => Promise<void>
   getVersion: () => Promise<string>
-  /** Excel sheet-protection password hashing (main process). */
+  /** Passwords of protected sheets and workbooks. `verify` fails when the kind of hash is unknown. */
   protection?: {
     hash: (password: string) => Promise<{ algorithmName: string; hashValue: string; saltValue: string; spinCount: number }>
     verify: (protection: Record<string, unknown>, password: string) => Promise<boolean>

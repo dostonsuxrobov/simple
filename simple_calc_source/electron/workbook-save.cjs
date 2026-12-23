@@ -3,6 +3,7 @@
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const crypto = require('node:crypto')
+const { passwordHashOf } = require('./protection.cjs')
 const { DEFAULT_PASSWORD } = require('./workbook-password.cjs')
 
 const EDITABLE_SAVE_FORMATS = new Set(['xlsx', 'xls', 'ods', 'csv', 'tsv'])
@@ -128,11 +129,16 @@ function formatLabel(format) {
  *   exists            async (path) => boolean
  *   encrypt, decrypt, verifyEncrypted
  *                     password protection (workbook-worker.cjs)
+ *   verifyProtection  async (protection, password) => boolean
  *
  * `record.password` protects the workbook and `record.sourcePassword` opens the file it came
  * from or was last saved to. `input.password` sets another password with this save ('' removes
  * it). A copy in a format without passwords is not written until the page repeats the request
  * with `acceptUnprotected`; the chosen name is kept in `record.pendingSave` meanwhile.
+ *
+ * A file with a password to modify is not written over until the page sent that password once
+ * (`input.modifyPassword`); until then the answer is { modifyPasswordRequired, name }.
+ * A copy under another name is always possible, as in Excel, and keeps the setting.
  *
  * The merge base (record.mergeBase) is the package the model was imported from. It is used for
  * every XLSX save of the document, never the file written by the previous save: the model's
@@ -152,7 +158,9 @@ async function saveDocument(record, input, deps) {
   const suggestedBase = input.suggestedName || record.originalName || 'Untitled'
   let targetPath = null
   let redirectedFrom = null
-  const pendingSave = input.acceptUnprotected === true ? record.pendingSave : null
+  const modifyPassword = typeof input.modifyPassword === 'string' ? input.modifyPassword : null
+  const agreed = input.acceptUnprotected === true
+  const pendingSave = agreed || modifyPassword !== null ? record.pendingSave : null
   record.pendingSave = null
 
   const canOverwrite = !pendingSave && !input.saveAs && record.path && extensionOf(record.path) === `.${requestedFormat}`
@@ -182,11 +190,22 @@ async function saveDocument(record, input, deps) {
     }
   }
 
+  if (samePath(targetPath, record.path) && !record.modifyUnlocked) {
+    const reservation = input.workbook && input.workbook.metadata && input.workbook.metadata.fileSharing
+    if (passwordHashOf(reservation)) {
+      if (modifyPassword === null || !(await deps.verifyProtection(reservation, modifyPassword))) {
+        record.pendingSave = { targetPath, format: requestedFormat }
+        return { modifyPasswordRequired: true, name: path.basename(targetPath) }
+      }
+      record.modifyUnlocked = true
+    }
+  }
+
   const originalCopy = originalCopyPossible(requestedFormat)
   if (builtIn && !originalCopy && !PASSWORD_FORMATS.has(requestedFormat)) password = null
   const unprotected = Boolean(password) && !PASSWORD_FORMATS.has(requestedFormat) && !(originalCopy && password === sourcePassword)
   const alreadyUnprotected = input.password === undefined && !sourcePassword && samePath(targetPath, record.path)
-  if (unprotected && !pendingSave && !alreadyUnprotected) {
+  if (unprotected && !(agreed && pendingSave) && !alreadyUnprotected) {
     record.pendingSave = { targetPath, format: requestedFormat }
     return { unprotectedCopy: true, path: targetPath, name: path.basename(targetPath), format: requestedFormat }
   }
@@ -240,6 +259,8 @@ async function saveDocument(record, input, deps) {
     // The written file has to open with the password before it takes the place of the old one.
     ...(encrypted ? { validate: (written) => deps.verifyEncrypted(written, password, encrypted.sha256) } : {}),
   })
+  // A copy is this user's own file.
+  record.modifyUnlocked = true
   record.password = password
   record.sourcePassword = unprotected ? null : password
   record.path = resolvedTarget

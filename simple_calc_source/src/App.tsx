@@ -169,7 +169,7 @@ import { CreateTableDialog, TableDesignPanel } from './components/TableTools'
 import { ShiftCellsDialog } from './components/ShiftCellsDialog'
 import { GoalSeekDialog } from './components/GoalSeekDialog'
 import { goalSeek } from './lib/goal-seek'
-import { PROTECTED_MESSAGE, cellLocked, protectionAllows, protectionViolation, sheetProtection } from './lib/protection'
+import { PROTECTED_MESSAGE, STRUCTURE_MESSAGE, cellLocked, protectionAllows, protectionHasPassword, protectionViolation, removeModifyPassword, removeWorkbookProtection, sheetProtection, structureLocked, workbookProtection } from './lib/protection'
 import { ProtectSheetDialog } from './components/ProtectSheetDialog'
 import type { ProtectSheetResult } from './components/ProtectSheetDialog'
 import { ProtectWorkbookDialog, WorkbookPasswordDialog } from './components/WorkbookPasswordDialogs'
@@ -4922,10 +4922,23 @@ export default function App() {
   }, [resetDocumentView, resetEngine, resetHistory, trackRecovery])
 
   /** Asks until `attempt` accepts the password. Resolves to false when the user cancels. */
-  const askPassword = useCallback((name: string, attempt: PasswordRequest['attempt']) => new Promise<boolean>((resolve, reject) => {
+  const askPassword = useCallback((name: string, attempt: PasswordRequest['attempt'], wording: Pick<PasswordRequest, 'title' | 'message' | 'confirmLabel' | 'busyLabel' | 'alternative'> = {}) => new Promise<boolean>((resolve, reject) => {
     setBusy('')
-    setPasswordRequest({ name, attempt, resolve, reject })
+    setPasswordRequest({ name, attempt, resolve, reject, ...wording })
   }), [])
+
+  /** Whether a protection may be removed: its password is asked for when it has one. */
+  const mayUnprotect = useCallback(async (protection: unknown, name: string, title: string, message: string) => {
+    if (!protectionHasPassword(protection)) return true
+    try {
+      const { protection: passwords } = window.simpleCalc
+      if (!passwords) throw new Error('Passwords cannot be checked in this build.')
+      return await askPassword(name, (password) => passwords.verify(protection, password), { title, message, confirmLabel: 'Remove protection', busyLabel: 'Checking…' })
+    } catch (error) {
+      informRef.current(title, errorMessage(error))
+      return false
+    }
+  }, [askPassword])
 
   const restoreRecovery = useCallback(async (entry: RecoveryEntry) => {
     const io = getSimpleIO()
@@ -5135,13 +5148,32 @@ export default function App() {
         sourceUnmodified: !dirtyRef.current,
         ...(password === undefined ? {} : { password }),
       }
-      let result = await whileWriting(window.simpleCalc.saveWorkbook(request))
-      if (result?.unprotectedCopy) {
-        setBusy('')
-        if (!(await confirmRef.current(`“${result.name}” will not have a password: ${result.format.toUpperCase()} files cannot be protected, so anyone can open it. Save it anyway?`))) return
-        setBusy(`Saving ${result.format.toUpperCase()} workbook…`)
-        result = await whileWriting(window.simpleCalc.saveWorkbook({ ...request, acceptUnprotected: true }))
+      let reply = await whileWriting(window.simpleCalc.saveWorkbook(request))
+      while (reply?.modifyPasswordRequired) {
+        const { name } = reply
+        let copy = false
+        const saved = await askPassword(name, async (modifyPassword) => {
+          const next = await whileWriting(window.simpleCalc.saveWorkbook({ ...request, modifyPassword }))
+          if (next?.modifyPasswordRequired) return false
+          reply = next
+          return true
+        }, {
+          title: 'Password to modify',
+          message: `“${name}” is changed only with it.`,
+          confirmLabel: 'Save',
+          busyLabel: 'Saving…',
+          alternative: { label: 'Save a copy…', choose: () => { copy = true } },
+        })
+        if (!saved && !copy) return
+        if (copy) reply = await whileWriting(window.simpleCalc.saveWorkbook({ ...request, saveAs: true }))
       }
+      if (reply?.unprotectedCopy) {
+        setBusy('')
+        if (!(await confirmRef.current(`“${reply.name}” will not have a password: ${reply.format.toUpperCase()} files cannot be protected, so anyone can open it. Save it anyway?`))) return
+        setBusy(`Saving ${reply.format.toUpperCase()} workbook…`)
+        reply = await whileWriting(window.simpleCalc.saveWorkbook({ ...request, acceptUnprotected: true }))
+      }
+      const result = reply
       if (!result) return
       if (documentRef.current?.documentId !== currentDocument.documentId) return
       const savedLatestRevision = workbookRef.current === currentWorkbook
@@ -5182,7 +5214,7 @@ export default function App() {
     } finally {
       setBusy('')
     }
-  }, [calculatedWorkbook, whileWriting])
+  }, [askPassword, calculatedWorkbook, whileWriting])
 
   const openPrintDialog = useCallback(() => {
     if (!flushPendingEditsRef.current()) return
@@ -5504,6 +5536,7 @@ export default function App() {
         suggestedName: currentDocument.name,
         sourceUnmodified: false,
       })
+      if (result?.modifyPasswordRequired) throw new Error('This file has a password to modify. Save the copy under another name.')
       if (result?.unprotectedCopy) throw new Error('This workbook has a password. Save the copy as an Excel workbook (.xlsx) to keep it.')
       return result
     })
@@ -6427,6 +6460,7 @@ export default function App() {
       filters: [],
     }
     const output = computePivot(source, pivot)
+    if (destination === 'new' && structureLocked(book)) return STRUCTURE_MESSAGE
     if (destination !== 'new') {
       const host = book.sheets.find((item) => item.id === hostId)!
       if (pivotOverwriteConflicts(host, pivot, output).length) return 'That location already has data. Choose an empty place for the pivot table.'
@@ -6573,18 +6607,27 @@ export default function App() {
     const sheet = activeSheet
     const protection = sheetProtection(sheet)
     if (!sheet || !protection) return
-    if (protection.hashValue) {
-      const password = await askText({ title: 'Unprotect sheet', label: 'Password' })
-      if (password === null) return
-      const ok = window.simpleCalc.protection ? await window.simpleCalc.protection.verify(protection, password).catch(() => false) : false
-      if (!ok) { setToast("The password you supplied is not correct. Verify that the CAPS LOCK key is off and be sure to use the correct capitalization."); return }
-    }
+    if (!(await mayUnprotect(protection, sheet.name, 'Unprotect sheet', `“${sheet.name}” is protected with a password.`))) return
     mutateWorkbook((next) => {
       const target = next.sheets.find((item) => item.id === sheet.id)
       if (target) target.sheetProtection = null
     })
     setToast(`Unprotected “${sheet.name}”`)
-  }, [activeSheet, askText, mutateWorkbook])
+  }, [activeSheet, mayUnprotect, mutateWorkbook])
+
+  const lockedWorkbook = workbookProtection(workbook)
+  const unprotectWorkbook = useCallback(async () => {
+    if (!lockedWorkbook || !(await mayUnprotect(lockedWorkbook, documentRef.current?.name || '', 'Unprotect workbook', 'The structure has a password.'))) return
+    mutateWorkbook(removeWorkbookProtection)
+    setToast('Sheets can be added, deleted, renamed, moved and hidden again')
+  }, [lockedWorkbook, mayUnprotect, mutateWorkbook])
+
+  const modifyLock = protectionHasPassword(workbook?.metadata?.fileSharing) ? workbook?.metadata?.fileSharing : null
+  const removePasswordToModify = useCallback(async () => {
+    if (!modifyLock || !(await mayUnprotect(modifyLock, documentRef.current?.name || '', 'Password to modify', 'It is removed with the next save.'))) return
+    mutateWorkbook(removeModifyPassword)
+    setToast('The password to modify is removed when you save')
+  }, [modifyLock, mayUnprotect, mutateWorkbook])
 
   const selectionLocked = activeSheet ? cellLocked(activeSheet, addressOf(selection.focus)) : true
   const setSelectionLocked = useCallback((locked: boolean) => {
@@ -7987,6 +8030,7 @@ export default function App() {
   }, [searchMatches, searchOpen, searchQuery, searchOptions])
 
   const addSheet = useCallback(() => {
+    if (structureLocked(workbookRef.current)) { setToast(STRUCTURE_MESSAGE); return }
     mutateWorkbook((next) => {
       let index = next.sheets.length + 1
       while (next.sheets.some((sheet) => sheet.name.toLocaleLowerCase() === `sheet${index}`.toLocaleLowerCase())) index += 1
@@ -8001,6 +8045,7 @@ export default function App() {
     if (!workbook) return
     const sheet = workbook.sheets.find((item) => item.id === sheetId)
     if (!sheet) return
+    if (structureLocked(workbook)) { setToast(STRUCTURE_MESSAGE); return }
     const name = (await askText({ title: 'Rename sheet', label: 'Sheet name', initialValue: sheet.name }))?.trim()
     if (!name || name === sheet.name) return
     // The name that is kept (Excel's 31 characters) is the one that has to be unique and valid.
@@ -8019,6 +8064,7 @@ export default function App() {
   }, [askText, mutateWorkbook, workbook])
 
   const deleteActiveSheet = useCallback(async () => {
+    if (structureLocked(workbook)) { setToast(STRUCTURE_MESSAGE); return }
     if (!workbook || workbook.sheets.length <= 1) { setToast('A workbook needs at least one sheet.'); return }
     if (!(await confirmRef.current(`Delete “${activeSheet?.name}”? This can be undone.`))) return
     // The sheet shown next (the same choice as below) comes back as it was left: its own
@@ -8071,6 +8117,7 @@ export default function App() {
   const duplicateActiveSheet = useCallback(() => {
     const current = workbookRef.current
     if (!current) return
+    if (structureLocked(current)) { setToast(STRUCTURE_MESSAGE); return }
     const sourceId = current.activeSheetId
     let copy: SheetData
     try {
@@ -8144,6 +8191,7 @@ export default function App() {
 
   const hideActiveSheet = useCallback(() => {
     if (!workbook || !activeSheet) return
+    if (structureLocked(workbook)) { setToast(STRUCTURE_MESSAGE); return }
     const visible = workbook.sheets.filter((sheet) => sheet.state === 'visible')
     if (visible.length <= 1) { setToast('At least one sheet must remain visible.'); return }
     mutateWorkbook((next) => {
@@ -9737,6 +9785,8 @@ export default function App() {
         activeProtection
           ? { id: 'tools-unprotect', label: 'Unprotect sheet…', icon: <LockOpen size={13} />, separatorBefore: true, action: () => { void unprotectActiveSheet() } }
           : { id: 'tools-protect', label: 'Protect sheet…', icon: <Lock size={13} />, separatorBefore: true, action: () => setProtectDialogOpen(true) },
+        ...(lockedWorkbook ? [{ id: 'tools-unprotect-workbook', label: 'Unprotect workbook…', icon: <LockOpen size={13} />, action: () => { void unprotectWorkbook() } }] : []),
+        ...(modifyLock ? [{ id: 'tools-modify-password', label: 'Remove password to modify…', icon: <LockOpen size={13} />, action: () => { void removePasswordToModify() } }] : []),
         { id: 'tools-password', label: documentFile.passwordProtected ? 'Workbook password…' : 'Protect with password…', icon: <KeyRound size={13} />, action: () => { if (flushPendingEditsRef.current()) setPasswordDialogOpen(true) } },
         {
           id: 'tools-auditing', label: 'Formula auditing', children: [

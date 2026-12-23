@@ -31,7 +31,41 @@ export const PROTECTION_OPTIONS: Array<{ id: ProtectedAction | 'selectLockedCell
 
 export const PROTECTED_MESSAGE = "The cell or chart you're trying to change is on a protected sheet. To make a change, unprotect the sheet (Tools › Unprotect sheet)."
 
+export const STRUCTURE_MESSAGE = 'The workbook structure is protected. To change it, use Tools › Unprotect workbook.'
+
 type Protection = Record<string, unknown>
+
+const on = (value: unknown) => value === true || value === 1 || value === '1' || value === 'true'
+
+/** Whether a password is needed to remove this protection (of a sheet, the workbook or the file). */
+export function protectionHasPassword(protection: unknown): protection is Protection {
+  if (!protection || typeof protection !== 'object') return false
+  const { hashValue, workbookHashValue, password, workbookPassword, reservationPassword, openDocumentPassword } = protection as Protection
+  const legacy = String(password ?? workbookPassword ?? reservationPassword ?? '')
+  return Boolean(hashValue || workbookHashValue || openDocumentPassword || (legacy && !/^0+$/.test(legacy)))
+}
+
+/** The lock on the sheets of a workbook (which there are, their names and order) or its windows. */
+export function workbookProtection(workbook: WorkbookModel | null | undefined): Protection | null {
+  const protection = workbook?.metadata?.workbookProtection as Protection | undefined
+  return protection && (on(protection.lockStructure) || on(protection.lockWindows)) ? protection : null
+}
+
+export const structureLocked = (workbook: WorkbookModel | null | undefined) => on(workbookProtection(workbook)?.lockStructure)
+
+/** Takes that lock away; the separate lock on tracked changes stays. */
+export function removeWorkbookProtection(workbook: WorkbookModel) {
+  const { workbookProtection: protection, ...metadata } = workbook.metadata || {}
+  const kept = Object.fromEntries(Object.entries((protection || {}) as Protection).filter(([key]) => /revision/i.test(key)))
+  workbook.metadata = { ...metadata, ...(on(kept.lockRevision) ? { workbookProtection: kept } : {}) }
+}
+
+/** Takes the password to modify away; a "read-only recommended" note stays. */
+export function removeModifyPassword(workbook: WorkbookModel) {
+  const { fileSharing: sharing, ...metadata } = workbook.metadata || {}
+  const { readOnlyRecommended, userName } = (sharing || {}) as Protection
+  workbook.metadata = { ...metadata, ...(on(readOnlyRecommended) ? { fileSharing: { readOnlyRecommended, ...(userName ? { userName } : {}) } } : {}) }
+}
 
 export function sheetProtection(sheet: Pick<SheetData, 'sheetProtection'> | null | undefined): Protection | null {
   const protection = sheet?.sheetProtection as Protection | null | undefined
@@ -96,6 +130,10 @@ interface PatchLike { path: Array<string | number> }
  * password itself).
  */
 export function protectionViolation(before: WorkbookModel, after: WorkbookModel, patches: PatchLike[]): string | null {
+  if (structureLocked(before) && patches.some(({ path }) => path[0] === 'sheets' && (path.length < 3 || path[2] === 'name' || path[2] === 'state'))) {
+    const structure = (workbook: WorkbookModel) => JSON.stringify(workbook.sheets.map(({ id, name, state }) => [id, name, state || 'visible']))
+    if (structure(before) !== structure(after)) return STRUCTURE_MESSAGE
+  }
   for (const patch of patches) {
     if (patch.path[0] !== 'sheets' || patch.path.length < 3) continue
     const index = Number(patch.path[1])

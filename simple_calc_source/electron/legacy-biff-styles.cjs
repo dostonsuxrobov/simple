@@ -1,6 +1,7 @@
 'use strict'
 
 const XLSX = require('xlsx')
+const { legacyHash, sheetProtectionFrom, workbookLocks, fileSharingFrom } = require('./protection-import.cjs')
 
 const COMPOUND_FILE_SIGNATURE = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])
 
@@ -34,6 +35,14 @@ const RECORD = Object.freeze({
   HCENTER: 0x0083,
   VCENTER: 0x0084,
   STYLE: 0x0293,
+  PROTECT: 0x0012,
+  PASSWORD: 0x0013,
+  WINDOW_PROTECT: 0x0019,
+  FILE_SHARING: 0x005b,
+  OBJECT_PROTECT: 0x0063,
+  COLUMN_INFO: 0x007d,
+  SCENARIO_PROTECT: 0x00dd,
+  FEATURE_HEADER: 0x0867,
   EOF: 0x000a,
 })
 
@@ -313,14 +322,16 @@ function styleDescriptor(xf, fonts, palette, numberFormats) {
   }
 }
 
-function addCellStyle(cells, row, column, xfIndex, descriptors) {
+function addCellStyle(cells, row, column, xfIndex, descriptors, open) {
   if (!Number.isInteger(row) || !Number.isInteger(column) || row < 0 || row > 65_535 || column < 0 || column > 255) return
+  if (open && open.xfs.has(xfIndex)) open.cells.push(XLSX.utils.encode_cell({ r: row, c: column }))
   const descriptor = descriptors[xfIndex]
   if (!descriptor || (!descriptor.style && !descriptor.numFmt)) return
   cells[XLSX.utils.encode_cell({ r: row, c: column })] = clone(descriptor)
 }
 
-function parseSheetStyles(stream, start, end, descriptors) {
+/** `open`: { xfs, cells }, where the addresses of cells with one of those formats are added. */
+function parseSheetStyles(stream, start, end, descriptors, open) {
   const cells = {}
   for (const record of records(stream, start, end)) {
     const data = record.data
@@ -335,7 +346,7 @@ function parseSheetStyles(stream, start, end, descriptors) {
       case RECORD.LABEL_SST:
       case RECORD.RK:
       case RECORD.RSTRING:
-        if (data.length >= 6) addCellStyle(cells, data.readUInt16LE(0), data.readUInt16LE(2), data.readUInt16LE(4), descriptors)
+        if (data.length >= 6) addCellStyle(cells, data.readUInt16LE(0), data.readUInt16LE(2), data.readUInt16LE(4), descriptors, open)
         break
       case RECORD.MUL_RK: {
         if (data.length < 10) break
@@ -344,7 +355,7 @@ function parseSheetStyles(stream, start, end, descriptors) {
         const lastColumn = data.readUInt16LE(data.length - 2)
         const count = Math.min(lastColumn - firstColumn + 1, Math.floor((data.length - 6) / 6))
         for (let index = 0; index < count; index += 1) {
-          addCellStyle(cells, row, firstColumn + index, data.readUInt16LE(4 + index * 6), descriptors)
+          addCellStyle(cells, row, firstColumn + index, data.readUInt16LE(4 + index * 6), descriptors, open)
         }
         break
       }
@@ -355,7 +366,7 @@ function parseSheetStyles(stream, start, end, descriptors) {
         const lastColumn = data.readUInt16LE(data.length - 2)
         const count = Math.min(lastColumn - firstColumn + 1, Math.floor((data.length - 6) / 2))
         for (let index = 0; index < count; index += 1) {
-          addCellStyle(cells, row, firstColumn + index, data.readUInt16LE(4 + index * 2), descriptors)
+          addCellStyle(cells, row, firstColumn + index, data.readUInt16LE(4 + index * 2), descriptors, open)
         }
         break
       }
@@ -366,6 +377,49 @@ function parseSheetStyles(stream, start, end, descriptors) {
     }
   }
   return cells
+}
+
+const word = (record) => (record && record.data.length >= 2 ? record.data.readUInt16LE(0) : 0)
+
+/** Structure lock and password to modify, from the records before the first sheet. */
+function workbookProtectionFrom(globals) {
+  const find = (type) => globals.find((record) => record.type === type)
+  const password = word(find(RECORD.PASSWORD))
+  const workbookProtection = workbookLocks(word(find(RECORD.PROTECT)), word(find(RECORD.WINDOW_PROTECT)), password ? { workbookPassword: legacyHash(password) } : {})
+  let fileSharing = null
+  const sharing = find(RECORD.FILE_SHARING)?.data
+  if (sharing && sharing.length >= 4) {
+    const reservation = sharing.readUInt16LE(2)
+    let userName = ''
+    if (reservation && sharing.length >= 7) {
+      const wide = sharing[6] & 1
+      userName = sharing.subarray(7, 7 + sharing.readUInt16LE(4) * (wide ? 2 : 1)).toString(wide ? 'utf16le' : 'latin1')
+    }
+    fileSharing = fileSharingFrom(sharing.readUInt16LE(0), userName, reservation ? { reservationPassword: legacyHash(reservation) } : {})
+  }
+  return { workbookProtection, fileSharing }
+}
+
+function sheetProtectionOf(sheetRecords) {
+  const values = new Map()
+  let permissions = null
+  const openColumns = []
+  for (const { type, data } of sheetRecords) {
+    if (type === RECORD.EOF) break
+    if ([RECORD.PROTECT, RECORD.PASSWORD, RECORD.OBJECT_PROTECT, RECORD.SCENARIO_PROTECT].includes(type)) values.set(type, word({ data }))
+    // Excel 2002 and later: what is still allowed (feature 2 is protection).
+    else if (type === RECORD.FEATURE_HEADER && data.length >= 23 && data.readUInt16LE(12) === 2 && data.readUInt32LE(15) === 0xffffffff) permissions = data.readUInt32LE(19)
+    else if (type === RECORD.COLUMN_INFO && data.length >= 8) openColumns.push({ range: [data.readUInt16LE(0) + 1, Math.min(255, data.readUInt16LE(2)) + 1], xf: data.readUInt16LE(6) })
+  }
+  if (!values.get(RECORD.PROTECT)) return null
+  const allowed = (name, bit) => {
+    if (name === 'objects') return !values.get(RECORD.OBJECT_PROTECT)
+    if (name === 'scenarios') return !values.get(RECORD.SCENARIO_PROTECT)
+    if (permissions == null) return name === 'selectLockedCells' || name === 'selectUnlockedCells'
+    return permissions & (1 << bit)
+  }
+  const password = values.get(RECORD.PASSWORD)
+  return { protection: sheetProtectionFrom(allowed, password ? { password: legacyHash(password) } : {}), columns: openColumns }
 }
 
 function extractLegacyBiffStyles(buffer, numberFormats = {}) {
@@ -409,6 +463,7 @@ function extractLegacyBiffStyles(buffer, numberFormats = {}) {
 
   const workbookNumberFormats = numberFormats && typeof numberFormats === 'object' ? numberFormats : {}
   const descriptors = xfs.map((xf) => styleDescriptor(xf, fonts, palette, workbookNumberFormats))
+  const openXfs = new Set(xfs.flatMap((xf, index) => (xf && !xf.locked ? [index] : [])))
   const sortedPositions = [...new Set(boundSheets.map((item) => item.position))].sort((a, b) => a - b)
   const sheets = boundSheets.map((sheet) => {
     const positionIndex = sortedPositions.indexOf(sheet.position)
@@ -419,7 +474,10 @@ function extractLegacyBiffStyles(buffer, numberFormats = {}) {
     const rowHeights = {}
     const pageSetup = {}
     const headerFooter = {}
-    for (const record of records(stream, sheet.position, end)) {
+    const sheetRecords = records(stream, sheet.position, end)
+    const locked = sheetProtectionOf(sheetRecords)
+    const open = locked ? { xfs: openXfs, cells: [] } : null
+    for (const record of sheetRecords) {
       if (record.type === RECORD.EOF) break
       if (record.type === RECORD.DEFAULT_ROW_HEIGHT && record.data.length >= 4 && !(record.data.readUInt16LE(0) & 2)) {
         const twips = record.data.readInt16LE(2)
@@ -465,11 +523,14 @@ function extractLegacyBiffStyles(buffer, numberFormats = {}) {
         pageSetup[key] = Boolean(record.data.readUInt16LE(0))
       }
     }
-    return { cells: parseSheetStyles(stream, sheet.position, end, descriptors), properties, rowHeights, pageSetup, headerFooter }
+    return {
+      cells: parseSheetStyles(stream, sheet.position, end, descriptors, open), properties, rowHeights, pageSetup, headerFooter,
+      ...(locked ? { protection: locked.protection, open: { cells: open.cells, columns: locked.columns.filter(({ xf }) => openXfs.has(xf)).map(({ range }) => range) } } : {}),
+    }
   })
 
   const normalFont = xfs[normalXfIndex] ? fontForXf(xfs[normalXfIndex], fonts, palette) : undefined
-  return { sheets, normalFont, fontCount: fonts.filter(Boolean).length, xfCount: xfs.filter(Boolean).length }
+  return { sheets, ...workbookProtectionFrom(allRecords.filter((record) => record.offset < globalEnd)), normalFont, fontCount: fonts.filter(Boolean).length, xfCount: xfs.filter(Boolean).length }
 }
 
 module.exports = {

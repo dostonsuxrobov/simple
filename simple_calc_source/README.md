@@ -34,7 +34,7 @@
 - **Charts** — column, bar, line, area, pie, doughnut, scatter, radar and combo charts with a docked editor; imported DrawingML charts are kept byte-for-byte until edited
 - **Pictures** — imported pictures are shown; insert from a file or paste a screenshot, then move, resize (aspect-locked from corners), set alt text, print and save
 - **Sparklines** — Excel sparkline groups (line, column, win/loss with markers, high/low/first/last/negative points, shared or custom axes) are shown, created from Insert › Sparklines, edited from the cell menu and saved back (unedited groups byte-for-byte); Google Sheets' `SPARKLINE()` function draws in-cell charts too
-- **Sheet protection** — imported protected sheets are enforced (locked cells, formatting, row/column, object, filter and pivot permissions); Protect Sheet with an Excel-compatible SHA-512 password, Unprotect Sheet, and Format › Lock cells
+- **Sheet protection** — imported protected sheets are enforced (locked cells, formatting, row/column, object, filter and pivot permissions); Protect Sheet with an Excel-compatible SHA-512 password, Unprotect Sheet, and Format › Lock cells. A protected workbook structure and a password to modify are respected too (see below)
 - **Conditional formatting** — cell rules, top/bottom, averages, duplicates, text, dates, formulas, colour scales, data bars and icon sets, with rule priorities
 - **Data tools** — AutoFilter and table filters (values, conditions, colours), multi-level sort (values, colours, custom lists), data validation (lists, numbers, dates, text length and custom formulas checked against the value being entered), circle invalid data, remove duplicates, text to columns, and cleanup commands
 - **Structure** — insert/delete rows and columns, insert/delete cells with shift (`Ctrl+Shift+=` / `Ctrl+-`), group and outline rows or columns with collapse/expand buttons and level buttons (`Alt+Shift+→` / `Alt+Shift+←`), and Freeze Panes at the active cell
@@ -80,6 +80,16 @@ Unchanged original-format copies preserve the source bytes, including legacy and
 - **Copies without a password:** exports, and formats that cannot have one, such as CSV. The app says so before or asks first.
 - **On this computer:** the password is kept in memory only, while the workbook is open. Recovery copies of a protected workbook are encrypted with its password, which is asked for when they are restored. Print pages stay in memory. The PDF made for a drag has no password; it is removed when the app quits.
 - **Not supported:** files encrypted for a certificate or with rights management. XOR, the oldest `.xls` protection, uses only the first 15 letters of a password; Excel does the same. Standard encryption has no integrity check, so damage inside such a file cannot always be noticed.
+
+### Protected sheets, workbook structure and password to modify
+
+These do not encrypt anything; they only stop changes. They are read from `.xlsx` and its variants, `.xlsb`, `.xls`, `.ods` and `.fods` (`.ods` files have no password to modify), and stay in the saved `.xlsx`.
+
+- **Protected sheet:** locked cells refuse changes until **Tools › Unprotect sheet**.
+- **Protected structure:** sheets cannot be added, deleted, renamed, moved or hidden until **Tools › Unprotect workbook**. The item is there only when the workbook has this protection.
+- **Password to modify:** the file opens and can be edited. Saving over it asks for the password once while it is open; a copy can be saved without it. **Tools › Remove password to modify** takes it out.
+- Each is removed only with its own password, if it has one. When a file stores the password in a way that cannot be checked here, the app says so and the protection stays.
+- **Limits:** the password of a protected sheet or structure in an `.ods` file cannot be stored in an `.xlsx`. The protection stays without a password, and the save says so. Ranges with their own password on a protected sheet are not kept in an edited file, so they are locked like the rest. Protection in Excel 2003 `.xml` files is not read. These settings can be removed here but, apart from sheet protection, not added.
 
 Encryption uses [officecrypto-tool](https://www.npmjs.com/package/officecrypto-tool) (MIT).
 

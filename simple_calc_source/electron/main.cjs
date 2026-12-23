@@ -5,7 +5,7 @@ if (workbookWorker.isWorkbookWorker) return
 
 const { app, BrowserWindow, dialog, ipcMain, nativeImage, session, shell } = require('electron')
 const { registerClipboardHandlers } = require('./clipboard-bridge.cjs')
-const { registerProtectionHandlers } = require('./protection.cjs')
+const { registerProtectionHandlers, passwordHashOf } = require('./protection.cjs')
 const crypto = require('node:crypto')
 const fs = require('node:fs/promises')
 const os = require('node:os')
@@ -374,7 +374,7 @@ function supportedPaths(argv) {
 function registerIpc() {
   // Rich clipboard (HTML plus Excel's XML Spreadsheet flavour, which carries formulas).
   registerClipboardHandlers(ipcMain, { assertTrustedSender })
-  registerProtectionHandlers(ipcMain, { assertTrustedSender })
+  registerProtectionHandlers(ipcMain, { assertTrustedSender, hash: workbookWorker.hashProtection, verify: workbookWorker.verifyProtection })
   // The print dialog's printer list (workbook:list-printers).
   registerPrinterHandlers(ipcMain, { assertTrustedSender })
   ipcMain.handle('workbook:create', (event) => {
@@ -529,6 +529,7 @@ function registerIpc() {
         encrypt: encryptWorkbook,
         decrypt: decryptWorkbook,
         verifyEncrypted: verifyEncryptedWorkbook,
+        verifyProtection: workbookWorker.verifyProtection,
         dialectFor: delimitedDialectFor,
         backupDirectory: path.join(app.getPath('userData'), 'workbook-backups'),
         chooseSavePath: async ({ format, suggestedName, directory, saveAs }) => {
@@ -541,7 +542,7 @@ function registerIpc() {
           return result.canceled || !result.filePath ? null : result.filePath
         },
       })
-      if (!saved || saved.unprotectedCopy) return saved
+      if (!saved || saved.unprotectedCopy || saved.modifyPasswordRequired) return saved
       guard.bindDocument(input.documentId, { path: saved.path, name: saved.name, format: saved.format })
       const password = secretPassword(record)
       if (password !== previousPassword) {
@@ -580,6 +581,7 @@ function registerIpc() {
     const overwritesSource = Boolean(record.path) && targetPath.toLowerCase() === path.resolve(record.path).toLowerCase()
     // Exporting over the document's own file must not discard changes made outside Simple
     // (a file that no longer exists has nothing to lose).
+    if (overwritesSource && !record.modifyUnlocked && passwordHashOf(input.workbook.metadata?.fileSharing)) throw new Error('This file has a password to modify. Choose another name for the export, or use Save.')
     if (overwritesSource) await assertSourceUnchanged(record).catch((error) => { if (error && error.code !== 'ENOENT') throw error })
     // An unedited XLSX is exported as the current file; otherwise the model is written over the
     // package it was imported from (never over a file a previous save produced).

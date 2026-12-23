@@ -47,6 +47,7 @@ installSheetPartPatches()
 const JSZip = require('jszip')
 const XLSX = require('xlsx')
 const { extractLegacyBiffStyles } = require('./legacy-biff-styles.cjs')
+const { unlockCells, importXlsbProtection, importOpenDocumentProtection } = require('./protection-import.cjs')
 const { importChartsIntoSheets, writeChartsToPackage, workbookSheetParts, readRelationships, relsPathFor, renderRelationships } = require('./chart-xlsx.cjs')
 const { importPivotDefinitions, writePivotPackage } = require('./pivot-xlsx.cjs')
 const { importSparklineGroups, writeSparklinesToPackage } = require('./sparkline-xlsx.cjs')
@@ -1755,7 +1756,10 @@ function sheetJSSheetToModel(workbook, sheetName, index, stats, warnings, source
       model.pageSetup = { ...model.pageSetup, printArea: [...new Set(parsed.map((area) => area.range))].join('&&'), ...(Object.keys(whole).length ? { printAreaWhole: whole } : {}) }
     }
   }
-  if (sheet['!protect']) model.sheetProtection = plainClone(sheet['!protect'])
+  if (legacySheet?.protection) {
+    model.sheetProtection = legacySheet.protection
+    unlockCells(model, legacySheet.open)
+  } else if (sheet['!protect'] && typeof sheet['!protect'] === 'object') model.sheetProtection = { sheet: true, ...plainClone(sheet['!protect']) }
   if (sheet['!outline']) model.outline = plainClone(sheet['!outline'])
   return model
 }
@@ -1960,6 +1964,8 @@ function importWithSheetJS(buffer, sourceName, sourceFormat, warnings) {
       metadata: {
         importedWith: 'sheetjs',
         ...(legacyStyles?.normalFont ? { normalFont: normalizeFont(legacyStyles.normalFont) } : {}),
+        ...(legacyStyles?.workbookProtection ? { workbookProtection: legacyStyles.workbookProtection } : {}),
+        ...(legacyStyles?.fileSharing ? { fileSharing: legacyStyles.fileSharing } : {}),
         ...(legacyStyles ? { legacyStyles: { fonts: legacyStyles.fontCount, xfs: legacyStyles.xfCount } } : {}),
         ...properties,
         properties,
@@ -2122,7 +2128,7 @@ function numberFormatFromDisplay(value, display) {
  * OpenFormula references in formulas and drops hidden-sheet state and column widths. Restore
  * them from content.xml so a file opened without the document engine is faithful.
  */
-async function postProcessOpenDocument(imported, buffer, format) {
+async function postProcessOpenDocument(imported, buffer, format, warnings) {
   const model = imported.model
   for (const sheet of model.sheets) {
     const decoded = decodeXml(sheet.name)
@@ -2153,10 +2159,17 @@ async function postProcessOpenDocument(imported, buffer, format) {
   decodeNames(model.definedNames)
   decodeNames(model.metadata && model.metadata.definedNames)
   let layout = []
+  let content = ''
   try {
-    layout = openDocumentLayout(await openDocumentContentXml(buffer, format))
+    content = await openDocumentContentXml(buffer, format)
+    layout = openDocumentLayout(content)
   } catch {
     layout = []
+  }
+  try {
+    importOpenDocumentProtection(content, format === 'fods' ? '' : await (await JSZip.loadAsync(buffer)).file('styles.xml')?.async('string') || '', model)
+  } catch {
+    warnings.push(PROTECTION_UNREAD)
   }
   model.sheets.forEach((sheet, index) => {
     const table = layout[index]
@@ -2183,7 +2196,7 @@ async function postProcessOpenDocument(imported, buffer, format) {
 
 async function importOpenDocumentNatively(buffer, sourceName, format, warnings) {
   const imported = importWithSheetJS(buffer, sourceName, format, warnings)
-  await postProcessOpenDocument(imported, buffer, format)
+  await postProcessOpenDocument(imported, buffer, format, warnings)
   imported.model.metadata.importedWith = format === 'fods' ? 'sheetjs-fods' : 'sheetjs-ods'
   return imported
 }
@@ -2324,6 +2337,7 @@ function sameFormatFamily(extensionFormat, sourceFormat) {
   return family(extensionFormat) === family(sourceFormat)
 }
 
+const PROTECTION_UNREAD = 'The protection settings of this workbook could not be read, so a protected sheet may be open to changes here.'
 const ODS_ENGINE_FAILED = 'The document engine could not open this file, so it was opened directly; some formatting was simplified.'
 
 /**
@@ -2397,6 +2411,7 @@ async function importWorkbookBytes(name, data, options = {}) {
         }
       }
       if (!imported) imported = importWithSheetJS(buffer, sourceName, sourceFormat, warnings)
+      if (sourceFormat === 'xlsb') await importXlsbProtection(buffer, imported.model).catch(() => warnings.push(PROTECTION_UNREAD))
     }
   } catch (error) {
     if (/^Unable to open /.test(String(error && error.message))) throw error
@@ -3215,7 +3230,7 @@ function insertWorkbookProtection(xml, metadata) {
   let output = xml.replace(/<fileSharing\b[^>]*?(?:\/>|>[\s\S]*?<\/fileSharing>)/gi, '').replace(/<workbookProtection\b[^>]*?(?:\/>|>[\s\S]*?<\/workbookProtection>)/gi, '')
   const render = (tag, attributes) => {
     const parts = Object.entries(attributes || {})
-      .filter(([key, value]) => /^[A-Za-z_:][A-Za-z0-9_.:-]*$/.test(key) && value != null && value !== '')
+      .filter(([key, value]) => /^[A-Za-z_:][A-Za-z0-9_.:-]*$/.test(key) && value != null && value !== '' && typeof value !== 'object')
       .map(([key, value]) => `${key}="${encodeXmlAttribute(xmlSafeString(typeof value === 'boolean' ? (value ? '1' : '0') : value))}"`)
     return parts.length ? `<${tag} ${parts.join(' ')}/>` : ''
   }
@@ -3435,6 +3450,9 @@ async function excelJSWorkbookForSerialization(options) {
 
 async function serializeXlsx(model, options = {}) {
   const { excelWorkbook, preserveBase, baseBuffer } = await excelJSWorkbookForSerialization(options)
+  if (Array.isArray(options.warnings) && [model.metadata?.workbookProtection, ...model.sheets.map((sheet) => sheet.sheetProtection)].some((protection) => protection?.openDocumentPassword)) {
+    options.warnings.push('The protection of sheets or of the workbook structure is kept, but without its password: Excel files cannot hold the one from an OpenDocument file. Protect them again to set a password.')
+  }
   applyWorkbookProperties(excelWorkbook, model.metadata && (model.metadata.properties || model.metadata))
   excelWorkbook.properties.date1904 = Boolean(model.metadata && model.metadata.date1904)
   applyExcelJSCalcProperties(excelWorkbook, model)

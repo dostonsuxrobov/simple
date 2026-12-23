@@ -35,6 +35,8 @@ const TASKS = {
   },
   decrypt: async (bytes, password) => (await require('./workbook-password.cjs').decryptWorkbook(asBuffer(bytes), password)).bytes,
   verifyEncrypted: (bytes, password, sha256) => require('./workbook-password.cjs').verifyEncryptedWorkbook(asBuffer(bytes), password, sha256),
+  hashProtection: (password) => require('./protection.cjs').hashPassword(password),
+  verifyProtection: (protection, password) => require('./protection.cjs').verifyPassword(protection, password),
   printDocument: (input) => require('./spreadsheet-print.cjs').createSpreadsheetPrintDocument(input),
 }
 
@@ -130,6 +132,10 @@ async function encryptWorkbook(bytes, password) {
 const decryptWorkbook = async (bytes, password) => asBuffer(await run('decrypt', bytes, password))
 const verifyEncryptedWorkbook = (bytes, password, sha256) => run('verifyEncrypted', bytes, password, sha256)
 
+/** Passwords of protected sheets and workbooks (protection.cjs). */
+const hashProtection = (password) => run('hashProtection', password)
+const verifyProtection = (protection, password) => run('verifyProtection', protection, password)
+
 const createSpreadsheetPrintDocument = (input) => run('printDocument', input)
 
 /** Ends an idle or stuck worker now (tests). */
@@ -139,4 +145,4 @@ async function stopWorkbookWorker() {
 
 if (isWorkbookWorker) serve()
 
-module.exports = { isWorkbookWorker, importWorkbookPath, importWorkbookBytes, serializeWorkbook, encryptWorkbook, decryptWorkbook, verifyEncryptedWorkbook, createSpreadsheetPrintDocument, stopWorkbookWorker }
+module.exports = { isWorkbookWorker, importWorkbookPath, importWorkbookBytes, serializeWorkbook, encryptWorkbook, decryptWorkbook, verifyEncryptedWorkbook, hashProtection, verifyProtection, createSpreadsheetPrintDocument, stopWorkbookWorker }

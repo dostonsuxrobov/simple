@@ -37,7 +37,7 @@
     "test:images": "node scripts/qa-image-xlsx.cjs",
     "test:pivot": "esbuild scripts/qa-pivot.ts --bundle --platform=node --format=esm --outfile=tmp/qa-pivot.mjs --log-level=warning && node tmp/qa-pivot.mjs && node scripts/qa-pivot-xlsx.cjs",
     "test:sparkline": "esbuild scripts/qa-sparkline.ts --bundle --platform=node --format=esm --outfile=tmp/qa-sparkline.mjs --log-level=warning && node tmp/qa-sparkline.mjs && node scripts/qa-sparkline-xlsx.cjs",
-    "test:protection": "esbuild scripts/qa-protection.ts --bundle --platform=node --format=esm --outfile=tmp/qa-protection.mjs --log-level=warning && node tmp/qa-protection.mjs && node scripts/qa-protection-xlsx.cjs",
+    "test:protection": "esbuild scripts/qa-protection.ts --bundle --platform=node --format=esm --outfile=tmp/qa-protection.mjs --log-level=warning && node tmp/qa-protection.mjs && node scripts/qa-protection-xlsx.cjs && node scripts/qa-protection-files.cjs",
     "test:tables": "esbuild scripts/qa-tables.ts --bundle --platform=node --format=esm --outfile=tmp/qa-tables.mjs --log-level=warning && node tmp/qa-tables.mjs && node scripts/qa-table-xlsx.cjs",
     "test:number-format": "esbuild scripts/qa-number-format.ts --bundle --platform=node --format=esm --outfile=tmp/qa-number-format.mjs && node tmp/qa-number-format.mjs",
     "test:structure": "esbuild scripts/qa-sheet-operations.ts --bundle --platform=node --format=esm --outfile=tmp/qa-sheet-operations.mjs && node tmp/qa-sheet-operations.mjs",
