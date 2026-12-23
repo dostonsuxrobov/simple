@@ -18,7 +18,7 @@ import {
 import { EditInspector } from './components/EditInspector'
 import { ContinuousPdfViewer } from './components/ContinuousPdfViewer'
 import { ExportDialog, type PdfExportSubmission } from './components/ExportDialog'
-import { OcrDialog, OcrExportPrompt, OcrOffer, readAutoOcr, writeAutoOcr, type OcrDialogRequest } from './components/OcrDialog'
+import { OcrDialog, OcrExportPrompt, OcrOffer, readAutoOcr, readOcrLanguage, writeAutoOcr, type OcrDialogRequest } from './components/OcrDialog'
 import type { PendingEditAt } from './components/PdfPage'
 import { PrintDialog, type PrintDialogSubmission } from './components/PrintDialog'
 import { SignaturePanel, type SignatureImage } from './components/SignaturePanel'
@@ -30,7 +30,7 @@ import { CommentsPanel } from './components/CommentsPanel'
 import { CompareView } from './components/CompareView'
 import { OrganizePages } from './components/OrganizePages'
 import {
-  CompressDialog, CropDialog, HeaderFooterDialog, LinkDialog, ProtectDialog, RedactDialog, SplitDialog, WatermarkDialog,
+  CompressDialog, CropDialog, FormFieldDialog, HeaderFooterDialog, LinkDialog, ProtectDialog, RedactDialog, SplitDialog, WatermarkDialog,
   type LinkTarget, type PageMarkSubmit, type ProtectSubmit, type SplitPart,
 } from './components/PageDialogs'
 import { ToolOptions } from './components/ToolOptions'
@@ -87,9 +87,13 @@ import type {
   DisplayRotation,
   DocumentPayload,
   FlattenReport,
+  FormFieldKind,
+  FormFieldSettings,
+  FormFieldTarget,
   DroppedFile,
   InsertResult,
   OpenDocument,
+  PageItemAction,
   PageMarkupSelection,
   PageObjectEdit,
   PageTextEdit,
@@ -552,6 +556,9 @@ export default function App() {
   const [author, setAuthor] = useState(commentAuthor)
   const [pageDialog, setPageDialog] = useState<PageDialog | null>(null)
   const [linkDialog, setLinkDialog] = useState<LinkTarget | null>(null)
+  const [fieldDialog, setFieldDialog] = useState<(FormFieldTarget & { pageIndex: number; rect?: PdfRect; rotation?: number }) | null>(null)
+  /** The question the last option button belonged to: the next one is most likely its next choice. */
+  const lastRadioGroupRef = useRef('')
   const [organizing, setOrganizing] = useState(false)
   const [comparison, setComparison] = useState<{ before: { pdf: PDFDocumentProxy; name: string }; after: { pdf: PDFDocumentProxy; name: string } } | null>(null)
   const activeGroup = groupForTool(tool, openGroup)
@@ -590,7 +597,7 @@ export default function App() {
   const ocrAbortRef = useRef<AbortController | null>(null)
   // Bumped when another document opens: a run still finishing must not apply its text.
   const ocrRunTokenRef = useRef(0)
-  const ocrLanguageRef = useRef('eng')
+  const ocrLanguageRef = useRef(readOcrLanguage())
   // Cache keys of freshly recognised pages, bound to the next document proxy.
   const pendingOcrBindingRef = useRef<Map<number, string> | null>(null)
   // A text export waiting for its pages to be recognised.
@@ -2343,13 +2350,17 @@ export default function App() {
   }
 
   /** An area dragged with the rectangle, redaction or link tool. */
-  function addArea(rect: PdfRect, target: number) {
+  function addArea(rect: PdfRect, target: number, rotation: number) {
     if (tool === 'redact') {
       addOverlays([{ id: makeId('redact'), type: 'redact', pageIndex: target, rect }], '')
       return
     }
     if (tool === 'link') {
       if (!passwordProtected) setLinkDialog({ pageIndex: target, rect })
+      return
+    }
+    if (tool.startsWith('field')) {
+      void openNewField(tool.slice(5).toLowerCase() as FormFieldKind, target, rect, rotation)
       return
     }
     const { color, thickness } = markStyleOf(markStyles, 'rectangle')
@@ -2415,9 +2426,14 @@ export default function App() {
     )
   }
 
-  function handleCommentAction(target: number, id: string, action: CommentChange | { action: 'open' } | { action: 'link'; url?: string; targetPage?: number }) {
+  function handleCommentAction(target: number, id: string, action: PageItemAction) {
     if (action.action === 'link') {
       if (!passwordProtected) setLinkDialog({ pageIndex: target, ref: id, url: action.url, targetPage: action.targetPage })
+      return
+    }
+    if (action.action === 'field') {
+      if (action.change === 'edit') setFieldDialog({ ...action.field, pageIndex: target })
+      else void applyField(target, action.change, action.field, action.change === 'move' ? { rect: action.rect } : {})
       return
     }
     if (action.action !== 'open') { void changeComment({ id, pageIndex: target }, action); return }
@@ -2486,6 +2502,40 @@ export default function App() {
       { type: 'link', action: target ? (link.ref ? 'edit' : 'add') : 'delete', pageIndex: link.pageIndex, rect: link.rect, ref: link.ref, ...target },
       target ? 'Saving link…' : 'Removing link…',
       () => { finishPageMutation(captured.overlays); showToast(target ? (link.ref ? 'Link changed' : 'Link added') : 'Link removed') },
+      captured.snapshot,
+    )
+  }
+
+  async function openNewField(kind: FormFieldKind, target: number, rect: PdfRect, rotation: number) {
+    if (!pdf || passwordProtected) return
+    const used = new Set(Object.keys((await pdf.getFieldObjects().catch(() => null)) ?? {}))
+    const base = { text: 'Text', checkbox: 'Check box', radio: 'Question', dropdown: 'Dropdown', list: 'List' }[kind]
+    let number = 1
+    while (used.has(`${base} ${number}`)) number += 1
+    const name = kind === 'radio' && used.has(lastRadioGroupRef.current) ? lastRadioGroupRef.current : `${base} ${number}`
+    setFieldDialog({ kind, pageIndex: target, rect, rotation, settings: { name } })
+  }
+
+  async function applyField(target: number, change: 'add' | 'edit' | 'move' | 'delete', field: FormFieldTarget, more: { rect?: PdfRect; rotation?: number } & Partial<FormFieldSettings> = {}) {
+    if (!pdf || passwordProtected) return
+    const before = field.settings.name || ''
+    const boxes = (((await pdf.getFieldObjects().catch(() => null)) as Record<string, Array<{ rect?: number[] }>> | null)?.[before] ?? []).filter((one) => one.rect).length
+    const captured = capturePageMutation()
+    const done = { add: 'Field added', edit: 'Field changed', move: 'Field moved', delete: 'Field removed' }[change]
+    await mutate(
+      { type: 'form-field', action: change, kind: field.kind, pageIndex: target, ref: field.ref, ...more },
+      change === 'delete' ? 'Removing field…' : 'Saving field…',
+      () => {
+        finishPageMutation(captured.overlays)
+        // What was typed follows a renamed field, and goes with one that was removed.
+        const renamed = change === 'edit' && more.name && more.name !== before ? more.name : null
+        const gone = change === 'delete' && boxes <= 1
+        if (before && (renamed || gone)) {
+          setFormValues(({ [before]: typed, ...others }) => (renamed && typed !== undefined ? { ...others, [renamed]: typed } : others))
+        }
+        if (field.kind === 'radio' && more.name) lastRadioGroupRef.current = more.name
+        showToast(done, 'Undo', () => historyActionsRef.current.undo())
+      },
       captured.snapshot,
     )
   }
@@ -3636,8 +3686,8 @@ export default function App() {
       else if (event.ctrlKey || event.metaKey) event.preventDefault()
       return
     }
-    if (pageDialog || linkDialog) {
-      if (event.key === 'Escape') { event.preventDefault(); setPageDialog(null); setLinkDialog(null) }
+    if (pageDialog || linkDialog || fieldDialog) {
+      if (event.key === 'Escape') { event.preventDefault(); setPageDialog(null); setLinkDialog(null); setFieldDialog(null) }
       else if (event.ctrlKey || event.metaKey) event.preventDefault()
       return
     }
@@ -4173,7 +4223,7 @@ export default function App() {
               onObjectRegionSelected={() => setSelectingObjectRegion(false)}
               onTextMarkup={addTextMarkup}
               onInk={(index, points, displayRotation) => addInk(points, index, displayRotation)}
-              onRectangle={(index, rect) => addArea(rect, index)}
+              onRectangle={(index, rect, rotation) => addArea(rect, index, rotation)}
               selectedComment={selectedComment}
               onSelectComment={(index, id) => setSelectedComment(id ? { pageIndex: index, id } : null)}
               onCommentAction={handleCommentAction}
@@ -4297,6 +4347,18 @@ export default function App() {
           default: return <RedactDialog count={redactionMarks.length} pages={new Set(redactionMarks.map((mark) => mark.pageIndex)).size} onSubmit={(drawings) => { void applyRedactions(drawings) }} onClose={close} />
         }
       })()}
+      {fieldDialog && pdf && (
+        <FormFieldDialog
+          field={fieldDialog}
+          onSubmit={(settings) => {
+            const { pageIndex: target, rect, rotation, ...field } = fieldDialog
+            setFieldDialog(null)
+            void applyField(target, field.ref ? 'edit' : 'add', field, field.ref ? settings : { ...settings, rect, rotation })
+          }}
+          onDelete={() => { setFieldDialog(null); void applyField(fieldDialog.pageIndex, 'delete', fieldDialog) }}
+          onClose={() => setFieldDialog(null)}
+        />
+      )}
       {linkDialog && pdf && <LinkDialog link={linkDialog} pageCount={pdf.numPages} onSubmit={(target) => { void applyLink(target) }} onDelete={() => { void applyLink(null) }} onClose={() => setLinkDialog(null)} />}
 
       {tool === 'sign' && pdf && !pendingSignature && (

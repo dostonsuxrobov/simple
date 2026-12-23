@@ -1,10 +1,10 @@
 import {
-  Combine, Download, FileDiff, FileLock2, FileMinus2, LayoutGrid, MessageSquareText, Ruler, ScanText, Signature, SquareDashed, SquarePen,
+  Combine, Download, FileDiff, FileLock2, FileMinus2, LayoutGrid, MessageSquareText, Ruler, ScanText, Signature, SquareDashed, SquarePen, TextCursorInput,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import type { ToolMode } from '../types'
 
-export type ToolGroup = 'edit' | 'comment' | 'sign' | 'redact' | 'measure'
+export type ToolGroup = 'edit' | 'comment' | 'sign' | 'form' | 'redact' | 'measure'
 export type RailAction = ToolGroup | 'organize' | 'export' | 'combine' | 'protect' | 'ocr' | 'compare' | 'compress'
 
 /** The tools each group offers; the first is chosen when the group opens. */
@@ -12,6 +12,7 @@ export const GROUP_TOOLS: Record<ToolGroup, ToolMode[]> = {
   edit: ['edit', 'addText', 'link', 'crop'],
   comment: ['select', 'note', 'highlight', 'underline', 'strikeout', 'draw', 'rectangle', 'stamp'],
   sign: ['select', 'sign', 'addText'],
+  form: ['fieldText', 'fieldCheckbox', 'fieldRadio', 'fieldDropdown', 'fieldList'],
   redact: ['redact', 'redactText'],
   measure: ['measureDistance', 'measureArea'],
 }
@@ -27,6 +28,7 @@ const ITEMS: Array<{ id: RailAction; label: string; title: string; icon: LucideI
   { id: 'edit', label: 'Edit', title: 'Edit text, pictures, links and page marks (E)', icon: SquarePen },
   { id: 'comment', label: 'Comment', title: 'Notes, highlights, drawings and stamps', icon: MessageSquareText },
   { id: 'sign', label: 'Fill & sign', title: 'Fill in forms and sign', icon: Signature },
+  { id: 'form', label: 'Forms', title: 'Make a form: text fields, check boxes, choices and lists', icon: TextCursorInput },
   { id: 'organize', label: 'Organize', title: 'Reorder, rotate, insert, delete, extract and split pages', icon: LayoutGrid },
   { id: 'redact', label: 'Redact', title: 'Permanently remove text and pictures', icon: SquareDashed },
   { id: 'measure', label: 'Measure', title: 'Measure distances and areas', icon: Ruler },

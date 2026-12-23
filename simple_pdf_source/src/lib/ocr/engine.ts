@@ -376,6 +376,8 @@ export function getOcrEngine(options: OcrEngineOptions): OcrEngine {
     engine.setMaxWorkers(maxWorkers)
     return engine
   }
+  // One language's models at a time: each pool holds a good part of 100 MB or more.
+  for (const other of registry.values()) void other.dispose()
   const initTimeoutMs = Number.isFinite(options.initTimeoutMs) && options.initTimeoutMs! > 0 ? options.initTimeoutMs : undefined
   engine = new TesseractEngine(key, language, maxWorkers, options.assetBase, initTimeoutMs)
   registry.set(key, engine)

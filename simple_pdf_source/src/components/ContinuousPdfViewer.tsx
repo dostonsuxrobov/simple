@@ -2,7 +2,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'rea
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, RefObject } from 'react'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import { GripVertical } from 'lucide-react'
-import type { ActiveSearchMatch, CommentChange, DisplayRotation, InkPoint, PageMarkupSelection, PageObjectEdit, PageTextEdit, PdfOverlay, PdfRect, TextMarkupStyle, ToolMode } from '../types'
+import type { ActiveSearchMatch, CommentChange, DisplayRotation, InkPoint, PageItemAction, PageMarkupSelection, PageObjectEdit, PageTextEdit, PdfOverlay, PdfRect, TextMarkupStyle, ToolMode } from '../types'
 import {
   collectSelectedPdfText,
   joinSelectedPageTexts,
@@ -54,7 +54,7 @@ interface ContinuousPdfViewerProps {
   onRectangle: (pageIndex: number, rect: PdfRect, displayRotation: DisplayRotation) => void
   selectedComment: { pageIndex: number; id: string } | null
   onSelectComment: (pageIndex: number, id: string | null) => void
-  onCommentAction: (pageIndex: number, id: string, action: CommentChange | { action: 'open' } | { action: 'link'; url?: string; targetPage?: number }) => void
+  onCommentAction: (pageIndex: number, id: string, action: PageItemAction) => void
   onCommentGeometry: (id: string, geometry: { rect?: PdfRect; points?: InkPoint[] }) => void
   onCrop: (pageIndex: number, rect: PdfRect) => void
   onPlaceSignature: (pageIndex: number, point: { x: number; y: number }, displayRotation: DisplayRotation) => void
@@ -91,7 +91,7 @@ interface PageScopedHandlers {
   onInk: (points: Array<{ x: number; y: number }>, displayRotation: DisplayRotation) => void
   onRectangle: (rect: PdfRect, displayRotation: DisplayRotation) => void
   onSelectComment: (id: string | null) => void
-  onCommentAction: (id: string, action: CommentChange | { action: 'open' } | { action: 'link'; url?: string; targetPage?: number }) => void
+  onCommentAction: (id: string, action: PageItemAction) => void
   onCrop: (rect: PdfRect) => void
   onPlaceSignature: (point: { x: number; y: number }, displayRotation: DisplayRotation) => void
 }

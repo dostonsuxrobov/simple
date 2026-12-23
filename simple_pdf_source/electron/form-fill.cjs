@@ -677,8 +677,18 @@ async function verifyFormValues(bytes, written) {
   return failures
 }
 
+/** Draw a field anew after its box or its settings changed. */
+async function refreshFieldAppearance(pdfDoc, field) {
+  // Buttons keep their drawing: viewers fit it to the box.
+  if (!(field instanceof PDFTextField || field instanceof PDFDropdown || field instanceof PDFOptionList)) return
+  const info = { field, name: pdfjsFieldName(pdfDoc.context, field.acroField.dict), libName: safeName(field), widgetIds: widgetRefs(field).map(widgetId) }
+  await refreshAppearance(pdfDoc, info, new FontLibrary(pdfDoc), new Map(), { warnings: [] })
+}
+
 module.exports = {
   applyFormValues,
+  buildFieldIndex,
+  refreshFieldAppearance,
   normalizeFormValues,
   pdfjsFieldName,
   verifyFormValues,

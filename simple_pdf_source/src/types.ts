@@ -19,6 +19,39 @@ export type ToolMode =
   | 'link'
   | 'measureDistance'
   | 'measureArea'
+  | FormFieldTool
+
+/** The tools that put a form field on the page. */
+export type FormFieldTool = 'fieldText' | 'fieldCheckbox' | 'fieldRadio' | 'fieldDropdown' | 'fieldList'
+export type FormFieldKind = 'text' | 'checkbox' | 'radio' | 'dropdown' | 'list'
+
+export interface FormFieldSettings {
+  name: string
+  tooltip: string
+  required: boolean
+  /** A radio button's own choice; only when it is added. */
+  value?: string
+  multiline?: boolean
+  maxLength?: number | null
+  align?: 'Left' | 'Center' | 'Right'
+  options?: string[]
+  editable?: boolean
+  multiselect?: boolean
+}
+
+export interface FormFieldTarget {
+  kind: FormFieldKind
+  /** An existing field's box ("12R"). */
+  ref?: string
+  settings: Partial<FormFieldSettings>
+}
+
+/** What a click or a drag on something of the page asks for. */
+export type PageItemAction =
+  | CommentChange
+  | { action: 'open' }
+  | { action: 'link'; url?: string; targetPage?: number }
+  | { action: 'field'; change: 'edit' | 'move' | 'delete'; field: FormFieldTarget; rect?: PdfRect }
 
 export interface DocumentPayload {
   data: Uint8Array | ArrayBuffer | { type: 'Buffer'; data: number[] }

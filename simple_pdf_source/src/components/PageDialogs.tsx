@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, KeyboardEvent, ReactNode } from 'react'
-import type { PdfRect } from '../types'
+import type { FormFieldKind, FormFieldSettings, FormFieldTarget, PdfRect } from '../types'
 import { parsePageRange } from './PrintDialog'
 import { Button } from './ui'
 
@@ -361,6 +361,60 @@ export function LinkDialog({ link, pageCount, onSubmit, onDelete, onClose }: { l
       {mode === 'url'
         ? <label className="dialog-field"><span>Address</span><input className="ui-input" data-autofocus value={url} placeholder="https://example.com or mailto:name@example.com" onChange={(event) => setUrl(event.target.value)} /></label>
         : <label className="dialog-field"><span>Page (1 to {pageCount})</span><input className="ui-input" data-autofocus type="number" min={1} max={pageCount} value={page} onChange={(event) => setPage(Number(event.target.value) || 1)} /></label>}
+    </Dialog>
+  )
+}
+
+const FIELD_NAMES: Record<FormFieldKind, string> = { text: 'text field', checkbox: 'check box', radio: 'option button', dropdown: 'dropdown', list: 'list' }
+
+export function FormFieldDialog({ field, onSubmit, onDelete, onClose }: { field: FormFieldTarget; onSubmit: (settings: FormFieldSettings) => void; onDelete: () => void; onClose: () => void }) {
+  const { kind } = field
+  const start = field.settings
+  const [name, setName] = useState(start.name || '')
+  const [value, setValue] = useState(start.value || '')
+  const [tooltip, setTooltip] = useState(start.tooltip || '')
+  const [required, setRequired] = useState(Boolean(start.required))
+  const [multiline, setMultiline] = useState(Boolean(start.multiline))
+  const [maxLength, setMaxLength] = useState(start.maxLength ? String(start.maxLength) : '')
+  const [align, setAlign] = useState(start.align || 'Left')
+  const [options, setOptions] = useState((start.options || []).join('\n'))
+  const [editable, setEditable] = useState(Boolean(start.editable))
+  const [multiselect, setMultiselect] = useState(Boolean(start.multiselect))
+  const choices = options.split('\n').map((line) => line.trim()).filter(Boolean)
+  const hasChoices = kind === 'dropdown' || kind === 'list'
+  const asksValue = kind === 'radio' && !field.ref
+  return (
+    <Dialog
+      title={`${field.ref ? 'Change' : 'Add'} ${FIELD_NAMES[kind]}`}
+      submitLabel={field.ref ? 'Change' : 'Add'}
+      submitDisabled={!name.trim() || (asksValue && !value.trim()) || (hasChoices && !choices.length)}
+      extra={field.ref ? <Button variant="ghost" onClick={onDelete}>Remove field</Button> : undefined}
+      onClose={onClose}
+      onSubmit={() => onSubmit({
+        name: name.trim(),
+        tooltip: tooltip.trim(),
+        required,
+        ...(asksValue && { value: value.trim() }),
+        ...(kind === 'text' && { multiline, maxLength: Number(maxLength) > 0 ? Math.round(Number(maxLength)) : null, align }),
+        ...(hasChoices && { options: choices }),
+        ...(kind === 'dropdown' && { editable }),
+        ...(kind === 'list' && { multiselect }),
+      })}
+    >
+      <label className="dialog-field"><span>{kind === 'radio' ? 'Question (the same for all its buttons)' : 'Name'}</span><input className="ui-input" data-autofocus={asksValue && start.name && !/ \d+$/.test(start.name) ? undefined : true} value={name} maxLength={200} onFocus={(event) => event.target.select()} onChange={(event) => setName(event.target.value)} /></label>
+      {asksValue && <label className="dialog-field"><span>This choice</span><input className="ui-input" data-autofocus value={value} placeholder="Yes" onChange={(event) => setValue(event.target.value)} /></label>}
+      {hasChoices && <label className="dialog-field"><span>Choices, one on each line</span><textarea className="ui-input" rows={5} value={options} onKeyDown={(event) => { if (event.key === 'Enter') event.stopPropagation() }} onChange={(event) => setOptions(event.target.value)} /></label>}
+      <label className="dialog-field"><span>Help text (optional)</span><input className="ui-input" value={tooltip} placeholder="Shown when the pointer rests on the field" onChange={(event) => setTooltip(event.target.value)} /></label>
+      {kind === 'text' && (
+        <div className="dialog-row">
+          <label className="dialog-field"><span>Most characters</span><input className="ui-input" type="number" min={1} value={maxLength} placeholder="No limit" onChange={(event) => setMaxLength(event.target.value)} /></label>
+          <label className="dialog-field"><span>Alignment</span><select className="ui-input" value={align} onChange={(event) => setAlign(event.target.value as 'Left' | 'Center' | 'Right')}><option value="Left">Left</option><option value="Center">Centre</option><option value="Right">Right</option></select></label>
+        </div>
+      )}
+      {kind === 'text' && <label className="dialog-check"><input type="checkbox" checked={multiline} onChange={(event) => setMultiline(event.target.checked)} /> Several lines</label>}
+      {kind === 'dropdown' && <label className="dialog-check"><input type="checkbox" checked={editable} onChange={(event) => setEditable(event.target.checked)} /> Other text can be typed too</label>}
+      {kind === 'list' && <label className="dialog-check"><input type="checkbox" checked={multiselect} onChange={(event) => setMultiselect(event.target.checked)} /> Several can be chosen</label>}
+      <label className="dialog-check"><input type="checkbox" checked={required} onChange={(event) => setRequired(event.target.checked)} /> Must be filled in</label>
     </Dialog>
   )
 }

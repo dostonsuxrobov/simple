@@ -1179,7 +1179,8 @@ textarea:focus-visible {
 .tool-link .text-layer,
 .tool-measureDistance .text-layer,
 .tool-measureArea .text-layer,
-.tool-rectangle .text-layer {
+.tool-rectangle .text-layer,
+.is-designing-form .text-layer {
   pointer-events: none;
 }
 
@@ -1193,7 +1194,8 @@ textarea:focus-visible {
 .tool-link,
 .tool-measureDistance,
 .tool-measureArea,
-.tool-rectangle {
+.tool-rectangle,
+.is-designing-form {
   cursor: crosshair;
 }
 
@@ -3840,3 +3842,11 @@ body[data-dragging-pages] * { cursor: grabbing !important; }
 .page-drag-ghost canvas[hidden] { display: none; }
 .page-drag-ghost strong { min-width: 20px; height: 20px; display: grid; place-items: center; margin-left: -20px; padding: 0 5px; border-radius: 999px; background: var(--primary); color: var(--primary-foreground); box-shadow: 0 0 0 2px var(--background); font: 600 11px/1 var(--font-sans); }
 .page-drag-ghost span { padding: 4px 8px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--popover); color: var(--muted-foreground); box-shadow: var(--shadow-sm); font: 400 11px/1.3 var(--font-sans); white-space: nowrap; }
+
+/* ---- Form design ---- */
+.form-field-box { position: absolute; display: flex; align-items: center; justify-content: center; overflow: visible; border: 1px dashed var(--foreground); background: rgb(255 255 255 / 0.82); color: #171717; font: 500 11px/1.1 var(--font-sans); cursor: move; pointer-events: auto; touch-action: none; }
+.form-field-box > span { max-width: 100%; padding: 0 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: none; }
+.form-field-box:hover, .form-field-box:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; border-style: solid; }
+.form-field-box > i { position: absolute; right: -5px; bottom: -5px; width: 9px; height: 9px; border: 1px solid var(--foreground); border-radius: 2px; background: var(--background); cursor: nwse-resize; opacity: 0; }
+.form-field-box:hover > i, .form-field-box:focus > i { opacity: 1; }
+.dialog-field textarea.ui-input { height: auto; padding: 6px 8px; resize: vertical; line-height: 1.45; }

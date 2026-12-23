@@ -1,14 +1,16 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react'
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist'
+import { FormFieldBox } from './FormFieldBox'
 import { Check, Crop, ExternalLink, GripHorizontal, LoaderCircle, MessageSquareText, Trash2, X } from 'lucide-react'
 import type {
   ActiveSearchMatch,
-  CommentChange,
   DetectedPageObject,
   DisplayRotation,
+  FormFieldTarget,
   InkPoint,
   MarkupOverlay,
+  PageItemAction,
   PageObjectEdit,
   PageTextEdit,
   PdfFormValue,
@@ -154,7 +156,7 @@ interface PdfPageProps {
   onRectangle: (rect: PdfRect, displayRotation: DisplayRotation) => void
   selectedComment: string | null
   onSelectComment: (id: string | null) => void
-  onCommentAction: (id: string, action: CommentChange | { action: 'open' } | { action: 'link'; url?: string; targetPage?: number }) => void
+  onCommentAction: (id: string, action: PageItemAction) => void
   onCommentGeometry: (id: string, geometry: { rect?: PdfRect; points?: InkPoint[] }) => void
   onCrop: (rect: PdfRect) => void
   onPlaceSignature: (point: { x: number; y: number }, displayRotation: DisplayRotation) => void
@@ -171,7 +173,9 @@ interface PdfPageProps {
 }
 
 /** Tools that drag out an area. */
-const AREA_TOOLS: ToolMode[] = ['rectangle', 'redact', 'link']
+const AREA_TOOLS: ToolMode[] = ['rectangle', 'redact', 'link', 'fieldText', 'fieldCheckbox', 'fieldRadio', 'fieldDropdown', 'fieldList']
+/** The size (points) of a field put down with a click instead of a drag. */
+const FIELD_SIZES: Partial<Record<ToolMode, [number, number]>> = { fieldText: [170, 20], fieldCheckbox: [14, 14], fieldRadio: [14, 14], fieldDropdown: [140, 20], fieldList: [140, 66] }
 const MEASURE_TOOLS: ToolMode[] = ['measureDistance', 'measureArea']
 /** Tools a click with selects a comment or a mark, instead of adding something. */
 const COMMENT_SELECT_TOOLS: ToolMode[] = ['select', 'hand', 'highlight', 'underline', 'strikeout', 'draw', 'rectangle', 'redact', 'redactText']
@@ -2027,9 +2031,20 @@ export const PdfPage = memo(function PdfPage({
     }
     if (shapeOrigin) {
       if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
-      const draft = shapeDraft
+      let draft = shapeDraft
       setShapeOrigin(null)
       setShapeDraft(null)
+      const size = FIELD_SIZES[tool]
+      if (size && draft && viewport) {
+        if (draft.width < 6 || draft.height < 6) {
+          const width = Math.min(size[0] * zoom, viewport.width)
+          const height = Math.min(size[1] * zoom, viewport.height)
+          draft = { left: clamp(shapeOrigin.x, 0, viewport.width - width), top: clamp(shapeOrigin.y - height / 2, 0, viewport.height - height), width, height }
+        } else if (size[0] === size[1]) {
+          const side = Math.min(draft.width, draft.height)
+          draft = { ...draft, width: side, height: side }
+        }
+      }
       if (!draft || draft.width < 4 || draft.height < 4 || !viewport) return
       onRectangle(viewportRectToPdf(viewport, {
         left: draft.left,
@@ -2155,6 +2170,51 @@ export const PdfPage = memo(function PdfPage({
     } catch {
       // Ignore malformed destinations.
     }
+  }
+
+  const designingForm = tool in FIELD_SIZES
+
+  /** The same widget while the form is designed. */
+  function renderFieldBox(annotation: PdfWidgetAnnotation, box: ViewerRect) {
+    const flags = Number(annotation.fieldFlags) || 0
+    const kind = annotation.fieldType === 'Tx' ? 'text'
+      : annotation.fieldType === 'Ch' ? (annotation.combo ? 'dropdown' : 'list')
+        : annotation.checkBox ? 'checkbox' : annotation.radioButton ? 'radio' : null
+    if (!kind || !viewport) return null
+    const required = Boolean(flags & 2)
+    const field: FormFieldTarget = {
+      kind,
+      ref: annotation.id,
+      settings: {
+        name: annotation.fieldName,
+        tooltip: annotation.alternativeText || '',
+        required,
+        multiline: Boolean(annotation.multiLine),
+        maxLength: Number(annotation.maxLen) || null,
+        align: (['Left', 'Center', 'Right'] as const)[Number(annotation.textAlignment) || 0],
+        options: annotation.options?.map((option) => option.displayValue || option.exportValue),
+        editable: Boolean(flags & FIELD_FLAG_EDITABLE_COMBO),
+        multiselect: Boolean(annotation.multiSelect),
+      },
+    }
+    return (
+      <FormFieldBox
+        // A new place means the document was changed: drop the drag's own position.
+        key={`${annotation.id}:${Math.round(box.left)}:${Math.round(box.top)}:${Math.round(box.width)}:${Math.round(box.height)}`}
+        box={box}
+        name={annotation.fieldName}
+        required={required}
+        page={viewport}
+        onOpen={() => onCommentAction(annotation.id, { action: 'field', change: 'edit', field })}
+        onDelete={() => onCommentAction(annotation.id, { action: 'field', change: 'delete', field })}
+        onMove={(moved) => onCommentAction(annotation.id, {
+          action: 'field',
+          change: 'move',
+          field,
+          rect: viewportRectToPdf(viewport, { left: moved.left, top: moved.top, right: moved.left + moved.width, bottom: moved.top + moved.height }),
+        })}
+      />
+    )
   }
 
   /**
@@ -2389,7 +2449,7 @@ export const PdfPage = memo(function PdfPage({
     <div className="page-stage" style={{ minHeight: 'auto' }}>
       <div
         ref={surfaceRef}
-        className={cx('page-surface', `tool-${tool}`, selectingObjectRegion && 'is-selecting-object', !pageVisualReady && 'is-page-transitioning')}
+        className={cx('page-surface', `tool-${tool}`, designingForm && 'is-designing-form', selectingObjectRegion && 'is-selecting-object', !pageVisualReady && 'is-page-transitioning')}
         style={{ width: displayedViewport?.width || viewport.width, height: displayedViewport?.height || viewport.height }}
         aria-busy={!pageVisualReady}
         onClick={handleClick}
@@ -2441,7 +2501,7 @@ export const PdfPage = memo(function PdfPage({
               return <button key={annotation.id} type="button" className="pdf-link" style={box} title={annotation.url || 'Go to linked page'} onClick={(event) => { event.stopPropagation(); followAnnotation(annotation) }}><ExternalLink size={10} /></button>
             }
             if (annotation.subtype === 'Widget' && annotation.fieldName && !annotation.hidden) {
-              return renderFormField(annotation as PdfWidgetAnnotation, box)
+              return designingForm ? renderFieldBox(annotation as PdfWidgetAnnotation, box) : renderFormField(annotation as PdfWidgetAnnotation, box)
             }
             return null
           })}

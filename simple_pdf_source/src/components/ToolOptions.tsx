@@ -1,5 +1,5 @@
 import {
-  Crop, EyeOff, Hand, Highlighter, ImagePlus, Link2, MousePointer2, PanelRight, Pencil, Ruler, Shapes, Signature, Square, SquareDashed, Stamp, StickyNote, Strikethrough, TextCursorInput, TextSelect, Type, Underline, X,
+  ChevronsUpDown, CircleDot, Crop, EyeOff, Hand, Highlighter, ImagePlus, Link2, List, MousePointer2, PanelRight, Pencil, Ruler, Shapes, Signature, Square, SquareCheck, SquareDashed, Stamp, StickyNote, Strikethrough, TextCursorInput, TextSelect, Type, Underline, X,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { COMMENT_COLORS, STAMPS } from '../lib/comments'
@@ -55,6 +55,14 @@ const TOOLS: Record<ToolGroup, Array<{ tool: ToolMode; label: string; name: stri
     { tool: 'addText', label: 'Add text (T)', name: 'Add text', icon: Type, showName: true },
     { tool: 'sign', label: 'Sign document', name: 'Sign', icon: Signature, showName: true },
   ],
+  form: [
+    { tool: 'fieldText', label: 'Add a text field', name: 'Text field', icon: TextCursorInput, showName: true },
+    { tool: 'fieldCheckbox', label: 'Add a check box', name: 'Check box', icon: SquareCheck, showName: true },
+    { tool: 'fieldRadio', label: 'Add a choice of which one can be picked', name: 'Option button', icon: CircleDot, showName: true },
+    { tool: 'fieldDropdown', label: 'Add a dropdown', name: 'Dropdown', icon: ChevronsUpDown, showName: true },
+    { tool: 'fieldList', label: 'Add a list', name: 'List', icon: List, showName: true },
+    { tool: 'select', label: 'Fill in the form to try it', name: 'Try it', icon: Hand, showName: true },
+  ],
   redact: [
     { tool: 'redact', label: 'Mark an area', name: 'Mark area', icon: SquareDashed, showName: true },
     { tool: 'redactText', label: 'Mark selected text', name: 'Mark text', icon: TextSelect, showName: true },
@@ -73,6 +81,11 @@ const HINTS: Partial<Record<ToolMode, string>> = {
   note: 'Click where the note belongs',
   stamp: 'Click the page to place the stamp',
   sign: 'Choose a signature, then click the page',
+  fieldText: 'Click or drag where the field belongs; click a field to change it',
+  fieldCheckbox: 'Click where the check box belongs; click a field to change it',
+  fieldRadio: 'Add one button for each choice, with the same question',
+  fieldDropdown: 'Click or drag where the dropdown belongs; click a field to change it',
+  fieldList: 'Click or drag where the list belongs; click a field to change it',
   redact: 'Drag over what must be removed',
   redactText: 'Select the text that must be removed',
   measureDistance: 'Drag from one point to the other; hold Shift for a straight line',

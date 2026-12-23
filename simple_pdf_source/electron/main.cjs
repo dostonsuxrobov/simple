@@ -439,6 +439,10 @@ async function applyMutation(data, operation) {
       changeLink(pdfDoc, { ...operation, ref: parseRef(operation.ref) })
       break
     }
+    case 'form-field': {
+      await require('./form-design.cjs').changeField(pdfDoc, operation)
+      return pdfDoc.save({ useObjectStreams: true, updateFieldAppearances: false })
+    }
     case 'header-footer': {
       await addHeaderFooter(pdfDoc, operation, markHelpers(pdfDoc))
       break

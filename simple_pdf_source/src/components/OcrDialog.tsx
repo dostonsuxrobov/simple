@@ -69,7 +69,9 @@ export function OcrDialog({
   const [checkError, setCheckError] = useState('')
   const [languages, setLanguages] = useState<OcrLanguageAsset[] | null>(null)
   const [assetError, setAssetError] = useState('')
-  const [language, setLanguage] = useState('eng')
+  const [language, setLanguage] = useState(() => readOcrLanguage().split('+')[0])
+  // A document in two languages, such as a form in Russian and English.
+  const [secondLanguage, setSecondLanguage] = useState(() => readOcrLanguage().split('+')[1] ?? '')
   const [replaceExisting, setReplaceExisting] = useState(false)
   const [moreOpen, setMoreOpen] = useState(false)
   // The only place "Do this automatically" (ticked in the Edit-mode offer) can be turned off again.
@@ -85,10 +87,10 @@ export function OcrDialog({
     preflightOcrAssets().then((manifest) => {
       if (!active) return
       setLanguages(manifest.languages)
-      const preferred = manifest.languages.some((item) => item.code === 'eng') ? 'eng' : manifest.languages[0]?.code
-      if (preferred && preferred !== 'eng') setLanguage(preferred)
-      // Start the engine while the options are read.
-      if (preferred && !running) void warmUpOcr(preferred)
+      const included = (code: string) => manifest.languages.some((item) => item.code === code)
+      if (!included(language)) setLanguage(included('eng') ? 'eng' : manifest.languages[0]?.code ?? 'eng')
+      else if (!running && (!secondLanguage || included(secondLanguage))) void warmUpOcr(readOcrLanguage()) // Start the engine while the options are read.
+      if (secondLanguage && !included(secondLanguage)) setSecondLanguage('')
     }).catch((error) => {
       if (active) setAssetError(errorMessage(error))
     })
@@ -157,7 +159,9 @@ export function OcrDialog({
 
   function submit() {
     if (!canRecognize) return
-    onRecognize({ scope, pages: candidates, explicit, language, replaceExisting: showReplace && replaceExisting })
+    const chosen = secondLanguage && secondLanguage !== language ? `${language}+${secondLanguage}` : language
+    writeOcrLanguage(chosen)
+    onRecognize({ scope, pages: candidates, explicit, language: chosen, replaceExisting: showReplace && replaceExisting })
   }
 
   function handleKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
@@ -240,9 +244,16 @@ export function OcrDialog({
             <div className="ocr-language">
               <span>Language</span>
               {languages && languages.length > 1 ? (
-                <select aria-label="Recognition language" value={language} onChange={(event) => setLanguage(event.target.value)}>
-                  {languages.map((item) => <option key={item.code} value={item.code}>{item.label}</option>)}
-                </select>
+                <>
+                  <select aria-label="Recognition language" value={language} onChange={(event) => setLanguage(event.target.value)}>
+                    {languages.map((item) => <option key={item.code} value={item.code}>{item.label}</option>)}
+                  </select>
+                  <span>and</span>
+                  <select aria-label="Second language" value={secondLanguage === language ? '' : secondLanguage} onChange={(event) => setSecondLanguage(event.target.value)}>
+                    <option value="">No other</option>
+                    {languages.filter((item) => item.code !== language).map((item) => <option key={item.code} value={item.code}>{item.label}</option>)}
+                  </select>
+                </>
               ) : (
                 <strong>{selectedLanguage?.label ?? 'English'}</strong>
               )}
@@ -295,6 +306,26 @@ export function OcrDialog({
       </div>
     </div>
   )
+}
+
+const OCR_LANGUAGE_KEY = 'simple:ocr:language'
+
+/** The language used last, or two joined with '+'. */
+export function readOcrLanguage() {
+  try {
+    const stored = localStorage.getItem(OCR_LANGUAGE_KEY) ?? ''
+    return /^[a-z]{3}(_[a-z]+)?(\+[a-z]{3}(_[a-z]+)?)?$/.test(stored) ? stored : 'eng'
+  } catch {
+    return 'eng'
+  }
+}
+
+function writeOcrLanguage(language: string) {
+  try {
+    localStorage.setItem(OCR_LANGUAGE_KEY, language)
+  } catch {
+    // Storage unavailable: the choice applies to this window only.
+  }
 }
 
 const AUTO_OCR_KEY = 'simple:ocr:auto-on-edit'

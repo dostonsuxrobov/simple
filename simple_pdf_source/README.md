@@ -35,6 +35,7 @@ A local-first PDF reader and editor. It is the PDF module of the Simple desktop 
 
 ### Fill, sign and protect
 
+- **Forms**: put text fields, check boxes, option buttons, dropdowns and lists on a page; click one to change it, drag to move, pull its corner to resize. Forms made with Adobe LiveCycle can be filled in but not changed.
 - Fill in forms; place a drawn, typed or imported signature picture. This is not a certificate signature.
 - Redact: mark areas or text, then remove what is under them from the file: text, picture pixels, form values and comments. Drawings that a mark touches are removed as well unless you choose otherwise. The document title and bookmarks are not checked for you.
 - Remove hidden information: properties, attachments and scripts.
@@ -45,7 +46,7 @@ A local-first PDF reader and editor. It is the PDF module of the Simple desktop 
 
 - Open PDF, Word, OpenDocument, RTF, spreadsheets, Markdown, HTML, text and pictures (PNG, JPEG, WebP, GIF, BMP, TIFF, SVG, AVIF). An installed LibreOffice or Microsoft Office gives closer results for office files and is needed for presentations and old `.doc` files. The source file is never changed.
 - Export as PDF, PNG, JPEG, WebP, Word, text, Markdown or HTML, for all or chosen pages.
-- Scan & OCR recognises English text in scanned pages on this computer, makes it searchable and lets you correct words in the picture.
+- Scan & OCR recognises text in scanned pages on this computer, in English, Russian, Ukrainian, Kazakh, Uzbek (Latin and Cyrillic), Turkish, Spanish, French, German, Italian, Portuguese and Polish, or two of them together, makes it searchable and lets you correct words in the picture.
 - Compare two PDFs side by side, with removed and added words marked.
 - Print with a preview: printer, pages, paper, orientation, margins, colour, both sides, copies and scaling. Unsaved edits are printed too.
 
@@ -60,7 +61,7 @@ A local-first PDF reader and editor. It is the PDF module of the Simple desktop 
 - PDF text is positioned drawing, not paragraphs: editing a box does not push other text along. Word, Markdown and HTML exports are readable, not exact copies of the layout.
 - A password-protected PDF opens with its password. Saving writes an unprotected copy and leaves the original alone; one that cannot be unlocked stays read-only.
 - Changes to a digitally signed PDF are saved as a copy, because they would make its signature invalid. The signed original is kept.
-- No certificate signing, form design, accessibility tagging, or OCR languages other than English.
+- No accessibility tagging; no text recognition for Arabic, Chinese, Japanese or Korean.
 
 `ACROBAT_COMPARISON.md` is a dated comparison from before many of these functions existed.
 

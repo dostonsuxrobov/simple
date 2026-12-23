@@ -11,15 +11,27 @@ const require = createRequire(import.meta.url)
 // node_modules and emitted as dist/ocr/** at build time (served from memory in
 // dev), so no generated binaries enter the source tree. The engine wrapper
 // relies on behaviour verified against these exact versions.
+const OCR_LANGUAGES = [
+  ['eng', 'English'],
+  ['rus', 'Russian'],
+  ['ukr', 'Ukrainian'],
+  ['kaz', 'Kazakh'],
+  ['uzb', 'Uzbek (Latin)'],
+  ['uzb_cyrl', 'Uzbek (Cyrillic)'],
+  ['tur', 'Turkish'],
+  ['spa', 'Spanish'],
+  ['fra', 'French'],
+  ['deu', 'German'],
+  ['ita', 'Italian'],
+  ['por', 'Portuguese'],
+  ['pol', 'Polish'],
+].map(([code, label]) => ({ code, label, packageName: `@tesseract.js-data/${code}`, folder: '4.0.0_best_int' }))
 const OCR_PINNED_VERSIONS: Record<string, string> = {
   'tesseract.js': '7.0.0',
   'tesseract.js-core': '7.0.0',
-  '@tesseract.js-data/eng': '1.0.0',
+  ...Object.fromEntries(OCR_LANGUAGES.map(({ packageName }) => [packageName, '1.0.0'])),
 }
 const OCR_CORE_FILE = 'tesseract-core-simd-lstm.wasm.js'
-const OCR_LANGUAGES = [
-  { code: 'eng', label: 'English', packageName: '@tesseract.js-data/eng', folder: '4.0.0_best_int' },
-]
 
 const OCR_NOTICE = `Text recognition (OCR) components shipped with Simple
 
