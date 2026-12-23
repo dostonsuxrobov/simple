@@ -3,8 +3,7 @@
 // as you type (underline, right-click suggestion, Ignore all, the switch), Insert >
 // Page number (in the footer on every page of the exported PDF), the Paragraph
 // dialog (values survive DOCX save and reopen) and the font box (an installed font
-    // An installed font is drawn from the system, without a second copy in document.fonts.
-    await w2.until(`(()=>{const c=document.createElement('canvas').getContext('2d');const wide=(f)=>{c.font='40px '+f;return c.measureText('Simple, iiii WWWW').width};return Math.abs(wide('"${OTHER_FONT}", serif')-wide('serif'))>1&&wide('"${OTHER_FONT}", serif')===wide('"${OTHER_FONT}", monospace')})()`, `${OTHER_FONT} drawn by the new window`, 15_000);
+// outside the curated list is chosen, saved, reopened and loaded by the new window).
 //
 // Run `npm run build:web` first, or point SIMPLE_DOCS_DIST at another build.
 // SIMPLE_SMOKE_OUT picks the work folder (default tmp/word-features-smoke). Windows
@@ -316,7 +315,8 @@ try {
     const family = await w2.evaluate(`${H}.getDocument().blocks.filter(b=>b.kind==='paragraph').flatMap(b=>b.runs).find(r=>r.text.startsWith('She said')).style.fontFamily`);
     assert.equal(family.split(',')[0].trim(), OTHER_FONT);
     // The new window asked for the recent font at startup, so the editor shows the font itself.
-    await w2.until(`[...document.fonts].some(f=>f.family.replace(/["']/g,'')==='${OTHER_FONT}'&&f.status==='loaded')`, `${OTHER_FONT} loaded by the new window`, 15_000);
+    // An installed font is drawn from the system, without a second copy in document.fonts.
+    await w2.until(`(()=>{const c=document.createElement('canvas').getContext('2d');const wide=(f)=>{c.font='40px '+f;return c.measureText('Simple, iiii WWWW').width};return Math.abs(wide('"${OTHER_FONT}", serif')-wide('serif'))>1&&wide('"${OTHER_FONT}", serif')===wide('"${OTHER_FONT}", monospace')})()`, `${OTHER_FONT} drawn by the new window`, 15_000);
     w2.socket.close();
   });
 } finally {
