@@ -2616,6 +2616,8 @@ export default function App() {
       const result = await window.simple.changeProtection(documentFile.protection?.id ?? null, options, permissionsPassword)
       if (result.status === 'wrong-password') return 'That is not the password for the restrictions.'
       const protection = result.protection ?? undefined
+      // The recovery store keeps the copy before the last one, which may be readable without a password.
+      await journalRef.current?.clear()
       window.simple.keepProtection(protection?.id ?? null)
       setDocumentFile((current) => current && { ...current, protection })
       fileBytesRef.current = null

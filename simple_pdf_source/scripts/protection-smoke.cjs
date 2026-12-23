@@ -117,6 +117,24 @@ app.whenReady().then(async () => {
     assert.equal(await status(source, ''), 'none')
     assert.equal(await js("document.querySelector('.document-notice') === null"), true)
 
+    // The first password of a document with unsaved changes: its readable recovery copy goes at once.
+    const manifests = () => recovery().filter((file) => file.endsWith('manifest.json')).map((file) => fs.readFileSync(file, 'utf8')).join()
+    const copied = async (part) => { const end = Date.now() + 20_000; while (!manifests().includes(part)) { if (Date.now() > end) throw new Error(`no ${part}: ${manifests()}`); await pause(100) } }
+    await button('Duplicate')
+    await copied('base.pdf')
+    await button('Protect')
+    await dialogOpen('Protect with a password')
+    await type('first')
+    await press('Tab')
+    await type('first')
+    await press('Enter')
+    await toast('protected from the next save on')
+    await copied('base.sealed')
+    assert.deepEqual(recovery().filter((file) => /base\.pdf|edits\.json/.test(file)), [])
+    await press('s', 2)
+    await toast('Saved with its password')
+    assert.equal(await status(source, 'first'), 'unlocked')
+
     // A restricted file: its restrictions stay, and Save makes a copy.
     window.webContents.send('file:open-external', restricted)
     const first = window
