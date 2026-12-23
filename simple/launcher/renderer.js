@@ -159,6 +159,20 @@ $('#combine-save').addEventListener('click', async () => {
   }
   finally { combining = false; renderCombine() }
 })
+const passwordDialog = $('#password-dialog')
+window.simpleLauncher.onPasswordWanted((name, wrong, answer) => {
+  $('#password-text').textContent = `“${name}” is password-protected. Enter its password to add it. The combined PDF has no password.`
+  $('#password-wrong').hidden = !wrong
+  $('#password-input').value = ''
+  passwordDialog.returnValue = ''
+  passwordDialog.addEventListener('close', () => {
+    answer(passwordDialog.returnValue === 'open' ? $('#password-input').value : null)
+    $('#password-input').value = ''
+  }, { once: true })
+  passwordDialog.showModal()
+  $('#password-input').focus()
+})
+$('#password-cancel').addEventListener('click', () => passwordDialog.close())
 window.simpleLauncher.onCombineProgress(({ index, total, name }) => combineMessage(`Preparing file ${index + 1} of ${total}: ${name}`))
 
 function showStatus(message, kind = 'ok') {

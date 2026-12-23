@@ -64,7 +64,7 @@ test('a protected document is only copied encrypted, and asks for its password a
   journal.changed()
   await journal.flush()
   const { parts } = calls[0][1]
-  assert.deepEqual(parts.map((part) => part.name), ['base.sealed', 'edits.sealed', 'protection.pdf'])
+  assert.deepEqual([...parts].map((part) => part.name), ['base.sealed', 'edits.sealed', 'protection.pdf'])
   assert.equal(new TextDecoder().decode(parts[1].data).includes('overlays'), false)
   const protection = { id: 'p', needsPassword: true, mayEdit: true, locked: false }
   const restored = await readRecovered({ parts }, async () => null, async (envelope, sealed) => ({ parts: sealed.map(flip), protection }))

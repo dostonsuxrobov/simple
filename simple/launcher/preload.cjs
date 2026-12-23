@@ -12,6 +12,9 @@ contextBridge.exposeInMainWorld('simpleLauncher', {
     ipcRenderer.on('launcher:combine-progress', listener)
     return () => ipcRenderer.removeListener('launcher:combine-progress', listener)
   },
+  onPasswordWanted: (callback) => {
+    ipcRenderer.on('launcher:password-wanted', (_event, { id, name, wrong }) => callback(name, wrong, (password) => ipcRenderer.send('launcher:password-answer', id, password)))
+  },
   recent: () => ipcRenderer.invoke('launcher:recent'),
   forgetRecent: (filePath) => ipcRenderer.invoke('launcher:recent-forget', filePath),
   launchMode: (mode) => ipcRenderer.invoke('launcher:launch-mode', mode),

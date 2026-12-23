@@ -272,6 +272,40 @@ test('PDFs with only a permissions password combine like the PDF workspace opens
   } finally { await removeScratch(dir) }
 })
 
+test('protected PDF, Word and OpenDocument files combine with the password the user enters', async () => {
+  const { outfile } = await workerBundle()
+  const dir = await scratch('passwords')
+  try {
+    const plain = await PDFDocument.create()
+    plain.addPage([300, 400])
+    const locked = path.join(dir, 'locked.pdf')
+    await fs.writeFile(locked, await mupdfEncrypt(await plain.save(), 'encrypt=aes-256,owner-password=owner,user-password=secret'))
+    const sheet = path.join(dir, 'sheet.ods')
+    const XLSX = require('../../simple_calc_source/node_modules/xlsx')
+    const book = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([['Budget', 5]]), 'One')
+    const { encryptOdf } = require('../../simple_doc_source/tests/odf-fixtures.cjs')
+    await fs.writeFile(sheet, await encryptOdf(XLSX.write(book, { type: 'buffer', bookType: 'ods' }), 'odf'))
+    const word = path.join(dir, 'letter.docx')
+    const zip = new JSZip()
+    zip.file('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>')
+    zip.file('_rels/.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>')
+    zip.file('word/document.xml', '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Dear reader</w:t></w:r></w:p></w:body></w:document>')
+    await fs.writeFile(word, require('../../simple_pdf_source/node_modules/officecrypto-tool').encrypt(await zip.generateAsync({ type: 'nodebuffer' }), { password: 'word' }))
+
+    const asked = []
+    const answers = ['nope', 'secret', 'odf', 'word']
+    const printed = []
+    const printHtml = async (html) => { printed.push(html); const page = await PDFDocument.create(); page.addPage(); return page.save() }
+    const run = (askPassword) => runCombine([{ path: locked }, { path: sheet }, { path: word }], () => {}, { workerPath: outfile, printHtml, askPassword })
+    const combined = await run(async (name, wrong) => { asked.push([name, wrong]); return answers.shift() })
+    assert.equal(combined.pageCount, 3)
+    assert.deepEqual(asked, [['locked.pdf', false], ['locked.pdf', true], ['sheet.ods', false], ['letter.docx', false]])
+    assert.match(printed.join(), /Budget[\s\S]*Dear reader/)
+    await assert.rejects(run(async () => null), (error) => error.code === 'PASSWORD_REQUIRED' && /^locked\.pdf: /.test(error.message))
+  } finally { await removeScratch(dir) }
+})
+
 test('internal links point at the copied pages, links to pages left out are removed, and no unselected page comes along', async () => {
   const dir = await scratch('links')
   try {

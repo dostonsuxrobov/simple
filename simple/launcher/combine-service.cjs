@@ -10,6 +10,7 @@ const { addImagePage } = require('../../simple_pdf_source/electron/image-to-pdf.
 const { CombineError, legacyFormatError, readError } = require('./combine-policy.cjs')
 const { docxPrintJobs, sniffContainer, spreadsheetPrintJobs } = require('./combine-native.cjs')
 const { prepareLegacySheetPreview } = require('./legacy-sheet-preview.cjs')
+const { EXCEL_DEFAULT_PASSWORD, officeOpener } = require('../../simple_pdf_source/electron/office-unlock.cjs')
 
 const WORD_EXTENSIONS = new Set(['.doc', '.docx'])
 const SHEET_EXTENSIONS = new Set(['.xls', '.xlsx', '.ods'])
@@ -84,6 +85,21 @@ async function printJobs(jobs, printHtml) {
     for (const page of pages) output.addPage(page)
   }
   return output
+}
+
+/**
+ * Asks for the password of a file until one fits.
+ * @param {string} name
+ * @param {(password: string) => Promise<Uint8Array|null>} open null: the password does not fit
+ * @param {(name: string, wrong: boolean) => Promise<string|null>} askPassword null: the user cancelled
+ */
+async function openWithPassword(name, open, askPassword) {
+  for (let wrong = false; ; wrong = true) {
+    const password = await askPassword(name, wrong)
+    if (password === null) throw new CombineError('PASSWORD_REQUIRED', 'This file is password-protected and no password was entered, so nothing was combined.')
+    const plain = password ? await open(password) : null
+    if (plain) return plain
+  }
 }
 
 /**
@@ -282,7 +298,10 @@ async function copyPagesKeepingLinks(output, source, indices) {
  * @param {() => Promise<{available: boolean}>} [options.officeEngineStatus] replaces the engine probe
  * @param {(bytes: Uint8Array) => Promise<Uint8Array>} [options.unlockPdf] removes a permissions-only
  *   encryption (the worker asks the launcher main process, which has MuPDF); without it, every
- *   encrypted PDF is refused
+ *   encrypted PDF is refused; with a password as second argument it opens PDFs that need one, and
+ *   fails with PASSWORD_REQUIRED when that does not fit
+ * @param {(name: string, wrong: boolean) => Promise<string|null>} [options.askPassword] asks the user for
+ *   the password of a file (null: cancelled); without it, files that need one are refused
  * @param {string} [options.title] document title of the combined PDF (default "Combined document")
  * @returns {Promise<{bytes: Buffer, pageCount: number, builtIn: string[]}>} builtIn lists the
  *   files Simple laid out itself
@@ -313,18 +332,34 @@ async function combineFiles(entries, onProgress = () => {}, options = {}) {
       const stat = await fs.stat(entry.path)
       totalBytes += stat.size
       if (!stat.isFile() || !stat.size || stat.size > 256 * 1024 * 1024 || totalBytes > MAX_BYTES) throw new CombineError('TOO_LARGE', 'Files must be nonempty, under 256 MB each and 512 MB together.')
-      const bytes = await fs.readFile(entry.path)
-      const needsEngine = WORD_EXTENSIONS.has(extension) || SHEET_EXTENSIONS.has(extension)
+      let bytes = await fs.readFile(entry.path)
+      let needsEngine = WORD_EXTENSIONS.has(extension) || SHEET_EXTENSIONS.has(extension)
+      if (needsEngine && options.askPassword && (sniffContainer(bytes) === 'zip' || sniffBytes(bytes).kind === 'ooxml-encrypted')) {
+        const open = await officeOpener(bytes)
+        if (open) {
+          bytes = await open(EXCEL_DEFAULT_PASSWORD) || await openWithPassword(name, open, options.askPassword)
+          // What was encrypted is laid out by Simple itself and never handed to another program.
+          needsEngine = false
+        }
+      }
       const converted = await sourcePdf(entry, extension, bytes, needsEngine ? await engineFor() : { available: false }, options)
       let source = converted.pdf
       if (source.isEncrypted) {
         // A PDF that opens without a password (a permissions password only)
         // is unlocked in memory, as the PDF workspace does; one that needs a
-        // password is refused.
+        // password opens with the one the user enters.
         if (extension !== '.pdf' || typeof options.unlockPdf !== 'function') {
           throw new CombineError('ENCRYPTED', 'This PDF is protected. Open it in Simple, save a copy, then add the copy.')
         }
-        source = await PDFDocument.load(await options.unlockPdf(bytes))
+        const unlocked = await options.unlockPdf(bytes).catch((error) => {
+          if (error?.code !== 'PASSWORD_REQUIRED') throw error
+          if (!options.askPassword) throw new CombineError('ENCRYPTED', error.message)
+          return openWithPassword(name, (password) => options.unlockPdf(bytes, password).catch((failure) => {
+            if (failure?.code === 'PASSWORD_REQUIRED') return null
+            throw failure
+          }), options.askPassword)
+        })
+        source = await PDFDocument.load(unlocked)
         if (source.isEncrypted) throw new CombineError('ENCRYPTED', 'This PDF is protected. Open it in Simple, save a copy, then add the copy.')
       }
       const form = source.getForm()

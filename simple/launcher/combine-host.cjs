@@ -70,14 +70,15 @@ function loadMupdf() {
 
 /**
  * Removes encryption from a PDF that opens without a password (a
- * permissions or "owner" password only), as the PDF workspace does when it
- * opens one: MuPDF writes an unencrypted copy in memory. The file on disk is
+ * permissions or "owner" password only) or with the one given, as the PDF
+ * workspace does when it opens one: MuPDF writes an unencrypted copy in memory. The file on disk is
  * never touched.
  * @param {Uint8Array} bytes the encrypted PDF
+ * @param {string} [password]
  * @returns {Promise<Uint8Array>} the same pages without encryption
- * @throws {CombineError} ENCRYPTED when the PDF needs a password to open, or MuPDF can't read it
+ * @throws {CombineError} PASSWORD_REQUIRED when the PDF needs another password to open, ENCRYPTED when MuPDF can't read it
  */
-async function unlockPdfBytes(bytes) {
+async function unlockPdfBytes(bytes, password = '') {
   const mupdf = await loadMupdf()
   let document = null
   try {
@@ -86,8 +87,8 @@ async function unlockPdfBytes(bytes) {
     throw new CombineError('ENCRYPTED', "Simple can't read this protected PDF. Open it in Simple, save a copy, then add the copy.", { technical: String(error?.message || error) })
   }
   try {
-    if (document.needsPassword() && !document.authenticatePassword('')) {
-      throw new CombineError('ENCRYPTED', 'This PDF needs a password to open. Open it in Simple with its password, save a copy, then add the copy.')
+    if (document.needsPassword() && !document.authenticatePassword(password)) {
+      throw new CombineError('PASSWORD_REQUIRED', 'This PDF needs a password to open. Open it in Simple with its password, save a copy, then add the copy.')
     }
     return new Uint8Array(document.saveToBuffer('encrypt=none').asUint8Array())
   } finally {
@@ -117,7 +118,9 @@ function workerError(value) {
  * @param {(html: string, options: object) => Promise<Uint8Array>} [options.printHtml] the hardened
  *   html-to-pdf printer; without it, files that need Simple's own layout fail with a clear message
  * @param {(bytes: Uint8Array) => Promise<Uint8Array>} [options.unlockPdf] removes a permissions-only
- *   encryption (default: unlockPdfBytes); a PDF that needs a password is refused either way
+ *   encryption, or opens a PDF with the password given (default: unlockPdfBytes)
+ * @param {(name: string, wrong: boolean) => Promise<string|null>} [options.askPassword] asks the user for the
+ *   password of a file; without it, files that need one are refused
  * @param {string} [options.title] the combined PDF's document title (default "Combined document")
  * @param {string} [options.workerPath] worker script (default: the bundled modules/shared/combine-worker.cjs)
  * @param {number} [options.timeoutMs=600000]
@@ -125,7 +128,7 @@ function workerError(value) {
  * @throws {CombineError} with the worker's code and message
  */
 function runCombine(entries, onProgress, options = {}) {
-  const worker = new Worker(options.workerPath || defaultWorkerPath(), { workerData: { entries, title: options.title } })
+  const worker = new Worker(options.workerPath || defaultWorkerPath(), { workerData: { entries, title: options.title, canAsk: typeof options.askPassword === 'function' } })
   const unlockPdf = typeof options.unlockPdf === 'function' ? options.unlockPdf : unlockPdfBytes
   return new Promise((resolve, reject) => {
     let settled = false
@@ -147,9 +150,13 @@ function runCombine(entries, onProgress, options = {}) {
         if (!settled) worker.postMessage({ printed: { id, error: serializeError(error) } })
       }
     }
-    const unlock = async ({ id, bytes }) => {
+    const ask = async ({ id, name, wrong }) => {
+      const password = await Promise.resolve(options.askPassword(name, wrong)).catch(() => null)
+      if (!settled) worker.postMessage({ answered: { id, password: typeof password === 'string' ? password : null } })
+    }
+    const unlock = async ({ id, bytes, password }) => {
       try {
-        const unlocked = await unlockPdf(bytes)
+        const unlocked = await unlockPdf(bytes, password)
         if (!settled) worker.postMessage({ unlocked: { id, bytes: unlocked } })
       } catch (error) {
         if (!settled) worker.postMessage({ unlocked: { id, error: serializeError(error) } })
@@ -159,6 +166,7 @@ function runCombine(entries, onProgress, options = {}) {
       if (message.progress) onProgress?.(message.progress)
       else if (message.print) void print(message.print)
       else if (message.unlock) void unlock(message.unlock)
+      else if (message.ask) void ask(message.ask)
       else if (message.error) finish(workerError(message.error))
       else if (message.result) finish(null, message.result)
     })

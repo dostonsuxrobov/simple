@@ -73,6 +73,25 @@ async function buildInfo() {
   }
 }
 
+/** Combine reads one file after the other, so at most one password is being asked for. */
+let passwordQuestion = null
+let passwordQuestions = 0
+function askPassword(sender, name, wrong) {
+  return new Promise((resolve) => {
+    if (sender.isDestroyed()) { resolve(null); return }
+    const id = passwordQuestions += 1
+    const answer = (password) => {
+      passwordQuestion = null
+      sender.removeListener('destroyed', gone)
+      resolve(typeof password === 'string' ? password : null)
+    }
+    const gone = () => answer(null)
+    sender.once('destroyed', gone)
+    passwordQuestion = { id, sender, answer }
+    sender.send('launcher:password-wanted', { id, name, wrong })
+  })
+}
+
 function registerIpc() {
   ipcMain.handle('launcher:info', buildInfo)
   ipcMain.handle('launcher:combine-add', async (event, paths) => {
@@ -89,6 +108,9 @@ function registerIpc() {
     } catch (error) {
       return { entries: [], skipped: [], ...combineFailure(error) }
     }
+  })
+  ipcMain.on('launcher:password-answer', (event, id, password) => {
+    if (passwordQuestion?.id === id && passwordQuestion.sender === event.sender) passwordQuestion.answer(password)
   })
   ipcMain.handle('launcher:combine-save', async (event, entries) => {
     if (combineBusy) return combineFailure(new CombineError('BUSY', 'Wait for the current PDF to finish.'))
@@ -109,7 +131,8 @@ function registerIpc() {
         if (!event.sender.isDestroyed()) event.sender.send('launcher:combine-progress', progress)
       }, {
         printHtml: (html, options) => printHtmlToPdf(html, options),
-        unlockPdf: (bytes) => unlockPdfBytes(bytes),
+        unlockPdf: (bytes, password) => unlockPdfBytes(bytes, password),
+        askPassword: (name, wrong) => askPassword(event.sender, name, wrong),
         title: path.basename(target, path.extname(target)),
       })
       await atomicWrite(target, combined.bytes)

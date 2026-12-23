@@ -60,6 +60,16 @@
       <div class="combine-footer"><button id="combine-add" class="secondary">Add files</button><button id="combine-open-skipped" class="text-button" hidden>Open in Simple</button><span id="combine-count">0 files</span><button id="combine-save" class="primary" disabled>Save combined PDF</button></div>
     </dialog>
 
+    <dialog id="password-dialog" aria-labelledby="password-title">
+      <form method="dialog">
+        <h2 id="password-title">Password required</h2>
+        <p id="password-text"></p>
+        <input id="password-input" type="password" aria-label="Password" autocomplete="off">
+        <p id="password-wrong" role="alert" hidden>That password is incorrect.</p>
+        <div class="combine-footer"><button id="password-cancel" type="button" class="secondary">Cancel</button><button class="primary" value="open">Open</button></div>
+      </form>
+    </dialog>
+
     <script src="./renderer.js"></script>
   </body>
 </html>
