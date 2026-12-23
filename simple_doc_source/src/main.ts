@@ -9,11 +9,11 @@ import {
   canCommitPrintPreview,
   cleanErrorMessage,
   describeFidelityItems,
-  describeReviewItems,
   documentContentKey,
   documentExportDisabled,
   isMissingFileError,
   isModalBlockedShortcut,
+  keptReviewItems,
   nextPrintPreviewGeneration,
   notificationDuration,
   openErrorMessage,
@@ -23,9 +23,10 @@ import {
   scanDocxFidelity,
   UNCHECKED_ITEM,
   type FidelityItem,
-  type ReviewSummary,
 } from "./ui-guards.js";
 import { carryPackageParts, prepareDocxForEditor } from "./docx-package.ts";
+import { adoptReview, markForExport, ReviewReader, writeReview, type Review } from "./docx-review.ts";
+import * as reviewRules from "./review-rules.ts";
 import { hasCroppedPictures, normalizeDocumentImages, renderEditedPictures } from "./exporters/images.js";
 import { importDocument, type ImportFormat } from "./importers/index.ts";
 import { imageNaturalSize, sniffImageType } from "./importers/images.ts";
@@ -228,7 +229,6 @@ document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
         <div class="modal-icon">${icons.file}</div>
         <h2 id="close-title">Save your changes?</h2>
         <p>Your latest edits to <strong id="close-document-name">this document</strong> have not been saved.</p>
-        <p class="modal-note" id="close-review-note" hidden></p>
         <div class="modal-actions"><button id="cancel-close">Cancel</button><button id="discard-close">Discard</button><button class="modal-primary" id="save-close">Save</button></div>
       </div>
     </div>
@@ -418,6 +418,8 @@ let originalDocument: DocumentSnapshot & { data: Uint8Array; sourceData?: Uint8A
 /** The Word package behind this document: what the editor does not hold is copied from it on export. */
 let packageSource: Uint8Array | null = null;
 let carryFailed = false;
+/** What the last export could not write of the comments and suggestions. */
+let reviewLeftOut = { failed: false, untracked: 0 };
 /** A PDF of the document, with notes about pictures it could not include. */
 type PdfResult = { data: Uint8Array; warnings: string[] };
 let cachedDocumentPdf: DocumentSnapshot & PdfResult | null = null;
@@ -437,8 +439,6 @@ let contentCheckTimer: number | null = null;
 const contentKeys = new WeakMap<object, string>();
 let loadingDocument = false;
 let documentGeneration = 0;
-/** Review items the user chose to leave out of the saved file. */
-let reviewNotSaved: ReviewSummary | null = null;
 /** Where the open document came from: a writable file, a converted original Simple never overwrites, or recovered work. */
 let documentOrigin: "new" | "file" | "converted" | "recovered" = "new";
 /** The original file on disk (converted originals and recovered copies keep it for dialogs and messages). */
@@ -463,7 +463,15 @@ type SaveBesideSourceBridge = {
 // The system user name for comment authors, once main exposes it (feature-detected).
 type UserNameBridge = { getUserName?: () => Promise<string | null | undefined> | string | null | undefined };
 const docsBridge = window.simpleDocs as SimpleDocsBridge & SaveBesideSourceBridge & UserNameBridge;
-const RECOVERY_REVIEW_PREFIX = "simple-docs:recovery-review:";
+// What scripts/patch-wordcanvas.cjs adds to the engine's own methods (scripts/wordcanvas-patch.md).
+type PatchedHandle = {
+  openDocx(file: ArrayBuffer, prepare?: (document: WordDocument) => Review): Promise<void>;
+  exportDocx(document?: WordDocument): Promise<Blob>;
+  exportPdf(document?: WordDocument): Promise<Blob>;
+  getAcceptedDocument(): WordDocument;
+  setReviewRules(rules: typeof reviewRules): void;
+};
+const patchedHandle = () => handle as unknown as PatchedHandle;
 
 const RECOVERY_IDLE_DELAY_MS = 12_000;
 const RECOVERY_MAX_DELAY_MS = 60_000;
@@ -589,7 +597,6 @@ function escapeHtml(value: string) {
 }
 
 function savedStateLabel() {
-  if (reviewNotSaved) return reviewNotSaved.suggestions && reviewNotSaved.comments ? "Saved without review items" : reviewNotSaved.comments ? "Saved without comments" : "Saved without suggestions";
   return currentPath ? "Saved locally" : "Not saved yet";
 }
 
@@ -612,9 +619,6 @@ function setTitle() {
   titleLabel.textContent = documentName;
   refreshModeChip();
   saveState.textContent = saving ? "Saving…" : dirty ? "Unsaved" : documentOpen ? savedStateLabel() : "Ready";
-  saveState.title = !saving && !dirty && documentOpen && reviewNotSaved
-    ? `The saved file doesn't include ${describeReviewItems(reviewNotSaved)}. Simple can't save comments and suggestions in this version yet.`
-    : "";
   saveState.classList.toggle("is-dirty", dirty);
   saveState.classList.toggle("is-saving", saving);
   const title = `${dirty ? "• " : ""}${documentName} — simple`;
@@ -744,10 +748,6 @@ function closeEditorOverlays() {
   if (document.querySelector(".cw-pop, .cw-menu")) document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
   document.querySelectorAll(".cw-pop, .cw-menu").forEach((element) => element.remove());
   if (document.activeElement instanceof HTMLElement && (editorHost.contains(document.activeElement) || document.activeElement.closest(".cw-float-panel, .cw-float-drawer"))) document.activeElement.blur();
-}
-
-function capitalize(text: string) {
-  return text ? text[0].toUpperCase() + text.slice(1) : text;
 }
 
 function sentence(text: string) {
@@ -920,7 +920,6 @@ function adoptDocumentModel(saved: boolean) {
   lastSeenModel = model;
   lastSeenReview = review;
   contentCleanModel = null;
-  reviewNotSaved = null;
   if (contentCheckTimer !== null) window.clearTimeout(contentCheckTimer);
   contentCheckTimer = null;
   revision += 1;
@@ -973,7 +972,6 @@ async function checkpointRecovery() {
 
   recoveryInFlight = true;
   const checkpointRevision = revision;
-  const review = reviewSummary(handle.getReview());
   let snapshotSaved = false;
   try {
     await window.simpleDocs.saveRecovery({
@@ -984,9 +982,6 @@ async function checkpointRecovery() {
     });
     snapshotSaved = true;
     ownRecoveryExists = true;
-    // The snapshot cannot hold review items; remember that they existed so a
-    // restore can say so instead of dropping them silently.
-    rememberRecoveryReview(sessionId, review);
     // Restored work now lives in this session's snapshot; retire the old entry.
     if (restoredRecoveryId) {
       const adopted = restoredRecoveryId;
@@ -1010,31 +1005,9 @@ async function checkpointRecovery() {
   }
 }
 
-function rememberRecoveryReview(id: string, summary: ReviewSummary) {
-  try {
-    if (summary.total) window.localStorage.setItem(`${RECOVERY_REVIEW_PREFIX}${id}`, JSON.stringify({ suggestions: summary.suggestions, comments: summary.comments }));
-    else window.localStorage.removeItem(`${RECOVERY_REVIEW_PREFIX}${id}`);
-  } catch {
-    // Storage is a courtesy note only; recovery itself does not depend on it.
-  }
-}
-
-function recoveredReviewItems(id: string): ReviewSummary | null {
-  try {
-    const value = JSON.parse(window.localStorage.getItem(`${RECOVERY_REVIEW_PREFIX}${id}`) ?? "null");
-    const count = (raw: unknown) => Math.max(0, Math.floor(Number(raw) || 0));
-    const suggestions = count(value?.suggestions);
-    const comments = count(value?.comments);
-    return suggestions + comments ? { suggestions, comments, total: suggestions + comments } : null;
-  } catch {
-    return null;
-  }
-}
-
 async function forgetRecovery(id: string) {
   try {
     await window.simpleDocs.clearRecovery(id);
-    rememberRecoveryReview(id, reviewSummary(null));
   } catch (error) {
     console.warn("Recovery entry could not be cleared", error);
   }
@@ -1116,6 +1089,7 @@ async function loadPayload(payload: OpenPayload, options: { recoveryId?: string 
   const previousModel = handle.getDocument();
   let importWarnings: string[] = [];
   let unprepared = false;
+  let reader: ReviewReader | null = null;
   loadingDocument = true;
   try {
     if (importFormat) {
@@ -1127,12 +1101,21 @@ async function loadPayload(payload: OpenPayload, options: { recoveryId?: string 
       await (handle as unknown as { preloadFonts?: (document: WordDocument) => Promise<void> }).preloadFonts?.(imported.document);
       handle.setDocument(imported.document);
     } else {
-      const readable = await prepareDocxForEditor(payload.data).catch((error) => {
-        console.warn("Document could not be prepared for the editor", error);
-        unprepared = true;
-        return payload.data;
-      });
-      await handle.openDocx(toArrayBuffer(readable));
+      try {
+        // Comments and tracked changes come in with the text.
+        const review = new ReviewReader();
+        const marked = await prepareDocxForEditor(payload.data, review);
+        await patchedHandle().openDocx(toArrayBuffer(marked), (document) => adoptReview(document, review, authorDisplayName(author)));
+        reader = review;
+      } catch (error) {
+        console.warn("Comments and tracked changes could not be read", error);
+        const readable = await prepareDocxForEditor(payload.data).catch((reason) => {
+          console.warn("Document could not be prepared for the editor", reason);
+          unprepared = true;
+          return payload.data;
+        });
+        await patchedHandle().openDocx(toArrayBuffer(readable));
+      }
     }
   } catch (error) {
     throw new Error(`Simple couldn't read “${payload.name}”. ${sentence(cleanErrorMessage(error, "Its contents are damaged or use a layout the editor doesn't support."))}`);
@@ -1173,17 +1156,17 @@ async function loadPayload(payload: OpenPayload, options: { recoveryId?: string 
   documentNotice.recovery = "";
   documentNotice.tone = textOnlyImport || importWarnings.length ? "warning" : "info";
   if (recovered) {
-    const lostReview = recoveredReviewItems(options.recoveryId!);
-    documentNotice.recovery = `Recovered work from an interrupted session. It opens as a new copy, so ${documentSourcePath ? "the original file stays as it is" : "nothing is overwritten"}; save it to keep it.${lostReview ? ` ${capitalize(describeReviewItems(lostReview))} from that session couldn't be recovered.` : ""}`;
-    documentNotice.tone = lostReview ? "warning" : "info";
+    documentNotice.recovery = `Recovered work from an interrupted session. It opens as a new copy, so ${documentSourcePath ? "the original file stays as it is" : "nothing is overwritten"}; save it to keep it.`;
+    documentNotice.tone = "info";
   } else if (!importFormat) {
     // (An imported file has no package to scan: its import reported what it left out.)
-    // Content the editor drops (comments, tracked changes, charts…) is listed
+    // Content the editor drops (charts, macros, some tracked formatting…) is listed
     // once, and the first save over the original offers a copy instead.
     // (The notice of a template or a macro-enabled document already names its macros.)
     const namedMacros = template || payload.convertedFrom === "docm";
     fidelityScan = scanDocxFidelity(payload.data).then((report) => {
-      const items = report.items.filter((item) => item.kind !== "macros" || !namedMacros);
+      const found = reader ? keptReviewItems(report.items, reader.unkept) : report.items;
+      const items = found.filter((item) => item.kind !== "macros" || !namedMacros);
       return unprepared && !items.some((item) => item.kind === "unchecked") ? [{ ...UNCHECKED_ITEM }, ...items] : items;
     }).catch((error) => {
       // Not knowing is not the same as nothing to lose: saving still offers a copy.
@@ -1311,34 +1294,21 @@ async function chooseOpen() {
   await openWith(() => window.simpleDocs.openFile());
 }
 
-/** The review guard: the file cannot hold comments or suggestions yet, so say so before saving. */
-async function confirmReviewLoss(action: "save" | "export", summary: ReviewSummary, exportLabel = ""): Promise<"accept" | "without" | "cancel"> {
-  const items = describeReviewItems(summary);
-  const them = summary.total === 1 ? "it" : "them";
-  const choices: Choice[] = [{ id: "cancel", label: "Cancel" }];
-  const structuredExport = action === "export" && exportLabel !== "";
-  const withoutLabel = action === "export" ? "Export without suggestions" : summary.suggestions && summary.comments ? "Save without them" : summary.comments ? "Save without comments" : "Save without suggestions";
-  if (!structuredExport) choices.push({ id: "without", label: withoutLabel, primary: !summary.suggestions });
-  if (summary.suggestions) choices.push({ id: "accept", label: action === "save" ? "Accept suggestions and save" : "Accept suggestions and export", primary: true });
-  const comments = summary.comments ? `; ${summary.comments === 1 ? "the comment stays" : "comments stay"} here only until you close this window` : "";
-  const message = action === "save"
-    ? `This document has ${items}. The saved file won't include ${them}${comments}.`
-    : structuredExport
-      ? `This document has ${items}. A ${exportLabel} export can't show pending suggestions, so accept them first or cancel.`
-      : `This document has ${items}. The exported file won't include ${them}.`;
-  const choice = await askChoice({
-    title: action === "save" ? "Comments and suggestions can't be saved in this version yet" : "Suggestions can't be exported yet",
-    message,
-    note: summary.suggestions ? "Accepting keeps the suggested text in the document; you can still undo it with Ctrl+Z." : undefined,
-    choices,
-  });
-  return choice === "accept" || choice === "without" ? choice : "cancel";
+/** Whether the document and its comments and suggestions are what the opened or last saved file holds. */
+function sameAsFile() {
+  return Boolean(handle && originalDocument && originalDocument.review === currentReviewKey() && sameContent(handle.getDocument(), originalDocument.model));
+}
+
+/** What happens to comments and suggestions in a copy that cannot hold them. */
+function reviewCopyNote(verb: "included" | "printed") {
+  const { suggestions, comments } = reviewSummary(handle?.getReview());
+  return [suggestions ? `Suggestions are ${verb} as if they were accepted.` : "", comments ? `Comments aren’t ${verb}.` : ""].filter(Boolean).join(" ");
 }
 
 /** Converted originals (.doc without a local engine, RTF/HTML saved as .doc): edits go to a .docx beside them. */
 async function planBesideSource(): Promise<SiblingPlan | null> {
   if (!docsBridge.planSaveBesideSource || !docsBridge.saveBesideSource) return null;
-  const unchangedDoc = currentFormat === "doc" && Boolean(originalDocument?.sourceData) && sameContent(handle?.getDocument(), originalDocument?.model);
+  const unchangedDoc = currentFormat === "doc" && Boolean(originalDocument?.sourceData) && sameAsFile();
   if (documentOrigin !== "converted" && !(currentFormat === "doc" && currentPath && !unchangedDoc)) return null;
   try {
     const plan = await docsBridge.planSaveBesideSource();
@@ -1364,27 +1334,13 @@ async function saveDocument(forceDialog = false): Promise<boolean> {
   saveFlowActive = true;
   try {
     syncDirty();
-    // 1. Review items cannot be stored in the file yet.
-    let droppedReview: ReviewSummary | null = null;
-    const review = reviewSummary(handle.getReview());
-    if (review.total) {
-      const choice = await confirmReviewLoss("save", review);
-      if (choice === "cancel") return false;
-      if (choice === "accept") {
-        handle.acceptAllSuggestions();
-        syncDirty("command");
-      }
-      const left = reviewSummary(handle.getReview());
-      droppedReview = left.total ? left : null;
-    }
-
-    // 2. Where the edits go.
+    // 1. Where the edits go.
     let mode: "in-place" | "dialog" | "beside" = forceDialog || !currentPath ? "dialog" : "in-place";
     let dialogName = documentName || "Untitled document";
     let besideSource: string | null = null;
     let savingCopy = false;
     let protectOriginal = Boolean(sourceLayout && !matchesDocumentSnapshot(sourceLayout));
-    const unchanged = Boolean(originalDocument && sameContent(handle.getDocument(), originalDocument.model));
+    const unchanged = sameAsFile();
     if (!forceDialog) {
       const plan = await planBesideSource();
       if (plan) {
@@ -1423,7 +1379,7 @@ async function saveDocument(forceDialog = false): Promise<boolean> {
       }
     }
 
-    // 3. Write.
+    // 2. Write.
     saving = true;
     setTitle();
     const savingRevision = revision;
@@ -1471,9 +1427,9 @@ async function saveDocument(forceDialog = false): Promise<boolean> {
         documentNotice.conversion = "";
       }
       refreshDocumentNotice();
-      savedState = { model: savingModel, review: savingReview };
+      // Comments that could not be written stay unsaved work.
+      savedState = { model: savingModel, review: !unchanged && reviewLeftOut.failed ? "" : savingReview };
       contentCleanModel = null;
-      reviewNotSaved = droppedReview;
       originalDocument = { revision: savingRevision, model: savingModel, review: savingReview, data, sourceData: result.sourceData };
       dirty = hasUnsavedChanges();
       if (!dirty) await forgetAllRecoveries();
@@ -1483,11 +1439,11 @@ async function saveDocument(forceDialog = false): Promise<boolean> {
       else if (savingCopy && result.path !== previousPath) messages.push(`Saved a copy as “${result.name}”. The original “${fileName(previousPath)}” is unchanged.`);
       else messages.push("Saved.");
       if (propertiesLost) messages.push("The document properties and custom data of the opened file could not be copied into it.");
-      if (droppedReview) messages.push(`It doesn't include ${describeReviewItems(droppedReview)}.`);
+      if (!unchanged) messages.push(...reviewLeftOutNotes());
       for (const warning of result.warnings ?? []) messages.push(sentence(String(warning)));
       if (dirty) {
         scheduleRecovery();
-        messages.push("Newer changes remain unsaved.");
+        if (!reviewLeftOut.failed) messages.push("Newer changes remain unsaved.");
       }
       notify(messages.join(" "));
       void refreshWelcomeLists();
@@ -1532,7 +1488,7 @@ function matchesDocumentSnapshot(snapshot: DocumentSnapshot | null): boolean {
 /** The original bytes while the content is unchanged (including after undoing every edit), else a fresh export. */
 async function currentDocxBytes(): Promise<Uint8Array> {
   if (!handle) throw new Error("Open a document first.");
-  if (originalDocument && sameContent(handle.getDocument(), originalDocument.model)) return originalDocument.data;
+  if (originalDocument && sameAsFile()) return originalDocument.data;
   return exportDocxBytes();
 }
 
@@ -1540,8 +1496,21 @@ async function currentDocxBytes(): Promise<Uint8Array> {
 async function exportDocxBytes(): Promise<Uint8Array> {
   if (!handle) throw new Error("Open a document first.");
   const source = packageSource;
-  const written = new Uint8Array(await (await handle.exportDocx()).arrayBuffer());
   carryFailed = false;
+  reviewLeftOut = { failed: false, untracked: 0 };
+  let written: Uint8Array;
+  try {
+    const marked = markForExport(handle.getDocument(), handle.getReview() as unknown as Review);
+    written = new Uint8Array(await (await patchedHandle().exportDocx(marked?.document as WordDocument | undefined)).arrayBuffer());
+    if (marked) written = await writeReview(written, marked.plan, source);
+    reviewLeftOut.untracked = marked?.plan.unsaved ?? 0;
+  } catch (error) {
+    if (!reviewSummary(handle.getReview()).total) throw error;
+    // The text is worth more than its comments.
+    console.warn("Comments and suggestions could not be written", error);
+    reviewLeftOut.failed = true;
+    written = new Uint8Array(await (await patchedHandle().exportDocx(patchedHandle().getAcceptedDocument())).arrayBuffer());
+  }
   try {
     return await carryPackageParts(written, source);
   } catch (error) {
@@ -1549,6 +1518,11 @@ async function exportDocxBytes(): Promise<Uint8Array> {
     carryFailed = true;
     return written;
   }
+}
+
+function reviewLeftOutNotes() {
+  if (reviewLeftOut.failed) return ["Comments and suggestions could not be written into the file; the text has all suggestions accepted."];
+  return reviewLeftOut.untracked ? ["Some suggestions, such as those about table columns, are in the file as accepted changes."] : [];
 }
 
 /** The document as the PDF engine can draw it: it embeds PNG and JPEG only, so other pictures are converted in a copy. */
@@ -1575,7 +1549,8 @@ async function currentPdf(): Promise<PdfResult> {
   if (cachedDocumentPdf && matchesDocumentSnapshot(cachedDocumentPdf)) return cachedDocumentPdf;
   if (!handle) throw new Error("Open a document first.");
   const exportRevision = revision;
-  const exportModel = handle.getDocument();
+  const liveModel = handle.getDocument();
+  const exportModel = patchedHandle().getAcceptedDocument();
   // The Office rendering can carry the parts of a cropped picture the page does not show.
   const cropped = hasCroppedPictures(exportModel);
   const officePages = Boolean(sourceLayout && matchesDocumentSnapshot(sourceLayout));
@@ -1586,13 +1561,11 @@ async function currentPdf(): Promise<PdfResult> {
     throw error;
   });
   try {
-    // The patched engine takes the document to export (scripts/wordcanvas-patch.md).
-    const engine = handle as unknown as { exportPdf(document?: WordDocument): Promise<Blob> };
-    const data = new Uint8Array(await (await engine.exportPdf(prepared.document ?? cut?.document)).arrayBuffer());
+    const data = new Uint8Array(await (await patchedHandle().exportPdf(prepared.document ?? cut?.document ?? exportModel)).arrayBuffer());
     const warnings = [...(cut?.warnings ?? []), ...prepared.warnings];
     if (officePages) warnings.push("The pages come from the editor instead of Page view, so that the hidden parts of cropped pictures stay out of the file.");
     const result = { data, warnings };
-    if (revision === exportRevision && handle.getDocument() === exportModel) cachedDocumentPdf = { ...documentSnapshot(), ...result };
+    if (revision === exportRevision && handle.getDocument() === liveModel) cachedDocumentPdf = { ...documentSnapshot(), ...result };
     return result;
   } finally {
     prepared.release();
@@ -1718,22 +1691,6 @@ async function nativeExport(format: "odt" | "rtf", model: WordDocument): Promise
 
 async function exportDocument(format: DocumentExportFormat) {
   if (!handle || !documentOpen || saving || saveFlowActive) return;
-  // Pending suggestions change the exported text; the export never drops them silently.
-  const review = reviewSummary(handle.getReview());
-  if (review.suggestions) {
-    saveFlowActive = true;
-    try {
-      const structured = format !== "docx" && format !== "pdf";
-      const choice = await confirmReviewLoss("export", review, structured ? EXPORT_LABELS[format] : "");
-      if (choice === "cancel") return;
-      if (choice === "accept") {
-        handle.acceptAllSuggestions();
-        syncDirty("command");
-      }
-    } finally {
-      saveFlowActive = false;
-    }
-  }
   saving = true;
   setTitle();
   const exportedRevision = revision;
@@ -1743,27 +1700,29 @@ async function exportDocument(format: DocumentExportFormat) {
   let failedToCarry = false;
   try {
     let data: Uint8Array;
-    const warnings: string[] = [];
+    const warnings: string[] = format === "docx" ? [] : [reviewCopyNote("included")].filter(Boolean);
+    // Other formats have no suggestions: they get the document with all of them accepted.
+    const accepted = patchedHandle().getAcceptedDocument();
     if (format === "docx") {
       data = await currentDocxBytes();
       freshExport = data !== originalDocument?.data;
       failedToCarry = freshExport && carryFailed;
+      if (freshExport) warnings.push(...reviewLeftOutNotes());
     } else if (format === "pdf") {
       const pdf = await currentPdf();
       data = pdf.data;
       warnings.push(...pdf.warnings);
     } else if (format === "odt" || format === "rtf") {
-      const native = await nativeExport(format, handle.getDocument());
+      const native = await nativeExport(format, accepted);
       data = native.data;
       warnings.push(...native.warnings);
     } else {
-      const prepared = format === "txt" ? { document: handle.getDocument(), warnings: [] } : await documentForExport(handle.getDocument());
+      const prepared = format === "txt" ? { document: accepted, warnings: [] } : await documentForExport(accepted);
       warnings.push(...prepared.warnings);
       const serialized = serializeDocumentWithWarnings(prepared.document, format, documentName);
       data = new TextEncoder().encode(serialized.text);
       warnings.push(...serialized.warnings);
     }
-    const left = reviewSummary(handle.getReview());
     const result = await window.simpleDocs.saveExport({ data, name: documentName, format }) as SaveResult | null;
     if (result) {
       warnings.push(...(result.warnings ?? []));
@@ -1778,15 +1737,14 @@ async function exportDocument(format: DocumentExportFormat) {
           documentNotice.fidelity = "";
           refreshDocumentNotice();
         }
-        savedState = { model: exportedModel, review: exportedReview };
+        savedState = { model: exportedModel, review: freshExport && reviewLeftOut.failed ? "" : exportedReview };
         contentCleanModel = null;
-        reviewNotSaved = left.total ? left : null;
         originalDocument = { revision: exportedRevision, model: exportedModel, review: exportedReview, data, sourceData: result.sourceData };
         dirty = hasUnsavedChanges();
         if (!dirty) await forgetAllRecoveries();
         warnings.push(`“${fileName(result.path)}” is the file you have open, so it is saved too${dirty ? "; newer changes remain unsaved" : ""}`);
       }
-      const notes = [left.total ? `It doesn't include ${describeReviewItems(left)}.` : "", ...warnings.map((warning) => sentence(String(warning)))].filter(Boolean);
+      const notes = warnings.map((warning) => sentence(String(warning)));
       notify([`${EXPORT_LABELS[format]} exported.`, ...notes].join(" "));
     }
   } catch (error) {
@@ -2076,10 +2034,7 @@ async function printDocument() {
   if (!handle || !documentOpen || saving || saveFlowActive || !printModal.hidden) return;
   toggleMenu(false);
   toggleExportMenu(false);
-  const review = reviewSummary(handle.getReview());
-  printReviewNote = review.total
-    ? `${capitalize(describeReviewItems(review))} ${review.total === 1 ? "isn't" : "aren't"} printed; the preview shows the document without ${review.total === 1 ? "it" : "them"}.`
-    : "";
+  printReviewNote = reviewCopyNote("printed");
   printReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   resetPrintControls();
   printModal.hidden = false;
@@ -2279,12 +2234,6 @@ function requestClose() {
     return;
   }
   $("close-document-name").textContent = documentName;
-  const review = handle ? reviewSummary(handle.getReview()) : null;
-  const note = $("close-review-note");
-  note.textContent = review?.total
-    ? `${capitalize(describeReviewItems(review))} can't be saved in this version yet and will be lost when this window closes.`
-    : "";
-  note.hidden = !review?.total;
   closeModal.hidden = false;
   $("save-close").focus();
 }
@@ -3773,6 +3722,7 @@ function initializeWordFeatures() {
 
 async function initialize() {
   handle = await editor.whenReady();
+  patchedHandle().setReviewRules(reviewRules);
   // Blank documents offer Heading 3 too (Ctrl+Alt+3 and the engine's "+" menu use it).
   const blank = DocumentBuilder.create();
   blank.style(headingStyleDefinition(3, { styles: [{ id: "Heading2", name: "Heading 2", char: {}, para: {} }], defaultStyleId: "Normal" }));

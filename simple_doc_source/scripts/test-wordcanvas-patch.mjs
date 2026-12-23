@@ -118,7 +118,9 @@ const packageDir = fileURLToPath(new URL('../node_modules/@forevka/wordcanvas/',
 const editorSource = (await readFile(path.join(packageDir, simpleHooks.file), 'utf8')).replace(/\r\n/g, '\n');
 assert.equal(editorSource.split('\n').filter((line) => line.startsWith(simpleHooks.marker)).length, 1, 'SIMPLE_HOOKS applied exactly once');
 assert.ok(editorSource.startsWith(`${simpleHooks.markerLine}\n`), 'installed editor carries the current SIMPLE_HOOKS revision');
-for (const [, after] of simpleHooks.edits) assert.equal(editorSource.split(after).length - 1, 1, `SIMPLE_HOOKS edit present once: ${after.slice(0, 70)}`);
+// A later adapter may change text that an earlier one put in.
+const finalText = (text, from) => editorAdapters.slice(from).flatMap((adapter) => adapter.edits).reduce((result, [before, after]) => (result.includes(before) ? result.split(before).join(after) : result), text);
+for (const [, after] of simpleHooks.edits) assert.equal(editorSource.split(finalText(after, 0)).length - 1, 1, `SIMPLE_HOOKS edit present once: ${after.slice(0, 70)}`);
 assert.equal(editorSource.split('\n').filter((line) => line === '// SIMPLE_WORDCANVAS_SYSTEM_FONTS_V1').length, 1, 'system-font adapter applied exactly once');
 assert.equal(editorSource.split('      if (simpleSystemFont(A, g)) return !0;\n      const Q = await (await fetch(g)).arrayBuffer()').length - 1, 1, 'installed fonts resolve from Windows before a private copy is loaded');
 {
@@ -270,9 +272,9 @@ console.log('SIMPLE_HOOKS source, docchange events, dialog bridge, correction tr
 {
   const installed = (await readFile(path.join(packageDir, simpleHooks.file), 'utf8')).replace(/\r\n/g, '\n');
   assert.ok(installed.startsWith(simpleHooks.markerLine), 'the SIMPLE_HOOKS marker stays first');
-  for (const { marker, edits } of editorAdapters) {
+  for (const [index, { marker, edits }] of editorAdapters.entries()) {
     assert.equal(installed.split(marker).length, 2, marker);
-    for (const [, after] of edits) assert.equal(installed.split(after).length, 2, `${marker}: ${after.slice(0, 80)}`);
+    for (const [, after] of edits) assert.equal(installed.split(finalText(after, index + 1)).length, 2, `${marker}: ${after.slice(0, 80)}`);
   }
 }
 

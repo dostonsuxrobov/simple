@@ -28,7 +28,6 @@ export interface ReviewSummary {
 
 export function reviewContentKey(review: ReviewLike | null | undefined): string;
 export function reviewSummary(review: ReviewLike | null | undefined): ReviewSummary;
-export function describeReviewItems(summary: Pick<ReviewSummary, "suggestions" | "comments">): string;
 export function documentContentKey(model: unknown): string;
 
 export interface ZipEntry {
@@ -92,6 +91,7 @@ export function readZipText(data: Uint8Array | ArrayBuffer, entry: ZipEntry | un
 export function parseRelationships(xml: string | null | undefined): Map<string, Relationship>;
 export function scanDocxFidelity(data: Uint8Array | ArrayBuffer): Promise<FidelityReport>;
 export function analyzeDocxParts(parts: readonly DocxPart[], packageFlags?: { macros?: boolean; signature?: boolean }): FidelityReport;
+export function keptReviewItems(items: readonly FidelityItem[], unkept: { formatting: number; other: number }): FidelityItem[];
 export function describeFidelityItems(items: readonly FidelityItem[]): string;
 
 export function cleanErrorMessage(error: unknown, fallback?: string): string;

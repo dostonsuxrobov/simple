@@ -79,7 +79,7 @@ function richFixture(options = {}) {
 }
 
 test('review keys ignore rebase bookkeeping and change with real review edits', async () => {
-  const { reviewContentKey, reviewSummary, describeReviewItems } = await guards()
+  const { reviewContentKey, reviewSummary } = await guards()
   const empty = { docId: 'local', baseVersion: 0, suggestions: [], threads: [] }
   assert.equal(reviewContentKey(empty), reviewContentKey({ ...empty, baseVersion: 9 }))
   assert.equal(reviewContentKey(null), reviewContentKey(empty))
@@ -89,10 +89,15 @@ test('review keys ignore rebase bookkeeping and change with real review edits', 
   assert.notEqual(reviewContentKey({ ...withThread, threads: [{ ...thread, status: 'resolved' }] }), reviewContentKey(withThread))
   assert.deepEqual(reviewSummary({ suggestions: [{}, {}], threads: [thread] }), { suggestions: 2, comments: 1, total: 3 })
   assert.deepEqual(reviewSummary(undefined), { suggestions: 0, comments: 0, total: 0 })
-  assert.equal(describeReviewItems({ suggestions: 2, comments: 1 }), '2 suggestions and 1 comment')
-  assert.equal(describeReviewItems({ suggestions: 1, comments: 0 }), '1 suggestion')
-  assert.equal(describeReviewItems({ suggestions: 0, comments: 3 }), '3 comments')
-  assert.equal(describeReviewItems({ suggestions: 0, comments: 0 }), '')
+})
+
+test('comments and tracked changes the editor took over are no longer in the notice', async () => {
+  const { keptReviewItems, describeFidelityItems } = await guards()
+  const items = [{ kind: 'comments', count: 2, label: '2 comments' }, { kind: 'trackedChanges', count: 4, label: 'tracked changes (shown as accepted)' }, { kind: 'charts', count: 1, label: '1 chart' }]
+  const listed = (unkept) => describeFidelityItems(keptReviewItems(items, unkept))
+  assert.equal(listed({ formatting: 0, other: 0 }), '1 chart')
+  assert.equal(listed({ formatting: 3, other: 0 }), 'tracked formatting changes (shown as accepted) and 1 chart')
+  assert.equal(listed({ formatting: 3, other: 1 }), 'some tracked changes (shown as accepted) and 1 chart')
 })
 
 test('document content keys ignore layout revisions and run boundaries, nothing else', async () => {

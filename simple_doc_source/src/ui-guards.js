@@ -75,14 +75,6 @@ function joinWords(parts) {
   return `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
 }
 
-/** "2 suggestions and 1 comment" (empty when there is nothing). */
-export function describeReviewItems(summary) {
-  const parts = [];
-  if (summary?.suggestions) parts.push(countLabel(summary.suggestions, "suggestion", "suggestions"));
-  if (summary?.comments) parts.push(countLabel(summary.comments, "comment", "comments"));
-  return joinWords(parts);
-}
-
 function mergeRuns(runs) {
   if (runs.length < 2 || !runs.every((run) => run && typeof run === "object" && typeof run.text === "string")) return runs;
   const merged = [];
@@ -491,6 +483,17 @@ export function analyzeDocxParts(parts, packageFlags = {}) {
     .filter((kind) => counts[kind] > 0)
     .map((kind) => ({ kind, count: counts[kind], label: fidelityLabel(kind, counts[kind], sortedFormats, [...layout]) }));
   return { items };
+}
+
+/** The list once the editor has taken over comments and tracked changes: only what it could not is still named. */
+export function keptReviewItems(items, unkept) {
+  const { formatting = 0, other = 0 } = unkept ?? {};
+  return (items || []).flatMap((item) => {
+    if (item.kind === "comments") return [];
+    if (item.kind !== "trackedChanges") return [item];
+    if (!formatting && !other) return [];
+    return [{ ...item, count: formatting + other, label: other ? "some tracked changes (shown as accepted)" : "tracked formatting changes (shown as accepted)" }];
+  });
 }
 
 /** "2 comments, 1 chart and tracked changes (shown as accepted)". */

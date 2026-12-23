@@ -14,12 +14,13 @@
  * What neither can keep is listed by scanDocxFidelity (ui-guards.js).
  */
 import type JSZipType from "jszip";
+import type { ReviewReader } from "./docx-review.ts";
 import { listZipEntries, parseRelationships, readZipText } from "./ui-guards.js";
 
-type XmlElement = { name: string; attrs: string; kids: XmlNode[]; closed: boolean };
-type XmlNode = string | XmlElement;
+export type XmlElement = { name: string; attrs: string; kids: XmlNode[]; closed: boolean };
+export type XmlNode = string | XmlElement;
 
-const loadZip = async (bytes: Uint8Array): Promise<JSZipType> => (await import("jszip")).default.loadAsync(bytes);
+export const loadZip = async (bytes: Uint8Array): Promise<JSZipType> => (await import("jszip")).default.loadAsync(bytes);
 
 // ---- A small XML tree that writes back exactly what it read ----------------------
 
@@ -55,17 +56,17 @@ export function writeXmlTree(node: XmlNode): string {
   return node.closed && !inner ? `<${node.name}${node.attrs}/>` : `<${node.name}${node.attrs}>${inner}</${node.name}>`;
 }
 
-const element = (name: string, attrs = "", kids: XmlNode[] = []): XmlElement => ({ name, attrs: attrs ? ` ${attrs}` : "", kids, closed: kids.length === 0 });
-const isElement = (node: XmlNode): node is XmlElement => typeof node !== "string";
-const elements = (node: XmlElement) => node.kids.filter(isElement);
-const child = (node: XmlElement | undefined, name: string) => node?.kids.find((kid): kid is XmlElement => isElement(kid) && kid.name === name);
-const attribute = (node: XmlElement, name: string) => new RegExp(`(?:^|\\s)${name}\\s*=\\s*(["'])([\\s\\S]*?)\\1`).exec(node.attrs)?.[2];
+export const element = (name: string, attrs = "", kids: XmlNode[] = []): XmlElement => ({ name, attrs: attrs ? ` ${attrs}` : "", kids, closed: kids.length === 0 });
+export const isElement = (node: XmlNode): node is XmlElement => typeof node !== "string";
+export const elements = (node: XmlElement) => node.kids.filter(isElement);
+export const child = (node: XmlElement | undefined, name: string) => node?.kids.find((kid): kid is XmlElement => isElement(kid) && kid.name === name);
+export const attribute = (node: XmlElement, name: string) => new RegExp(`(?:^|\\s)${name}\\s*=\\s*(["'])([\\s\\S]*?)\\1`).exec(node.attrs)?.[2];
 
-function contains(node: XmlElement, names: ReadonlySet<string>): boolean {
+export function contains(node: XmlElement, names: ReadonlySet<string>): boolean {
   return elements(node).some((kid) => names.has(kid.name) || contains(kid, names));
 }
 
-function collect(node: XmlElement, name: string, out: XmlElement[] = []): XmlElement[] {
+export function collect(node: XmlElement, name: string, out: XmlElement[] = []): XmlElement[] {
   for (const kid of elements(node)) {
     if (kid.name === name) out.push(kid);
     collect(kid, name, out);
@@ -75,16 +76,16 @@ function collect(node: XmlElement, name: string, out: XmlElement[] = []): XmlEle
 
 // ---- Before the engine reads the file --------------------------------------------
 
-type StoryKind = "body" | "band" | "notes";
+export type StoryKind = "body" | "band" | "notes";
 type Story = { kind: StoryKind; linkWithAnchor: (relationshipId: string, anchor: string) => string | null };
 
 const ONLY_CHILDREN = new Set(["w:moveTo", "w:customXml", "w:bdo", "w:dir"]);
 const DRAWN = new Set(["pic:pic", "wps:wsp", "wpg:wgp"]);
 const PICTURES = new Set(["pic:pic", "v:imagedata"]);
-const TEXTLESS = new Set(["w:pPr", "w:bookmarkStart", "w:bookmarkEnd", "w:proofErr", "m:oMathPara"]);
+export const TEXTLESS = new Set(["w:pPr", "w:bookmarkStart", "w:bookmarkEnd", "w:proofErr", "m:oMathPara"]);
 
 /** The branch of an mc:AlternateContent the engine can show; null keeps the element as it is. */
-function alternateBranch(node: XmlElement, inRun: boolean): XmlNode[] | null {
+export function alternateBranch(node: XmlElement, inRun: boolean): XmlNode[] | null {
   const choice = child(node, "mc:Choice");
   const fallback = child(node, "mc:Fallback");
   const unreadable = choice && contains(choice, new Set(["w:drawing"])) && !contains(choice, DRAWN);
@@ -233,10 +234,10 @@ const REWRITTEN = /<(?:w:moveTo|w:moveFrom|w:customXml|w:bdo|w:dir|w:ruby|w:ptab
 const needsRewrite = (xml: string, kind: StoryKind) => REWRITTEN.test(xml)
   || (xml.includes("<w:tbl>") && (kind === "notes" || xml.includes("<w:sdt>") || xml.includes("<w:txbxContent>") || xml.includes("<w:ins ")));
 const HYPERLINK_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
-const relationshipsPath = (part: string) => part.replace(/([^/]*)$/, "_rels/$1.rels");
-const escapeAttribute = (value: string) => value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+export const relationshipsPath = (part: string) => part.replace(/([^/]*)$/, "_rels/$1.rels");
+export const escapeAttribute = (value: string) => value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
 
-function resolveTarget(part: string, target: string) {
+export function resolveTarget(part: string, target: string) {
   const out: string[] = [];
   for (const piece of (target.startsWith("/") ? target.slice(1) : `${part.slice(0, part.lastIndexOf("/") + 1)}${target}`).split("/")) {
     if (piece === "..") out.pop();
@@ -245,13 +246,16 @@ function resolveTarget(part: string, target: string) {
   return out.join("/");
 }
 
-async function mainPart(read: (name: string) => Promise<string | null>) {
+export async function mainPart(read: (name: string) => Promise<string | null>) {
   const office = [...parseRelationships(await read("_rels/.rels")).values()].find((item) => /\/officeDocument$/i.test(item.type) && !item.external);
   return resolveTarget("", office?.target || "word/document.xml");
 }
 
-/** The bytes to give the engine: the same bytes when it reads everything in them. */
-export async function prepareDocxForEditor(data: Uint8Array): Promise<Uint8Array> {
+/**
+ * The bytes to give the engine: the same bytes when it reads everything in them. A review
+ * reader puts tokens for the comments and tracked changes into them (docx-review.ts).
+ */
+export async function prepareDocxForEditor(data: Uint8Array, review?: ReviewReader): Promise<Uint8Array> {
   const entries = listZipEntries(data) as Map<string, { size: number }>;
   const read = async (name: string) => (entries.has(name) ? readZipText(data, entries.get(name) as never) : null);
   const main = await mainPart(read);
@@ -274,14 +278,22 @@ export async function prepareDocxForEditor(data: Uint8Array): Promise<Uint8Array
     ...partOf(/\/(?:header|footer)$/i).map((name): [string, StoryKind] => [name, "band"]),
     ...partOf(/\/(?:footnotes|endnotes)$/i).map((name): [string, StoryKind] => [name, "notes"]),
   ];
+  if (review) {
+    const part = async (kind: string) => { const name = partOf(new RegExp(`/${kind}$`))[0]; return name ? read(name) : null; };
+    review.open({
+      comments: await part("comments"), commentsExtended: await part("commentsExtended"), commentsIds: await part("commentsIds"), commentsExtensible: await part("commentsExtensible"),
+    }, (await Promise.all(stories.map(([name]) => read(name)))).filter((xml): xml is string => Boolean(xml)));
+  }
   let emptyBands = "";
   for (const [name, kind] of stories) {
     const xml = await read(name);
     if (!xml) continue;
     const bands = kind === "body" && /<w:(?:header|footer)Reference\b/.test(xml) && (evenAndOdd || /<w:titlePg\b/.test(xml) || (xml.match(/<w:sectPr\b/g)?.length ?? 0) > 1);
     const breaks = kind === "body" && (xml.match(/<w:sectPr\b/g)?.length ?? 0) > 1;
-    if (!bands && !breaks && !needsRewrite(xml, kind)) continue;
+    const reviewed = review?.wants(xml) ?? false;
+    if (!bands && !breaks && !reviewed && !needsRewrite(xml, kind)) continue;
     const tree = parseXmlTree(xml);
+    if (reviewed) review!.mark(tree, kind);
     const relationshipsName = relationshipsPath(name);
     let links = await read(relationshipsName);
     const targets = parseRelationships(links);
@@ -320,6 +332,7 @@ export async function prepareDocxForEditor(data: Uint8Array): Promise<Uint8Array
     if (breaks && body) keepPageBreaks(body);
     changed.set(name, writeXmlTree(tree));
   }
+  if (review?.hasShadows) changed.set(main, review.finish(changed.get(main) ?? await read(main) ?? ""));
   if (!changed.size) return data;
   if (emptyBands) {
     const types = await read("[Content_Types].xml");
@@ -333,7 +346,7 @@ export async function prepareDocxForEditor(data: Uint8Array): Promise<Uint8Array
 // ---- After the engine wrote the file ---------------------------------------------
 
 const CARRIED_PACKAGE_PARTS = /\/(?:core-properties|extended-properties|custom-properties)$/i;
-const CARRIED_DOCUMENT_PARTS = /\/(?:customXml|fontTable|glossaryDocument|theme)$/i;
+const CARRIED_DOCUMENT_PARTS = /\/(?:customXml|fontTable|glossaryDocument|people|theme)$/i;
 // Settings the engine does not write, in schema order (Word needs the order).
 const SETTINGS_ORDER = ["writeProtection", "removePersonalInformation", "removeDateAndTime", "displayBackgroundShape", "embedTrueTypeFonts", "embedSystemFonts", "saveSubsetFonts", "mirrorMargins", "alignBordersAndEdges", "bordersDoNotSurroundHeader", "bordersDoNotSurroundFooter", "gutterAtTop", "trackRevisions", "doNotTrackMoves", "doNotTrackFormatting", "documentProtection", "defaultTabStop", "autoHyphenation", "consecutiveHyphenLimit", "hyphenationZone", "doNotHyphenateCaps", "evenAndOddHeaders", "bookFoldRevPrinting", "bookFoldPrinting", "bookFoldPrintingSheets"];
 const ENGINE_SETTINGS = new Set(["displayBackgroundShape", "defaultTabStop", "evenAndOddHeaders", "evenAndOddHeadersAndFooters"]);
@@ -378,7 +391,7 @@ function storyPictures(xml: string, part: string, relationships: ReturnType<type
   });
 }
 
-const STORY_PART = /^word\/(?:document|header\d*|footer\d*|footnotes|endnotes)\.xml$/;
+export const STORY_PART = /^word\/(?:document|header\d*|footer\d*|footnotes|endnotes)\.xml$/;
 
 async function pictureKey(zip: JSZipType, name: string) {
   const bytes = await zip.file(name)?.async("uint8array");

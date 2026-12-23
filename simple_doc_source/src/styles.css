@@ -302,6 +302,7 @@ body.focus-mode .editor-host .cw-ruler-row,
 body.focus-mode .editor-host .cw-statusbar,
 body.focus-mode .editor-host .cw-outline,
 body.focus-mode .editor-host .cw-review { display: none !important; }
+.cw-sug-text { margin: 4px 0 8px; font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
 
 @media (max-width: 1040px) {
   .action-button span { display: none; }

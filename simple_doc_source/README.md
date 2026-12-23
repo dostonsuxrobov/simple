@@ -20,11 +20,16 @@ An unchanged document is saved byte for byte. After an edit the DOCX is written 
 
 - Kept by the editor: text and formatting (including run shading and any highlight colour), styles, lists, tables with merged cells, pictures with cropping and rotation, footnotes and endnotes, headers and footers, links, bookmarks, equations.
 - Carried around it from the original file (`src/docx-package.ts`, `electron/docx-repair.cjs`): document properties, custom XML, note relationships and other parts the editor does not model. Moved text and nested wrappers are read as ordinary text first, so they stay.
-- Not kept: macros, comments of the original file, tracked changes (shown as accepted), charts, SmartArt, embedded objects and similar; some fields and content controls stay as plain text. The notice names each kind found in the file, and Save asks before it replaces the original.
+- Comments and tracked changes (`src/docx-review.ts`): comments with their answers, authors, dates and resolved state, and inserted, deleted, moved and restyled text, paragraph marks, pictures and table rows. They open in the **Review** pane (the button is in the tools ribbon), and what is written, answered, accepted, rejected or deleted there is in the saved file. Moved text is written back as a deletion and an insertion.
+- Not kept: macros, tracked changes of paragraph, table and section formatting, of table columns, and inside tables in tables (shown as accepted), charts, SmartArt, embedded objects and similar; some fields and content controls stay as plain text. The notice names each kind found in the file, and Save asks before it replaces the original.
 
 Before Simple replaces such an original it copies it beside the file as `name.before-simple-edit.docx` (then `-2`, `-3`; identical copies are kept once). The same happens when Save as or an export is pointed at the opened file; a Word export onto it counts as a save, so the next Save goes on from there. If the backup cannot be written, nothing is saved. A file that another program changed in the meantime is never overwritten by Save, saves of two windows run one after the other, and every write goes to a temporary file first, so a full disk or a read-only folder leaves the original intact.
 
 Unsaved work is copied to a local recovery folder 12 seconds after the last change (at the latest every minute). After a crash the start page lists it under **Recovered work** and opens it as a new copy. Work that is open in another window is not listed. The newest 50 copies are kept.
+
+## Comments and suggestions
+
+In **Suggesting** what is typed is added as an insertion and what is deleted stays, struck through, until the deletion is accepted. Deleting an own insertion just removes it. PDF, print and every export except Word show the document with all suggestions accepted and without comments; the message says so. Word has no comments in headers and footers, so a comment made there is saved at the start of the text. Changes to table columns are saved without being tracked.
 
 ## Exports
 

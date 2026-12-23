@@ -1038,5 +1038,44 @@ async function simplePreloadFonts(doc) {
         ['    getDocument: () => s.getDocument(),\n    createChild:', '    getDocument: () => s.getDocument(),\n    preloadFonts: (m) => simplePreloadFonts(m),\n    registerFonts: async (m) => {\n      const zA = await vU({ fonts: m }), k = m.filter((kA) => zA.has(xw(kA.family)));\n      return k.length > 0 && (g.register({ fonts: k }), B.fonts = { ...B.fonts, fonts: [...B.fonts.fonts, ...k] }, s.refreshFonts()), k;\n    },\n    createChild:'],
       ],
     },
+    {
+      // Comments and suggestions follow Simple's rules (src/review-rules.ts, handed over
+      // with setReviewRules): accept, reject, Suggesting mode and anchors. Undo and redo bring back
+      // the exact review items, openDocx takes a step that prepares the imported document and
+      // returns its review items, and a document handed to an export is written as it is.
+      marker: '// SIMPLE_WORDCANVAS_REVIEW_V1',
+      edits: [
+        ['function Qi(A, B) {\n  return { start: B(A.start), end: B(A.end) };', 'let simpleReviewRules = null;\nfunction Qi(A, B) {\n  return { start: B(A.start), end: B(A.end) };'],
+        ['function ci(A, B) {\n', 'function ci(A, B) {\n  if (simpleReviewRules) return simpleReviewRules.prune(A, B);\n'],
+        ['function nC(A, B) {\n', 'function nC(A, B, simpleOp, simpleBefore) {\n  if (simpleReviewRules) return simpleReviewRules.follow(A, B, simpleOp, simpleBefore);\n'],
+        ['function mw(A, B, g) {\n', 'function mw(A, B, g) {\n  const simple = simpleReviewRules?.resolve(A, B, g, !0);\n  if (simple) return simple;\n'],
+        ['function Ow(A, B, g) {\n', 'function Ow(A, B, g) {\n  const simple = simpleReviewRules?.resolve(A, B, g, !1);\n  if (simple) return simple;\n'],
+        ['Q = [...I, ...M].map((t) => t.id);', 'Q = simpleReviewRules ? simpleReviewRules.resolveOrder(A, B) : [...I, ...M].map((t) => t.id);'],
+        ['        const o = xM(c, U);\n        c = o.doc, e = nC(e, o.mapPosition), C.push(U);', '        const o = xM(c, U), simpleBefore = c;\n        c = o.doc, e = nC(e, o.mapPosition, U, simpleBefore), C.push(U);'],
+        ['function MU(A, B, g, I, M) {\n', 'function MU(A, B, g, I, M) {\n  if (simpleReviewRules) return simpleReviewRules.suggest(A, B, g, I, M, { apply: xM, reduce: (t, F) => gE(t, F).layer });\n'],
+        ['      g.selectionAfter = B.selectionAfter, g.time = B.time;', '      g.selectionAfter = B.selectionAfter, g.time = B.time, g.simpleReviewAfter = B.simpleReviewAfter;'],
+        ['WB = (E) => {\n    U = nC(U, E);\n  }', 'WB = (E, i, D) => {\n    U = nC(U, E, i, D);\n  }'],
+        ['      const N = xM(o, D);\n      o = N.doc, BB(N.mapPosition), uB(N.mapPosition), WB(N.mapPosition), i.unshift(N.inverse);', '      const N = xM(o, D), y = o;\n      o = N.doc, BB(N.mapPosition), uB(N.mapPosition), WB(N.mapPosition, D, y), i.unshift(N.inverse);'],
+        ['      const N = xM(o, D);\n      o = N.doc, BB(N.mapPosition), uB(N.mapPosition), WB(N.mapPosition), i && (i = {', '      const N = xM(o, D), y = o;\n      o = N.doc, BB(N.mapPosition), uB(N.mapPosition), WB(N.mapPosition, D, y), i && (i = {'],
+        ['    const D = h, N = TM(E.ops), y = [];', '    const D = h, simpleReviewBefore = U, N = TM(E.ops), y = [];'],
+        ['      reviewOps: i,\n      reviewInverses: y,\n', '      reviewOps: i,\n      reviewInverses: y,\n      simpleReviewBefore,\n      simpleReviewAfter: U,\n'],
+        ['      if (TM(E.inverseOps), E.reviewInverses?.length) {', '      const simpleReview = U, simpleKnown = U === E.simpleReviewAfter;\n      if (TM(E.inverseOps), simpleKnown)\n        U = E.simpleReviewBefore, U !== simpleReview && SA();\n      else if (E.reviewInverses?.length) {'],
+        ['      if (TM(E.ops), E.reviewOps?.length) {', '      const simpleReview = U, simpleKnown = U === E.simpleReviewBefore;\n      if (TM(E.ops), simpleKnown)\n        U = E.simpleReviewAfter, U !== simpleReview && SA();\n      else if (E.reviewOps?.length) {'],
+        ['    if (M === "view" || E.length === 0) return;\n    const i = [];', '    if (M === "view" || E.length === 0) return;\n    const i = [], simpleReviewBefore = U;'],
+        ['      reviewOps: E,\n      reviewInverses: i,\n', '      reviewOps: E,\n      reviewInverses: i,\n      simpleReviewBefore,\n      simpleReviewAfter: U,\n'],
+        ['    resolveThread: Ic,\n    applyRemoteReviewOp', '    resolveThread: Ic,\n    simpleRemoveThread: (E) => eI([{ type: "removeThread", id: E }]),\n    applyRemoteReviewOp'],
+        ['  }, ZA = async (m, simpleRethrow = !1) => {', '  }, ZA = async (m, simpleRethrow = !1, simplePrepare = null) => {'],
+        ['await simplePreloadFonts(kA.doc), AA(kA.doc), lA();', 'await simplePreloadFonts(kA.doc);\n      const simpleReview = simplePrepare?.(kA.doc);\n      AA(kA.doc), simpleReview && s.seedReview(simpleReview), lA();'],
+        ['const zA = zD(simpleDocument ?? s.getDocument(), s.getReview(), "reject");', 'const zA = simpleDocument ?? zD(s.getDocument(), s.getReview(), "reject");'],
+        ['    openDocx: (m) => ZA(m, !0),', '    openDocx: (m, zA) => ZA(m, !0, zA),'],
+        ['    exportDocx: () => bB("docx"),', '    exportDocx: (m) => bB("docx", m),\n    getAcceptedDocument: () => zD(s.getDocument(), s.getReview(), "accept"),\n    removeThread: (m) => s.simpleRemoveThread(m),\n    setReviewRules: (m) => {\n      simpleReviewRules = m;\n    },'],
+        // The list: what each suggestion is about, and a way to delete a comment.
+        ['E = (nB) => {\n        const pB = Math.max(0, Math.round((Date.now() - nB) / 1e3));', 'E = (nB) => {\n        if (!nB) return "";\n        if (Date.now() - nB > 2592e6) return new Date(nB).toLocaleDateString(void 0, { year: "numeric", month: "short", day: "numeric" });\n        const pB = Math.max(0, Math.round((Date.now() - nB) / 1e3));'],
+        ['_B = PB.kind === "insert" ? "Insertion"', '_B = simpleReviewRules ? simpleReviewRules.suggestionKind(PB) : PB.kind === "insert" ? "Insertion"'],
+        ['NB.textContent = `${O(PB.author)} · ${E(PB.createdAt)}`, PA.append(wB, NB);', 'NB.textContent = [O(PB.author), E(PB.createdAt)].filter(Boolean).join(" · "), PA.append(wB, NB);\n          const simpleText = k("div", "cw-sug-text");\n          simpleText.textContent = simpleReviewRules?.suggestionText(s.getDocument(), PB) ?? "";'],
+        ['), oA.append(PA, VB), oA.addEventListener("click", (Tg) => {', '), oA.append(PA, ...simpleText.textContent ? [simpleText] : [], VB), oA.addEventListener("click", (Tg) => {'],
+        ['          PB.append(oA, _B), PB.addEventListener("click", (NB) => {', '          _B.append(i("cw-btn cw-btn-ghost cw-btn-sm", "Delete", () => {\n            s.simpleRemoveThread(pB.id), s.focus();\n          })), PB.append(oA, _B), PB.addEventListener("click", (NB) => {'],
+      ],
+    },
   ];
 }
