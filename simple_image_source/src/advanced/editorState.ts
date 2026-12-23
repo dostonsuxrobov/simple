@@ -10,6 +10,7 @@
 //     paints with, digit-key opacity.
 // Pure and DOM-free at module load (Node tests import it); storage is injected or found on globalThis.
 import type { BlendMode, GradientKind, Rgb8, Rgba8, SelectionOp } from '../imaging/types.ts'
+import { PLAIN_LOOK, SYMMETRY_MODES, sanitizeLook } from '../imaging/brushLook.ts'
 import type {
   AspectPreset,
   BrushOptions,
@@ -47,6 +48,10 @@ const BRUSH_DEFAULTS: BrushOptions = {
   pressureSize: true,
   pressureOpacity: false,
   blendMode: 'normal',
+  look: PLAIN_LOOK,
+  symmetry: 'none',
+  segments: 6,
+  pulled: false,
 }
 
 export const DEFAULT_TEXT_STYLE: TextStyle = freeze({
@@ -80,7 +85,7 @@ export const DEFAULT_TOOL_OPTIONS: ToolOptions = freeze({
   move: { autoSelect: true, showTransformControls: true, snap: true },
 } as ToolOptions)
 
-export const DEFAULT_PANELS: PanelVisibility = freeze({ layers: true, properties: false, history: false, color: false })
+export const DEFAULT_PANELS: PanelVisibility = freeze({ layers: true, properties: false, history: false, color: false, brush: false })
 
 export const DEFAULT_FOREGROUND: Rgb8 = freeze({ r: 0, g: 0, b: 0 })
 export const DEFAULT_BACKGROUND: Rgb8 = freeze({ r: 255, g: 255, b: 255 })
@@ -188,6 +193,10 @@ function sanitizeBrush(value: unknown, fallback: BrushOptions): BrushOptions {
     pressureSize: bool(source.pressureSize, fallback.pressureSize),
     pressureOpacity: bool(source.pressureOpacity, fallback.pressureOpacity),
     blendMode: oneOf(source.blendMode, BLEND_MODES, fallback.blendMode),
+    look: sanitizeLook(source.look, fallback.look),
+    symmetry: oneOf(source.symmetry, SYMMETRY_MODES, fallback.symmetry),
+    segments: int(source.segments, fallback.segments, 2, 32),
+    pulled: bool(source.pulled, fallback.pulled),
   }
 }
 
@@ -323,12 +332,13 @@ function sanitizeColorList(value: unknown, fallback: readonly Rgb8[], max: numbe
 /** The dock shows Layers and at most one of the other panels; states saved with several open start with none. */
 function sanitizePanels(value: unknown): PanelVisibility {
   const source = record(value)
-  if ([source.properties, source.history, source.color].filter((open) => open === true).length > 1) return { ...DEFAULT_PANELS, layers: bool(source.layers, true) }
+  if ([source.properties, source.history, source.color, source.brush].filter((open) => open === true).length > 1) return { ...DEFAULT_PANELS, layers: bool(source.layers, true) }
   return {
     layers: bool(source.layers, DEFAULT_PANELS.layers),
     properties: bool(source.properties, DEFAULT_PANELS.properties),
     history: bool(source.history, DEFAULT_PANELS.history),
     color: bool(source.color, DEFAULT_PANELS.color),
+    brush: bool(source.brush, DEFAULT_PANELS.brush),
   }
 }
 

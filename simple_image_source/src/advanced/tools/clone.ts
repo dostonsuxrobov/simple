@@ -15,6 +15,7 @@ import {
   drawCrosshair,
   isToolContext,
   optionsOf,
+  planStroke,
   reportError,
   resolvePaintTarget,
   strokeSamples,
@@ -105,14 +106,15 @@ export function createCloneTool(): AdvancedToolController {
       const shift = offset
       // A layer made for cloning starts empty: its source is the picture below.
       const sample = opts.sample === 'current' && ownLayers.has(target.layer.id) ? 'current-below' : opts.sample
-      const pen = event.pointerType === 'pen'
+      const plan = planStroke(context, opts, event)
       const next = beginStrokeEngine(context, target, {
         label: 'Clone Stamp',
         icon: 'clone-stamp',
-        tip: { diameter: Math.max(1, opts.size), hardness: opts.hardness, roundness: 1, angle: 0 },
+        plan,
+        tip: plan.tip,
         spacing: opts.spacing,
         smoothing: opts.smoothing,
-        dynamics: { pressureSize: pen && opts.pressureSize, pressureFlow: pen && opts.pressureOpacity, flow: opts.flow },
+        dynamics: plan.dynamics,
         paint: (region: StrokeRegion): PixelBuffer | MaskBuffer => {
           const sourceRect = translateRect(region.docRect, shift.x, shift.y)
           const coverage = coverageBytes(region)
@@ -182,7 +184,7 @@ export function createCloneTool(): AdvancedToolController {
       }
       const marker = hover && offset ? { x: hover.x + offset.x, y: hover.y + offset.y } : source
       if (marker) drawCrosshair(context, toScreen(view, marker), 9)
-      drawBrushCursor(context, view, hover, size)
+      drawBrushCursor(context, view, hover, size, optionsOf(ctx).clone.look)
     },
     hasSession: () => false,
     commitSession(): void {

@@ -51,7 +51,8 @@ export const MENUS: readonly Menu[] = Object.freeze([
       cmd('edit.undo'), cmd('edit.redo'), cmd('edit.toggle-last'), SEP,
       cmd('edit.cut'), cmd('edit.copy'), cmd('edit.copy-merged'), cmd('edit.paste'), cmd('edit.paste-in-place'), cmd('edit.clear'), SEP,
       cmd('edit.fill-foreground'), cmd('edit.fill-background'), cmd('edit.fill-foreground-preserve'), SEP,
-      cmd('edit.free-transform'), cmd('edit.perspective'), cmd('edit.shear'),
+      cmd('edit.free-transform'), cmd('edit.perspective'), cmd('edit.shear'), SEP,
+      cmd('brush.from-picture'), cmd('brush.from-picture-colors'),
     ],
   },
   {
@@ -116,7 +117,7 @@ export const MENUS: readonly Menu[] = Object.freeze([
     items: [
       cmd('help.search'), SEP,
       cmd('view.zoom-in'), cmd('view.zoom-out'), cmd('view.fit'), cmd('view.actual-pixels'), SEP,
-      check('view.panel-layers'), check('view.panel-properties'), check('view.panel-history'), check('view.panel-color'), SEP,
+      check('view.panel-layers'), check('view.panel-properties'), check('view.panel-history'), check('view.panel-color'), check('view.panel-brush'), SEP,
       check('view.rulers'), cmd('view.clear-guides'), SEP,
       cmd('view.toggle-panels'),
     ],

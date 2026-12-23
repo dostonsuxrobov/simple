@@ -263,6 +263,9 @@ const EDITOR_SPECS: readonly Spec[] = [
   ['ctrl+k', 'help.search'],
   ['f7', 'view.panel-layers'],
   ['f6', 'view.panel-color'],
+  ['f5', 'view.panel-brush'],
+  [',', 'brush.previous', true],
+  ['.', 'brush.next', true],
 ]
 
 /** Every binding whose command is a shared CommandId. */

@@ -12,8 +12,9 @@
 //   - live previews at the display level (compositor 'layer-pixels') aligned to the pyramid grid;
 //   - overlay drawing primitives and cursors (screen CSS px).
 // No DOM access at module level; Node tests load the tools through this module.
-import type { BlendMode, BrushTip, IntRect, MaskBuffer, PixelBuffer, Point, Rect, Rgb8, SelectionOp, StrokeSample } from '../../imaging/types.ts'
+import type { BlendMode, BrushTip, Dab, IntRect, MaskBuffer, PixelBuffer, Point, Rect, Rgb8, SelectionOp, StrokeSample } from '../../imaging/types.ts'
 import type {
+  BrushOptions,
   CompositePreview,
   DocumentState,
   SampleSource,
@@ -39,8 +40,12 @@ import { createRasterLayer, joinNextStep, nextLayerName, pixelEditBlocker } from
 import { compositeRect } from '../composite.ts'
 import { ancestorsOf, blockOf, effectiveLocks, isGroup, parentIdOf, placeForNew, selectedIds, shownInGroups, topmostOf } from '../groups.ts'
 import { applySelectionOp, selectionCoverage } from '../selection.ts'
-import { accumulateDab, compositeStroke, placeDabs } from '../../imaging/brush.ts'
+import { accumulateDab, compositeStroke, dabHere, dabReach, placeDabs } from '../../imaging/brush.ts'
 import type { BrushDynamics, DabCarry } from '../../imaging/brush.ts'
+import { finishCoverage, finishesCoverage, strokeLook } from '../../imaging/brushDynamics.ts'
+import type { StrokeLook } from '../../imaging/brushDynamics.ts'
+import { PLAIN_LOOK } from '../../imaging/brushLook.ts'
+import { stampFor } from '../../imaging/brushTips.ts'
 import { blendInto } from '../../imaging/blend.ts'
 import { cropMask } from '../../imaging/mask.ts'
 import { downsampleBuffer2x2, levelOffset, readSurfaceLevel } from '../pyramid.ts'
@@ -559,6 +564,8 @@ export interface PaintOptions {
   readonly selection: MaskBuffer | null
   /** Dissolve pattern seed. */
   readonly seed?: number
+  /** A colour per pixel (3 values, 0..255) instead of `color`. */
+  readonly colors?: Float32Array | null
 }
 
 /**
@@ -567,7 +574,8 @@ export interface PaintOptions {
  * transparency lock keeps alpha (colour mixes only where pixels exist). Returns a new buffer.
  */
 export function paintPixels(before: PixelBuffer, coverage: Float32Array, options: PaintOptions): PixelBuffer {
-  if (options.erase || options.mode === 'normal') {
+  const colors = options.erase ? null : options.colors ?? null
+  if (!colors && (options.erase || options.mode === 'normal')) {
     return compositeStroke(before, coverage, {
       color: options.color,
       opacity: options.opacity,
@@ -579,9 +587,9 @@ export function paintPixels(before: PixelBuffer, coverage: Float32Array, options
   const src = new Uint8ClampedArray(n * 4)
   const { r, g, b } = options.color
   for (let i = 0, p = 0; i < n; i += 1, p += 4) {
-    src[p] = r
-    src[p + 1] = g
-    src[p + 2] = b
+    src[p] = colors ? colors[i * 3] : r
+    src[p + 1] = colors ? colors[i * 3 + 1] : g
+    src[p + 2] = colors ? colors[i * 3 + 2] : b
     src[p + 3] = Math.round(clamp01(coverage[i]) * 255)
   }
   return blendPixels(before, { width: before.width, height: before.height, data: src }, {
@@ -688,6 +696,8 @@ export interface StrokeRegion {
   readonly before: PixelBuffer | MaskBuffer
   /** Accumulated stroke coverage 0..1, region-sized. */
   readonly coverage: Float32Array
+  /** Colour of each pixel (3 values, 0..255) for strokes of several colours, else null. */
+  readonly colors: Float32Array | null
   /** Selection coverage of the region (0..255), or null without a selection. */
   readonly selection: MaskBuffer | null
   readonly editor: PixelEditor
@@ -696,11 +706,15 @@ export interface StrokeRegion {
 export interface StrokeEngineOptions {
   readonly label: string
   readonly icon: HistoryIcon
+  /** A brush with a look of its own; it replaces `tip` and `dynamics`. */
+  readonly plan?: StrokeLook
   readonly tip: BrushTip
   /** Fraction of the diameter between dabs. */
   readonly spacing: number
   readonly smoothing: number
   readonly dynamics: BrushDynamics
+  /** The colour of dabs that bring none of their own. */
+  readonly color?: Rgb8
   /** New content of a region from its pre-stroke content and coverage. */
   readonly paint: (region: StrokeRegion) => PixelBuffer | MaskBuffer
 }
@@ -710,6 +724,8 @@ export interface StrokeEngine {
   readonly session: StrokeSession
   /** Feeds pointer samples (document coordinates); `final` catches the smoothed path up with the pointer. */
   add(samples: readonly StrokeSample[], final?: boolean): void
+  /** Adds paint where the stroke stands (airbrush at rest). */
+  hold(): void
   /** Repaints every touched region (after the paint function's inputs changed). */
   repaintAll(): void
   /** Commits (one history step when anything changed) or cancels the stroke. */
@@ -729,6 +745,8 @@ interface CoverageTile {
   readonly tx: number
   readonly ty: number
   readonly data: Float32Array
+  /** Colour times coverage, 3 values per pixel (strokes of several colours only). */
+  readonly colors: Float32Array | null
   dirty: IntRect | null
   touched: IntRect | null
 }
@@ -746,6 +764,10 @@ export function beginStrokeEngine(ctx: ToolContext, target: PaintTarget, options
   const selection = state.selection
   const tiles = new Map<number, CoverageTile>()
   const carry: DabCarry = { distance: 0, last: null }
+  const { plan } = options
+  const tip = plan ? plan.tip : options.tip
+  const dynamics = plan ? plan.dynamics : options.dynamics
+  const finishing = plan && finishesCoverage(plan.look) ? plan.look : null
   let open = true
   let bounds: IntRect | null = null
 
@@ -753,7 +775,7 @@ export function beginStrokeEngine(ctx: ToolContext, target: PaintTarget, options
     const key = tileKey(tx, ty)
     let tile = tiles.get(key)
     if (!tile) {
-      tile = { tx, ty, data: new Float32Array(TILE_AREA), dirty: null, touched: null }
+      tile = { tx, ty, data: new Float32Array(TILE_AREA), colors: plan?.colored ? new Float32Array(TILE_AREA * 3) : null, dirty: null, touched: null }
       tiles.set(key, tile)
     }
     return tile
@@ -770,6 +792,25 @@ export function beginStrokeEngine(ctx: ToolContext, target: PaintTarget, options
     return out
   }
 
+  /** The colours of a region, from the coverage before texture and wet edges. */
+  const extractColors = (tile: CoverageTile, rect: IntRect, coverage: Float32Array): Float32Array | null => {
+    if (!tile.colors) return null
+    const out = new Float32Array(coverage.length * 3)
+    const left = rect.x - tile.tx * TILE_SIZE
+    const top = rect.y - tile.ty * TILE_SIZE
+    for (let y = 0, i = 0; y < rect.height; y += 1) {
+      let from = ((top + y) * TILE_SIZE + left) * 3
+      for (let x = 0; x < rect.width; x += 1, i += 1, from += 3) {
+        const s = coverage[i]
+        if (!(s > 0)) continue
+        out[i * 3] = tile.colors[from] / s
+        out[i * 3 + 1] = tile.colors[from + 1] / s
+        out[i * 3 + 2] = tile.colors[from + 2] / s
+      }
+    }
+    return out
+  }
+
   const repaint = (tile: CoverageTile, rect: IntRect) => {
     let docRect: IntRect | null = rect
     if (target.clip) docRect = intersect(docRect, target.clip)
@@ -777,8 +818,10 @@ export function beginStrokeEngine(ctx: ToolContext, target: PaintTarget, options
     const localRect = toLocalRect(target, docRect)
     const before = session.editor.readBefore(localRect)
     const coverage = extract(tile, docRect)
+    const colors = extractColors(tile, docRect, coverage)
+    if (finishing) finishCoverage(coverage, docRect, finishing)
     const sel = selection ? selectionCoverage(selection, docRect) : null
-    const next = options.paint({ docRect, localRect, before, coverage, selection: sel, editor: session.editor })
+    const next = options.paint({ docRect, localRect, before, coverage, colors, selection: sel, editor: session.editor })
     writeRegion(session.editor, target, docRect, next)
   }
 
@@ -788,6 +831,31 @@ export function beginStrokeEngine(ctx: ToolContext, target: PaintTarget, options
       const rect = tile.dirty
       tile.dirty = null
       repaint(tile, rect)
+    }
+  }
+
+  const stampDabs = (dabs: readonly Dab[]) => {
+    for (const dab of dabs) {
+      const stamp = plan?.stamp ? stampFor(plan.stamp, dab, tip) : null
+      const half = stamp ? stamp.reach : dabReach(tip, dab)
+      let reach: IntRect | null = roundOut({ x: dab.x - half, y: dab.y - half, width: 2 * half, height: 2 * half })
+      if (target.clip) reach = intersect(reach, target.clip)
+      if (!reach) continue
+      const tx0 = Math.floor(reach.x / TILE_SIZE)
+      const ty0 = Math.floor(reach.y / TILE_SIZE)
+      const tx1 = Math.floor((reach.x + reach.width - 1) / TILE_SIZE)
+      const ty1 = Math.floor((reach.y + reach.height - 1) / TILE_SIZE)
+      for (let ty = ty0; ty <= ty1; ty += 1) {
+        for (let tx = tx0; tx <= tx1; tx += 1) {
+          const tile = tileFor(tx, ty)
+          const touched = accumulateDab(tile.data, TILE_SIZE, TILE_SIZE, tx * TILE_SIZE, ty * TILE_SIZE, dab, tip, stamp || tile.colors ? { stamp, colors: tile.colors, color: options.color } : undefined)
+          if (touched.width > 0 && touched.height > 0) {
+            tile.dirty = union(tile.dirty, touched)
+            tile.touched = union(tile.touched, touched)
+            bounds = union(bounds, touched)
+          }
+        }
+      }
     }
   }
 
@@ -805,28 +873,12 @@ export function beginStrokeEngine(ctx: ToolContext, target: PaintTarget, options
     },
     add(samples: readonly StrokeSample[], final = false): void {
       if (!open || !samples.length) return
-      const dabs = placeDabs(samples, options.tip, options.spacing, final ? 0 : options.smoothing, carry, options.dynamics)
-      for (const dab of dabs) {
-        const half = dab.diameter / 2 + 1
-        let reach: IntRect | null = roundOut({ x: dab.x - half, y: dab.y - half, width: 2 * half, height: 2 * half })
-        if (target.clip) reach = intersect(reach, target.clip)
-        if (!reach) continue
-        const tx0 = Math.floor(reach.x / TILE_SIZE)
-        const ty0 = Math.floor(reach.y / TILE_SIZE)
-        const tx1 = Math.floor((reach.x + reach.width - 1) / TILE_SIZE)
-        const ty1 = Math.floor((reach.y + reach.height - 1) / TILE_SIZE)
-        for (let ty = ty0; ty <= ty1; ty += 1) {
-          for (let tx = tx0; tx <= tx1; tx += 1) {
-            const tile = tileFor(tx, ty)
-            const touched = accumulateDab(tile.data, TILE_SIZE, TILE_SIZE, tx * TILE_SIZE, ty * TILE_SIZE, dab, options.tip)
-            if (touched.width > 0 && touched.height > 0) {
-              tile.dirty = union(tile.dirty, touched)
-              tile.touched = union(tile.touched, touched)
-              bounds = union(bounds, touched)
-            }
-          }
-        }
-      }
+      stampDabs(placeDabs(samples, tip, options.spacing, final ? 0 : options.smoothing, carry, dynamics))
+      flush()
+    },
+    hold(): void {
+      if (!open || !carry.last) return
+      stampDabs(dabHere(tip, carry, dynamics))
       flush()
     },
     repaintAll(): void {
@@ -837,7 +889,11 @@ export function beginStrokeEngine(ctx: ToolContext, target: PaintTarget, options
       if (!open) return
       open = false
       try {
-        if (commit) flush()
+        if (commit) {
+          // A click with a brush that follows the direction never moved: its one dab is still due.
+          if (carry.waiting) stampDabs(dabHere(tip, carry, dynamics))
+          flush()
+        }
       } finally {
         if (commit) session.commit()
         else session.cancel()
@@ -859,6 +915,23 @@ export function beginStrokeEngine(ctx: ToolContext, target: PaintTarget, options
     },
   }
   return engine
+}
+
+/** The stroke a brush tool's options describe, from the pointer event that starts it. Colours only for painting. */
+export function planStroke(ctx: ToolContext, options: BrushOptions, event: ToolPointerEvent, colors?: { readonly foreground: Rgb8; readonly background: Rgb8 }): StrokeLook {
+  const pen = event.pointerType === 'pen'
+  const { width, height } = ctx.store.getState()
+  return strokeLook(options.look ?? PLAIN_LOOK, {
+    size: options.size,
+    hardness: options.hardness,
+    flow: options.flow,
+    pressureSize: pen && options.pressureSize,
+    pressureFlow: pen && options.pressureOpacity,
+    seed: Math.floor(Math.random() * 0xffffffff),
+    zoom: ctx.view.getView().zoom,
+    symmetry: options.symmetry && options.symmetry !== 'none' ? { mode: options.symmetry, segments: options.segments, center: { x: width / 2, y: height / 2 } } : null,
+    ...colors,
+  })
 }
 
 /** Stroke samples of a pointer event: its coalesced samples (oldest first), ending at the event itself. */

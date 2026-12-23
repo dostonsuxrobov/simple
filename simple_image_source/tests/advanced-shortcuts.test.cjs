@@ -52,7 +52,8 @@ const DESIGN = [
   ['ctrl+[', 'layer.lower'], ['ctrl+]', 'layer.raise'], ['ctrl+shift+[', 'layer.to-back'], ['ctrl+shift+]', 'layer.to-front'],
   ['alt+[', 'layer.select-below'], ['alt+]', 'layer.select-above'],
   ['enter', 'session.commit'], ['ctrl+enter', 'session.commit'], ['escape', 'session.cancel'],
-  ['tab', 'view.toggle-panels'], ['f7', 'view.panel-layers'], ['f6', 'view.panel-color'],
+  ['tab', 'view.toggle-panels'], ['f7', 'view.panel-layers'], ['f6', 'view.panel-color'], ['f5', 'view.panel-brush'],
+  ['.', 'brush.next'], [',', 'brush.previous'],
 ]
 
 test('no chord is bound twice', () => {

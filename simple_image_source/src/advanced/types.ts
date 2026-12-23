@@ -24,6 +24,7 @@ import type {
   SelectionOp,
   Size,
 } from '../imaging/types.ts'
+import type { BrushLook, SymmetryMode } from '../imaging/brushLook.ts'
 
 // ---------------------------------------------------------------------------------------------
 // Sparse tiled storage (src/advanced/tiles.ts)
@@ -559,6 +560,13 @@ export interface BrushOptions {
   readonly pressureSize: boolean
   readonly pressureOpacity: boolean
   readonly blendMode: BlendMode
+  /** The tip and how it changes along a stroke. */
+  readonly look: BrushLook
+  /** Strokes are repeated around the middle of the picture. */
+  readonly symmetry: SymmetryMode
+  readonly segments: number
+  /** Smoothing drags the brush on a string (Photoshop's Pulled String) instead of averaging. */
+  readonly pulled: boolean
 }
 
 export type AspectPreset = 'free' | 'original' | '1:1' | '4:3' | '3:2' | '16:9' | '5:4' | '7:5'
@@ -587,6 +595,7 @@ export interface PanelVisibility {
   readonly properties: boolean
   readonly history: boolean
   readonly color: boolean
+  readonly brush: boolean
 }
 
 export interface EditorState {

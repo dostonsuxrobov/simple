@@ -80,9 +80,9 @@ import { MAX_SWATCHES, rememberColor, sameColor } from '../editorState.ts'
 // Public API
 // ---------------------------------------------------------------------------------------------
 
-export type PanelId = 'layers' | 'properties' | 'history' | 'color'
+export type PanelId = 'layers' | 'properties' | 'history' | 'color' | 'brush'
 
-export const PANEL_ORDER: readonly PanelId[] = Object.freeze(['layers', 'properties', 'history', 'color'] as const)
+export const PANEL_ORDER: readonly PanelId[] = Object.freeze(['layers', 'properties', 'history', 'color', 'brush'] as const)
 
 /** Everything a panel or dialog needs. Created once per editor session; its identity never changes. */
 export interface PanelContext {
@@ -1023,6 +1023,7 @@ const PLACEHOLDERS: Readonly<Record<PanelId, PanelDefinition>> = Object.freeze({
   properties: { id: 'properties', title: 'Properties', component: PropertiesPlaceholder },
   history: { id: 'history', title: 'History', component: HistoryPlaceholder },
   color: { id: 'color', title: 'Color', component: ColorPlaceholder },
+  brush: { id: 'brush', title: 'Brush', component: () => null },
 })
 
 /** The definition that renders a panel: a registered module, otherwise the built-in placeholder. */
@@ -1034,7 +1035,7 @@ export function panelDefinition(id: PanelId): PanelDefinition {
 // The dock
 // ---------------------------------------------------------------------------------------------
 
-const TAB_PANELS = ['properties', 'history', 'color'] as const
+const TAB_PANELS = ['properties', 'history', 'color', 'brush'] as const
 
 export interface PanelHostProps {
   readonly context: PanelContext

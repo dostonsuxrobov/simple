@@ -116,6 +116,7 @@ import {
   union,
   writeRegion,
 } from './tools/shared.ts'
+import { addBrushes, allBrushes, brushFromPixels, brushToolKey, chooseBrush, loadBrushes } from './brushLibrary.ts'
 import { TOOL_META } from './tools/index.ts'
 import { warpMask, warpPixels } from './tools/transform.ts'
 import { ADJUSTMENT_TYPES, adjustmentLabel, defaultAdjustment } from '../imaging/adjustments.ts'
@@ -145,7 +146,7 @@ import {
 export const DIGITS = Object.freeze(['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'] as const)
 export type Digit = typeof DIGITS[number]
 
-export type PanelCommandId = 'view.panel-layers' | 'view.panel-properties' | 'view.panel-history' | 'view.panel-color'
+export type PanelCommandId = 'view.panel-layers' | 'view.panel-properties' | 'view.panel-history' | 'view.panel-color' | 'view.panel-brush'
 
 export const ALIGN_EDGES = Object.freeze(['left', 'center', 'right', 'top', 'middle', 'bottom'] as const)
 export type AlignEdge = typeof ALIGN_EDGES[number]
@@ -163,6 +164,7 @@ export type EditorOnlyCommandId =
   | 'layer.group' | 'layer.new-group' | 'layer.ungroup'
   | 'tool.cycle-wand' | 'tool.cycle-retouch'
   | 'view.rulers' | 'view.clear-guides' | 'help.search'
+  | 'brush.next' | 'brush.previous' | 'brush.from-picture' | 'brush.from-picture-colors'
 
 export type EditorCommandId = CommandId | EditorOnlyCommandId
 
@@ -188,7 +190,8 @@ const STATIC_COMMANDS = [
   'brush.smaller', 'brush.larger', 'brush.softer', 'brush.harder',
   'tool.cycle-marquee', 'tool.cycle-lasso', 'tool.cycle-gradient', 'tool.cycle-shape',
   'session.commit', 'session.cancel',
-  'view.panel-layers', 'view.panel-properties', 'view.panel-history', 'view.panel-color',
+  'view.panel-layers', 'view.panel-properties', 'view.panel-history', 'view.panel-color', 'view.panel-brush',
+  'brush.next', 'brush.previous', 'brush.from-picture', 'brush.from-picture-colors',
   'filter.sharpen-more',
   'edit.perspective', 'edit.shear',
   'layer.align-left', 'layer.align-center', 'layer.align-right', 'layer.align-top', 'layer.align-middle', 'layer.align-bottom',
@@ -283,7 +286,7 @@ interface CommandRuntime {
   digits: DigitMemory | null
   clipboard: ClipboardEntry | null
   /** Panels shown before Tab hid them all. */
-  hiddenPanels: { layers: boolean; properties: boolean; history: boolean; color: boolean } | null
+  hiddenPanels: { layers: boolean; properties: boolean; history: boolean; color: boolean; brush: boolean } | null
   unsubscribe: (() => void) | null
 }
 
@@ -1968,6 +1971,34 @@ function stepBrush(ctx: ToolContext, kind: 'size' | 'hardness', direction: 1 | -
   ctx.view.requestOverlay()
 }
 
+/** The next or previous brush of the list for the tool in use. */
+async function stepBrushList(ctx: ToolContext, direction: 1 | -1): Promise<void> {
+  await loadBrushes()
+  const key = brushToolKey(effectiveTool(ctx))
+  if (!key) return
+  const list = allBrushes()
+  const at = list.findIndex((brush) => brush.id === ctx.editor.getState().options[key].look.preset)
+  const next = list[(at + direction + list.length) % list.length]
+  if (chooseBrush(ctx.editor, key, next.id, ctx.store.getState())) ctx.host.notify(next.name)
+  ctx.view.requestOverlay()
+}
+
+/** A brush whose tip is the selected part of the active layer (the whole layer without a selection). */
+async function brushFromPicture(ctx: ToolContext, keepColors: boolean): Promise<boolean> {
+  const state = ctx.store.getState()
+  const active = activeLayerOf(state)
+  if (!active || active.kind === 'adjustment') return fail(ctx, 'Select a layer with a picture to make a brush from.')
+  const entry = copyPixels(state, false)
+  const brush = entry ? brushFromPixels(entry.pixels, active.name, keepColors) : null
+  if (!brush) return fail(ctx, keepColors ? 'The selected area is empty.' : 'There is nothing dark enough here: dark parts of the picture become paint.')
+  const { added, kept } = await addBrushes([brush])
+  const key = brushToolKey(effectiveTool(ctx)) ?? 'brush'
+  if (key === 'brush') selectTool(ctx, 'brush')
+  chooseBrush(ctx.editor, key, added[0].id, state)
+  ctx.host.notify(kept ? `"${added[0].name}" is in your brushes.` : `"${added[0].name}" could not be saved: it is available until this window closes.`, kept ? 'normal' : 'error')
+  return true
+}
+
 function digitCommand(ctx: ToolContext, kind: 'opacity' | 'flow', digit: number): void {
   const runtime = runtimeOf(ctx.store)
   const tool = effectiveTool(ctx)
@@ -1994,22 +2025,22 @@ function zoomStep(ctx: ToolContext, direction: 1 | -1): void {
 function togglePanels(ctx: ToolContext): void {
   const runtime = runtimeOf(ctx.store)
   const panels = ctx.editor.getState().panels
-  const anyShown = panels.layers || panels.properties || panels.history || panels.color
+  const anyShown = panels.layers || panels.properties || panels.history || panels.color || panels.brush
   if (anyShown) {
     runtime.hiddenPanels = { ...panels }
-    ctx.editor.update({ panels: { layers: false, properties: false, history: false, color: false } })
+    ctx.editor.update({ panels: { layers: false, properties: false, history: false, color: false, brush: false } })
   } else {
-    const restore = runtime.hiddenPanels ?? { layers: true, properties: false, history: false, color: false }
+    const restore = runtime.hiddenPanels ?? { layers: true, properties: false, history: false, color: false, brush: false }
     runtime.hiddenPanels = null
     ctx.editor.update({ panels: restore })
   }
 }
 
-function togglePanel(ctx: ToolContext, panel: 'layers' | 'properties' | 'history' | 'color'): void {
+function togglePanel(ctx: ToolContext, panel: 'layers' | 'properties' | 'history' | 'color' | 'brush'): void {
   const { panels } = ctx.editor.getState()
   const layers = panel === 'layers' ? !panels.layers : panels.layers
   // Below the layers one panel is open at a time.
-  const others = panel === 'layers' ? panels : { properties: false, history: false, color: false, [panel]: !panels[panel] }
+  const others = panel === 'layers' ? panels : { properties: false, history: false, color: false, brush: false, [panel]: !panels[panel] }
   ctx.editor.update({ panels: { ...others, layers } })
 }
 
@@ -2097,6 +2128,8 @@ function hasSessionNow(ctx: CommandContext): boolean {
 }
 
 const doc = (run: Run, enabled?: CommandSpec['enabled']): CommandSpec => ({ run, enabled, document: true })
+const hasPicture = (ctx: ToolContext): boolean => activeIs(ctx.store.getState(), (layer) => layer.kind !== 'adjustment')
+
 const ui = (run: Run, enabled?: CommandSpec['enabled']): CommandSpec => ({ run, enabled })
 
 const alignCommand = (edge: AlignEdge): CommandSpec => doc((ctx) => alignLayer(ctx, edge),
@@ -2286,6 +2319,12 @@ const SPECS: Readonly<Record<(typeof STATIC_COMMANDS)[number], CommandSpec>> = {
   'view.panel-properties': ui((ctx) => togglePanel(ctx, 'properties')),
   'view.panel-history': ui((ctx) => togglePanel(ctx, 'history')),
   'view.panel-color': ui((ctx) => togglePanel(ctx, 'color')),
+  'view.panel-brush': ui((ctx) => togglePanel(ctx, 'brush')),
+
+  'brush.next': ui((ctx) => stepBrushList(ctx, 1), (ctx) => brushToolKey(effectiveTool(ctx)) !== null),
+  'brush.previous': ui((ctx) => stepBrushList(ctx, -1), (ctx) => brushToolKey(effectiveTool(ctx)) !== null),
+  'brush.from-picture': ui((ctx) => brushFromPicture(ctx, false), (ctx) => hasPicture(ctx)),
+  'brush.from-picture-colors': ui((ctx) => brushFromPicture(ctx, true), (ctx) => hasPicture(ctx)),
 
   'brush.smaller': ui((ctx) => stepBrush(ctx, 'size', -1), (ctx) => sizeOptionKey(effectiveTool(ctx)) !== null),
   'brush.larger': ui((ctx) => stepBrush(ctx, 'size', 1), (ctx) => sizeOptionKey(effectiveTool(ctx)) !== null),
@@ -2476,6 +2515,11 @@ const LABELS: Readonly<Partial<Record<EditorCommandId, string>>> = Object.freeze
   'view.panel-properties': 'Properties',
   'view.panel-history': 'History',
   'view.panel-color': 'Color',
+  'view.panel-brush': 'Brush',
+  'brush.next': 'Next Brush',
+  'brush.previous': 'Previous Brush',
+  'brush.from-picture': 'New Brush from Picture',
+  'brush.from-picture-colors': 'New Color Brush from Picture',
   'brush.smaller': 'Decrease Brush Size',
   'brush.larger': 'Increase Brush Size',
   'brush.softer': 'Decrease Brush Hardness',
