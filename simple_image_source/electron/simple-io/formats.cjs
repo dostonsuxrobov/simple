@@ -896,7 +896,7 @@ function detectBinaryMagic(head) {
   if (head.length >= 18 && startsWithAscii(head, 'BM') && [12, 16, 40, 52, 56, 64, 108, 124].includes(head.readUInt32LE(14))) {
     return { kind: 'bmp', confidence: 'high', details: {} }
   }
-  if (head.length >= 4 && ((startsWithAscii(head, 'II') && head[2] === 0x2a && head[3] === 0) || (startsWithAscii(head, 'MM') && head[2] === 0 && head[3] === 0x2a))) {
+  if (head.length >= 4 && ((startsWithAscii(head, 'II') && (head[2] === 0x2a || head[2] === 0x2b) && head[3] === 0) || (startsWithAscii(head, 'MM') && head[2] === 0 && (head[3] === 0x2a || head[3] === 0x2b)))) {
     return { kind: 'tiff', confidence: 'certain', details: {} }
   }
   if (head.length >= 12 && startsWithAscii(head, 'ftyp', 4)) return detectIsoMedia(head)

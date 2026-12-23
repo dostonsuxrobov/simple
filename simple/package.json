@@ -101,6 +101,11 @@
           "svgz",
           "avif",
           "ico",
+          "tif",
+          "tiff",
+          "heic",
+          "heif",
+          "hif",
           "psd"
         ],
         "name": "simple image",

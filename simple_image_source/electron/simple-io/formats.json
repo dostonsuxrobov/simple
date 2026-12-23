@@ -1280,7 +1280,7 @@
       "id": "tiff",
       "label": "TIFF image",
       "family": "image",
-      "status": "planned",
+      "status": "active",
       "extensions": [
         ".tif",
         ".tiff"
@@ -1299,14 +1299,19 @@
         {
           "offset": 0,
           "hex": "4d4d002a"
+        },
+        {
+          "offset": 0,
+          "hex": "49492b00"
+        },
+        {
+          "offset": 0,
+          "hex": "4d4d002b"
         }
       ],
       "workspaces": {
         "image": {
-          "open": {
-            "mode": "native",
-            "status": "planned"
-          },
+          "open": "native",
           "save": "sibling:png",
           "export": {
             "mode": "native",
@@ -1330,10 +1335,11 @@
       "id": "heic",
       "label": "HEIC photo",
       "family": "image",
-      "status": "planned",
+      "status": "active",
       "extensions": [
         ".heic",
-        ".heif"
+        ".heif",
+        ".hif"
       ],
       "mime": "image/heic",
       "route": [
@@ -1359,10 +1365,7 @@
       ],
       "workspaces": {
         "image": {
-          "open": {
-            "mode": "native",
-            "status": "planned"
-          },
+          "open": "native",
           "save": "sibling:png"
         }
       }

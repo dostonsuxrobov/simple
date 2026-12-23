@@ -108,8 +108,8 @@ async function replaceCalcRendererIcon(distRoot, sourceRoot) {
   return replaced
 }
 
-/** Puts the HEIC decoder beside the backend and libheif, as it is, under vendor (LGPL: it can be replaced there). */
-async function stageHeicDecoder(sourceRoot, temporaryRoot) {
+/** Puts the photo decoders beside the backend and libheif, as it is, under vendor (LGPL: it can be replaced there). */
+async function stagePhotoDecoders(sourceRoot, temporaryRoot) {
   const source = path.join(sourceRoot, 'electron', 'heic-decode.cjs')
   let code
   try { code = await fs.readFile(source, 'utf8') } catch (error) { if (error.code === 'ENOENT') return; throw error }
@@ -119,6 +119,14 @@ async function stageHeicDecoder(sourceRoot, temporaryRoot) {
   const library = path.join(sourceRoot, 'node_modules', 'libheif-js', 'libheif-wasm')
   await fs.mkdir(path.join(temporaryRoot, 'vendor', 'libheif'), { recursive: true })
   for (const name of ['libheif.js', 'libheif.wasm', 'LICENSE']) await fs.copyFile(path.join(library, name), path.join(temporaryRoot, 'vendor', 'libheif', name))
+
+  const tiff = path.join(sourceRoot, 'electron', 'tiff-decode.cjs')
+  if (!await fs.access(tiff).then(() => true, () => false)) return
+  await esbuild.build({
+    entryPoints: [tiff],
+    outfile: path.join(temporaryRoot, 'electron', 'tiff-decode.cjs'),
+    bundle: true, platform: 'node', format: 'cjs', target: 'node22', external: ['*/heic-decode.cjs'], legalComments: 'none',
+  })
 }
 
 async function stageMode(mode, lockHash) {
@@ -144,12 +152,12 @@ async function stageMode(mode, lockHash) {
     platform: 'node',
     format: 'cjs',
     target: 'node22',
-    // The HEIC decoder starts itself as a worker thread, so it has to stay a file of its own.
-    external: ['electron', 'mupdf', '*/heic-decode.cjs'],
+    // The photo decoders start themselves as worker threads, so they have to stay files of their own.
+    external: ['electron', 'mupdf', '*/heic-decode.cjs', '*/tiff-decode.cjs'],
     legalComments: 'none',
     sourcemap: false,
   })
-  await stageHeicDecoder(sourceRoot, temporaryRoot)
+  await stagePhotoDecoders(sourceRoot, temporaryRoot)
 
   if (mode === 'pdf') {
     // MuPDF's ES module loads its WASM beside import.meta.url. Preserve the

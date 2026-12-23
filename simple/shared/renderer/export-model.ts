@@ -237,7 +237,7 @@ export const COMMON_EXTENSIONS: readonly string[] = Object.freeze([
   '.pdf', '.docx', '.docm', '.dotx', '.dotm', '.doc', '.rtf', '.odt', '.txt', '.md', '.markdown', '.html', '.htm',
   '.xml', '.json', '.csv', '.tsv', '.tab', '.xlsx', '.xlsm', '.xlsb', '.xltx', '.xltm', '.xls', '.xlt', '.ods',
   '.fods', '.numbers', '.pptx', '.ppt', '.odp', '.epub', '.zip', '.png', '.apng', '.jpg', '.jpeg', '.jfif', '.jpe',
-  '.jif', '.webp', '.gif', '.bmp', '.tif', '.tiff', '.svg', '.svgz', '.avif', '.ico', '.heic', '.heif', '.psd',
+  '.jif', '.webp', '.gif', '.bmp', '.tif', '.tiff', '.svg', '.svgz', '.avif', '.ico', '.heic', '.heif', '.hif', '.psd',
   '.mp4', '.m4v', '.mov', '.webm', '.ogv', '.mkv',
 ])
 

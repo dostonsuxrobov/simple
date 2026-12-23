@@ -23,7 +23,7 @@ const REGISTRY_JSON = path.join(ROOT, 'shared', 'electron', 'formats.json')
 const SHIPPED_ROUTES = Object.freeze({
   docs: ['.docx', '.doc'],
   pdf: ['.pdf', '.txt', '.md'],
-  image: ['.png', '.jpg', '.jpeg', '.jfif', '.jpe', '.jif', '.webp', '.gif', '.apng', '.bmp', '.svg', '.svgz', '.avif', '.ico', '.psd'],
+  image: ['.png', '.jpg', '.jpeg', '.jfif', '.jpe', '.jif', '.webp', '.gif', '.apng', '.bmp', '.svg', '.svgz', '.avif', '.ico', '.tif', '.tiff', '.heic', '.heif', '.hif', '.psd'],
   video: ['.mp4', '.m4v', '.webm', '.ogv', '.mov', '.mkv'],
   calc: [
     '.xlsx', '.xlsm', '.xlsb', '.xls', '.xltx', '.xltm', '.xlt', '.xlam', '.xla',
@@ -245,6 +245,7 @@ test('sniff table: copies of the samples, mislabelled copies and generated fixtu
     ['image.bmp', Buffer.concat([Buffer.from('BM'), Buffer.alloc(12), Buffer.from([40, 0, 0, 0]), Buffer.alloc(40)]), 'bmp', false],
     ['scan.tif', Buffer.from('49492a0008000000', 'hex'), 'tiff', false],
     ['scan.tiff', Buffer.from('4d4d002a00000008', 'hex'), 'tiff', false],
+    ['large.tif', Buffer.from('49492b0008000000', 'hex'), 'tiff', false],
     ['icon.ico', Buffer.concat([Buffer.from('000001000100', 'hex'), Buffer.from([16, 16, 0, 0, 1, 0, 32, 0, 100, 0, 0, 0, 22, 0, 0, 0]), Buffer.alloc(100)]), 'ico', false],
     ['layers.psd', Buffer.concat([Buffer.from('8BPS'), Buffer.from([0, 1]), Buffer.alloc(32)]), 'psd', false],
     ['huge.psb', Buffer.concat([Buffer.from('8BPS'), Buffer.from([0, 2]), Buffer.alloc(32)]), 'psb', false],
@@ -473,17 +474,16 @@ test('content routes switch on when the target workspace starts opening the form
 })
 
 test('planned formats route, associate and appear in filters only once enabled', () => {
-  // .psd, .jfif/.jpe/.jif, .ico, .apng and .svgz are active now that the Image workspace opens them.
-  const planned = ['.tif', '.tiff', '.heic', '.heif']
-  for (const extension of planned) {
-    const format = formats.formatForExtension(extension, { includePlanned: true })
-    assert.ok(format, `${extension} is in the registry`)
-    assert.deepEqual(format.route, ['image'], extension)
-    assert.ok(format.workspaces.image.open, `${extension} declares an Image open`)
-    assert.equal(formats.defaultModeForExtension(extension), null, `${extension} is not routed while planned`)
-  }
-  assert.ok(!formats.openExtensions('image').includes('.tiff'))
-  assert.ok(formats.openExtensions('image').includes('.psd'))
+  // Every picture format is active now that the Image workspace opens them all, so one is switched off here.
+  const before = freshRegistry((data) => {
+    const psd = data.formats.find((entry) => entry.id === 'psd')
+    psd.status = 'planned'
+    psd.workspaces.image.open = { mode: 'native', status: 'planned' }
+  })
+  assert.ok(before.formatForExtension('.psd', { includePlanned: true }))
+  assert.equal(before.defaultModeForExtension('.psd'), null, '.psd is not routed while planned')
+  assert.ok(!before.openExtensions('image').includes('.psd'))
+  for (const extension of ['.psd', '.tiff', '.heic', '.hif']) assert.ok(formats.openExtensions('image').includes(extension), extension)
 
   const registry = freshRegistry((data) => activate(data, 'psd', 'image'))
   assert.equal(registry.defaultModeForExtension('LAYERS.PSD'), 'image')

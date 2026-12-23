@@ -48,7 +48,7 @@ const IMPORT_FORMATS = Object.freeze([
   { kind: 'markdown', label: 'Markdown', extensions: ['md', 'markdown', 'mdown', 'mkd'] },
   { kind: 'html', label: 'Web pages', extensions: ['html', 'htm', 'xhtml'] },
   { kind: 'text', label: 'Text files', extensions: ['txt', 'text', 'log'] },
-  { kind: 'image', label: 'Images', extensions: ['png', 'jpg', 'jpeg', 'jpe', 'jfif', 'gif', 'webp', 'bmp', 'dib', 'tif', 'tiff', 'svg', 'avif', 'ico', 'heic', 'heif'] },
+  { kind: 'image', label: 'Images', extensions: ['png', 'jpg', 'jpeg', 'jpe', 'jfif', 'gif', 'webp', 'bmp', 'dib', 'tif', 'tiff', 'svg', 'avif', 'ico', 'heic', 'heif', 'hif'] },
   { kind: 'presentation', label: 'Presentations', extensions: ['pptx', 'ppt', 'odp'], engine: true },
 ].map((entry) => Object.freeze({ ...entry, extensions: Object.freeze(entry.extensions) })))
 
