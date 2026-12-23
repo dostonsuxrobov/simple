@@ -386,4 +386,4 @@ async function combineFiles(entries, onProgress = () => {}, options = {}) {
   return { bytes, pageCount: output.getPageCount(), builtIn }
 }
 
-module.exports = { EXTENSIONS, LEGACY_DOC_POLICY, combineFiles, copyPagesKeepingLinks, officeKind, pageIndices }
+module.exports = { EXTENSIONS, LEGACY_DOC_POLICY, combineFiles, copyPagesKeepingLinks, officeKind, pageIndices, sourcePdf }

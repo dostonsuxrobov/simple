@@ -466,6 +466,13 @@ function columnPx(column) {
   return null
 }
 
+/** How wide a line of 11 pt text is at most in the fonts a PC may have, in pixels. */
+function lineWidth(line) {
+  let width = 0
+  for (const character of line) width += /[\u{1100}-\u{11ff}\u{2e80}-\u{9fff}\u{ac00}-\u{d7af}\u{ff00}-\u{ff60}\u{1f000}-\u{1ffff}]/u.test(character) ? 15.5 : /[MW@%mw]/.test(character) ? 13.5 : /[iljtfr.,:;'|! ()[\]-]/.test(character) ? 6 : /[A-Z\p{Lu}]/u.test(character) ? 10.5 : 9
+  return width
+}
+
 /** Widths from content for files that store none (CSV, ODS). */
 function contentWidths(rows, columnCount) {
   const widths = new Array(columnCount).fill(0)
@@ -473,11 +480,11 @@ function contentWidths(rows, columnCount) {
     for (let index = 0; index < columnCount; index += 1) {
       const text = row[index]?.text || ''
       if (!text || row[index].colspan > 1) continue
-      const longest = text.split('\n').reduce((maximum, line) => Math.max(maximum, line.length), 0)
+      const longest = text.split('\n').reduce((maximum, line) => Math.max(maximum, line.length > 60 ? 420 : lineWidth(line)), 0)
       widths[index] = Math.max(widths[index], longest)
     }
   }
-  return widths.map((length) => clamp(Math.round(length * 7.2 + 12), 48, 420))
+  return widths.map((width) => clamp(Math.ceil(width + 12), 48, 420))
 }
 
 /**

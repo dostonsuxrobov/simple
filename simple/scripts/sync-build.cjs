@@ -208,7 +208,8 @@ async function bundleLauncherWorkers() {
       entryPoints: [path.join(ROOT, 'launcher', `${name}-worker.cjs`)],
       outfile,
       bundle: true, platform: 'node', format: 'cjs', target: 'node22', legalComments: 'none',
-      external: ['electron'], plugins: [workerMupdf],
+      // The photo decoder is a thread of its own; workers ask the main process for HEIC pictures.
+      external: ['electron', '*/heic-decode.cjs'], plugins: [workerMupdf],
       metafile: true,
     })
     const inputs = {}
