@@ -108,6 +108,19 @@ async function replaceCalcRendererIcon(distRoot, sourceRoot) {
   return replaced
 }
 
+/** Puts the HEIC decoder beside the backend and libheif, as it is, under vendor (LGPL: it can be replaced there). */
+async function stageHeicDecoder(sourceRoot, temporaryRoot) {
+  const source = path.join(sourceRoot, 'electron', 'heic-decode.cjs')
+  let code
+  try { code = await fs.readFile(source, 'utf8') } catch (error) { if (error.code === 'ENOENT') return; throw error }
+  const staged = code.replaceAll("'libheif-js/libheif-wasm/", "'../vendor/libheif/")
+  if (staged === code || /['"]libheif-js/.test(staged)) throw new Error(`${source} loads libheif in a way this script does not know.`)
+  await fs.writeFile(path.join(temporaryRoot, 'electron', 'heic-decode.cjs'), staged)
+  const library = path.join(sourceRoot, 'node_modules', 'libheif-js', 'libheif-wasm')
+  await fs.mkdir(path.join(temporaryRoot, 'vendor', 'libheif'), { recursive: true })
+  for (const name of ['libheif.js', 'libheif.wasm', 'LICENSE']) await fs.copyFile(path.join(library, name), path.join(temporaryRoot, 'vendor', 'libheif', name))
+}
+
 async function stageMode(mode, lockHash) {
   const config = CONFIG[mode]
   const sourceRoot = path.join(WORKSPACE, config.folder)
@@ -131,10 +144,12 @@ async function stageMode(mode, lockHash) {
     platform: 'node',
     format: 'cjs',
     target: 'node22',
-    external: ['electron', 'mupdf'],
+    // The HEIC decoder starts itself as a worker thread, so it has to stay a file of its own.
+    external: ['electron', 'mupdf', '*/heic-decode.cjs'],
     legalComments: 'none',
     sourcemap: false,
   })
+  await stageHeicDecoder(sourceRoot, temporaryRoot)
 
   if (mode === 'pdf') {
     // MuPDF's ES module loads its WASM beside import.meta.url. Preserve the

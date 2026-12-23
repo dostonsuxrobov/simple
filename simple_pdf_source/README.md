@@ -45,7 +45,7 @@ A local-first PDF reader and editor. It is the PDF module of the Simple desktop 
 
 ### Convert, compare and print
 
-- Open PDF, Word, OpenDocument, RTF, spreadsheets, Markdown, HTML, text and pictures (PNG, JPEG, WebP, GIF, BMP, TIFF, SVG, AVIF). An installed LibreOffice or Microsoft Office gives closer results for office files and is needed for presentations and old `.doc` files. The source file is never changed.
+- Open PDF, Word, OpenDocument, RTF, spreadsheets, Markdown, HTML, text and pictures (PNG, JPEG, WebP, GIF, BMP, TIFF, SVG, AVIF, HEIC photos). An installed LibreOffice or Microsoft Office gives closer results for office files and is needed for presentations and old `.doc` files. The source file is never changed.
 - Export as PDF, PNG, JPEG, WebP, Word, text, Markdown or HTML, for all or chosen pages.
 - Scan & OCR recognises text in scanned pages on this computer, in English, Russian, Ukrainian, Kazakh, Uzbek (Latin and Cyrillic), Turkish, Spanish, French, German, Italian, Portuguese and Polish, or two of them together, makes it searchable and lets you correct words in the picture.
 - Compare two PDFs side by side, with removed and added words marked.

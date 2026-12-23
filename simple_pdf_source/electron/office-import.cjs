@@ -48,7 +48,7 @@ const IMPORT_FORMATS = Object.freeze([
   { kind: 'markdown', label: 'Markdown', extensions: ['md', 'markdown', 'mdown', 'mkd'] },
   { kind: 'html', label: 'Web pages', extensions: ['html', 'htm', 'xhtml'] },
   { kind: 'text', label: 'Text files', extensions: ['txt', 'text', 'log'] },
-  { kind: 'image', label: 'Images', extensions: ['png', 'jpg', 'jpeg', 'jpe', 'jfif', 'gif', 'webp', 'bmp', 'dib', 'tif', 'tiff', 'svg', 'avif', 'ico'] },
+  { kind: 'image', label: 'Images', extensions: ['png', 'jpg', 'jpeg', 'jpe', 'jfif', 'gif', 'webp', 'bmp', 'dib', 'tif', 'tiff', 'svg', 'avif', 'ico', 'heic', 'heif'] },
   { kind: 'presentation', label: 'Presentations', extensions: ['pptx', 'ppt', 'odp'], engine: true },
 ].map((entry) => Object.freeze({ ...entry, extensions: Object.freeze(entry.extensions) })))
 
@@ -217,7 +217,7 @@ function looksLikeText(bytes) {
 
 const SNIFF_KINDS = {
   pdf: 'pdf', png: 'image', jpeg: 'image', gif: 'image', webp: 'image', bmp: 'image', tiff: 'image',
-  ico: 'image', avif: 'image', svg: 'image', heic: 'heic', docx: 'word', xlsx: 'spreadsheet', ods: 'spreadsheet',
+  ico: 'image', avif: 'image', svg: 'image', heic: 'image', docx: 'word', xlsx: 'spreadsheet', ods: 'spreadsheet',
   odt: 'odt', pptx: 'presentation', odp: 'presentation', doc: 'word-legacy', xls: 'spreadsheet', ppt: 'presentation',
   rtf: 'rtf',
 }
@@ -2292,6 +2292,21 @@ function webpIsLossy(bytes) {
   return false
 }
 
+/** A HEIC photo as a JPEG, or as a PNG when parts of it are see-through. */
+async function heicToImage(bytes) {
+  const { width, height, rgba } = await require('./heic-decode.cjs').decodeHeic(bytes).catch((error) => {
+    throw codedError(error.code === 'HEIC_UNSUPPORTED' ? 'UNSUPPORTED_IMAGE' : 'IMAGE_DAMAGED', error.message)
+  })
+  const pixels = Buffer.from(rgba.buffer, rgba.byteOffset, rgba.byteLength)
+  let opaque = true
+  for (let index = 3; opaque && index < pixels.length; index += 4) opaque = pixels[index] === 255
+  const { nativeImage } = require('electron')
+  if (!opaque || !nativeImage?.createFromBitmap) return { data: require('./image-to-pdf.cjs').encodePng(width, height, 4, pixels), mime: 'image/png', width, height }
+  // A bitmap is blue first.
+  for (let index = 0; index < pixels.length; index += 4) { const red = pixels[index]; pixels[index] = pixels[index + 2]; pixels[index + 2] = red }
+  return { data: nativeImage.createFromBitmap(pixels, { width, height }).toJPEG(92), mime: 'image/jpeg', width, height }
+}
+
 /**
  * Decodes any image Chromium understands (WebP, GIF, BMP, AVIF, ICO, SVG, and
  * PNG or JPEG) and re-encodes it as PNG, or as JPEG for opaque photos from a
@@ -2303,7 +2318,8 @@ function webpIsLossy(bytes) {
 async function rasterizeImage(bytes, options = {}) {
   const buffer = toBuffer(bytes)
   const type = options.type || sniffImageType(buffer)
-  if (!type || !IMAGE_MIME[type] || type === 'tiff' || type === 'heic') throw unsupportedImageError(type)
+  if (type === 'heic') return heicToImage(buffer)
+  if (!type || !IMAGE_MIME[type] || type === 'tiff') throw unsupportedImageError()
   const lossy = type === 'jpeg' || type === 'avif' || (type === 'webp' && webpIsLossy(buffer))
   const maxPixels = Math.max(1, Math.min(60e6, Number(options.maxPixels) || 40e6))
   const scale = Number(options.scale) > 0 ? Number(options.scale) : 1
@@ -2359,7 +2375,7 @@ async function pickedImageData(bytes, name = 'image') {
       const image = tiffFirstImage(buffer)
       return { data: image.data, mime: image.mime }
     }
-    if (!type || type === 'heic') throw unsupportedImageError(type)
+    if (!type) throw unsupportedImageError()
     let scale = 1
     if (type === 'svg') {
       const size = svgDimensions(decodeText(buffer).text)
@@ -2376,8 +2392,7 @@ async function pickedImageData(bytes, name = 'image') {
   }
 }
 
-function unsupportedImageError(type) {
-  if (type === 'heic') return codedError('UNSUPPORTED_IMAGE', "HEIC photos can't be opened yet. In Photos, save or export the picture as JPEG, then open the JPEG.")
+function unsupportedImageError() {
   return codedError('UNSUPPORTED_IMAGE', "This picture uses a format Simple can't read. Save it as PNG or JPEG, then try again.")
 }
 
@@ -2478,7 +2493,6 @@ async function convertToPdf(input, options = {}) {
   const fileRoots = base ? [base.root] : []
   if (!kind) throw unsupportedFormatError(name)
   try {
-    if (kind === 'heic') throw unsupportedImageError('heic')
     if (kind === 'image') {
       const type = detected.sniffed && IMAGE_MIME[detected.sniffed] ? detected.sniffed : sniffImageType(bytes)
       if (!type) throw codedError('IMAGE_DAMAGED', namedMessage(name, "This picture is damaged or isn't really an image file."))
@@ -2486,7 +2500,6 @@ async function convertToPdf(input, options = {}) {
       if (type === 'png' || type === 'jpeg' || type === 'tiff') {
         return { data: await imageToPdfBytes(bytes, `.${type === 'jpeg' ? 'jpg' : type}`, title), warnings: [], kind, converted: true }
       }
-      if (type === 'heic') throw unsupportedImageError('heic')
       const raster = await rasterizeImage(bytes, { type })
       return { data: await imageToPdfBytes(raster.data, raster.mime === 'image/png' ? '.png' : '.jpg', title), warnings: [], kind, converted: true }
     }

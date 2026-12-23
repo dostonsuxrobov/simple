@@ -25,7 +25,7 @@ const SUPPORTED_EXTENSIONS = new Set([
   '.pdf', '.docx', '.docm', '.dotx', '.dotm', '.doc', '.odt', '.rtf',
   '.xlsx', '.xlsm', '.xltx', '.xltm', '.xlsb', '.xls', '.ods', '.csv', '.tsv',
   '.md', '.markdown', '.mdown', '.mkd', '.html', '.htm', '.xhtml', '.txt', '.text', '.log',
-  '.png', '.jpg', '.jpeg', '.jpe', '.jfif', '.gif', '.webp', '.bmp', '.dib', '.tif', '.tiff', '.svg', '.avif', '.ico',
+  '.png', '.jpg', '.jpeg', '.jpe', '.jfif', '.gif', '.webp', '.bmp', '.dib', '.tif', '.tiff', '.svg', '.avif', '.ico', '.heic', '.heif',
   '.pptx', '.ppt', '.odp',
 ])
 const {

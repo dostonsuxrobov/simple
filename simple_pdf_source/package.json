@@ -32,6 +32,7 @@
     "@signpdf/utils": "4.1.0",
     "cfb": "1.2.2",
     "jszip": "^3.10.1",
+    "libheif-js": "1.23.7",
     "mammoth": "^1.8.0",
     "markdown-it": "14.3.2",
     "mupdf": "1.28.0",
