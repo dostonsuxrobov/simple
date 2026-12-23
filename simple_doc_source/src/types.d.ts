@@ -83,6 +83,7 @@ declare global {
     loadRecovery(id: string, password?: string): Promise<DocumentPayload | LockedDocument>;
     clearRecovery(id: string): Promise<void>;
     pathForFile(file: File): string | null;
+    setPassword(input: { password: string; previous: string | null }): Promise<string>;
     keepProtection(id: string | null): void;
     setTitle(title: string): void;
     minimize(): void;

@@ -107,6 +107,7 @@ const icons = {
   comment: icon('<path d="M4.5 5h15v10.5h-8l-4.5 3.75V15.5H4.5z"/><path d="M8.5 9.25h7M8.5 12h4.5"/>'),
   bookmark: icon('<path d="M7 3.5h10v17l-5-3.75-5 3.75z"/>'),
   list: icon('<path d="M9 7h11M9 12h11M9 17h11"/><path d="M4.5 7h.01M4.5 12h.01M4.5 17h.01" stroke-width="2.6"/>'),
+  lock: icon('<rect x="5" y="10.5" width="14" height="9.5" rx="2"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/>'),
   person: icon('<circle cx="12" cy="8.5" r="3.75"/><path d="M4.75 20c.9-3.6 3.7-5.5 7.25-5.5s6.35 1.9 7.25 5.5"/>'),
   clipboard: icon('<path d="M8.5 4.5h-2v16h11v-16h-2"/><path d="M9 3h6v3H9z"/><path d="M9.5 11h5M9.5 14.5h5"/>'),
   check: icon('<path d="m5 12.5 4.5 4.5L19 7.5"/>'),
@@ -170,6 +171,7 @@ document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
         <div class="action-menu" id="action-menu" role="menu" hidden>
           <button role="menuitem" id="export-menu-item">${icons.export}<span><strong>Export As…</strong><small>Word, PDF, OpenDocument, web page and more</small></span></button>
           <button role="menuitem" id="save-as-button">${icons.saveAs}<span><strong>Save as</strong><small>F12 or Ctrl+Shift+S</small></span></button>
+          <button role="menuitem" id="password-button">${icons.lock}<span><strong id="password-label">Protect with password</strong><small id="password-hint">Only the password opens the file</small></span></button>
           <button role="menuitem" id="author-button" title="The name shown on your comments and suggestions">${icons.person}<span><strong>Author name</strong><small id="author-name-label">Author</small></span></button>
         </div>
       </nav>
@@ -420,6 +422,8 @@ let originalDocument: DocumentSnapshot & { data: Uint8Array; sourceData?: Uint8A
 let packageSource: Uint8Array | null = null;
 /** For a password-protected document: the id under which the main process keeps its password. */
 let protection: string | null = null;
+/** The same for the file as it was opened or last saved; another value means the password changes with the next save. */
+let savedProtection: string | null = null;
 let carryFailed = false;
 /** What the last export could not write of the comments and suggestions. */
 let reviewLeftOut = { failed: false, untracked: 0 };
@@ -621,9 +625,12 @@ modeChip.addEventListener("click", () => { handle?.setMode("edit"); });
 function setTitle() {
   titleLabel.textContent = documentName;
   titleLabel.classList.toggle("is-draggable", documentOpen && !protection);
+  const passwordNote = protection === savedProtection ? "" : protection ? "\nThe new password takes effect when you save." : "\nIts password is removed when you save.";
   titleLabel.title = !documentOpen ? "" : protection
-    ? `${documentName}\nProtected with a password. Export As makes a PDF without one.`
-    : `${documentName}\nDrag out of the window for a PDF copy`;
+    ? `${documentName}\nProtected with a password. Export As makes a PDF without one.${passwordNote}`
+    : `${documentName}\nDrag out of the window for a PDF copy${passwordNote}`;
+  $("password-label").textContent = protection ? "Document password" : "Protect with password";
+  $("password-hint").textContent = protection ? "Change or remove the password" : "Only the password opens the file";
   refreshModeChip();
   saveState.textContent = saving ? "Saving…" : dirty ? "Unsaved" : documentOpen ? savedStateLabel() : "Ready";
   saveState.classList.toggle("is-dirty", dirty);
@@ -864,7 +871,7 @@ function currentReviewKey() {
 
 function hasUnsavedChanges(model = handle?.getDocument(), review = currentReviewKey()) {
   if (!handle || !documentOpen || !savedState) return false;
-  if (savedState.model === null) return true;
+  if (savedState.model === null || protection !== savedProtection) return true;
   if (review !== savedState.review) return true;
   return model !== savedState.model && model !== contentCleanModel;
 }
@@ -924,6 +931,7 @@ function adoptDocumentModel(saved: boolean) {
   const model = handle.getDocument();
   const review = currentReviewKey();
   savedState = { model: saved ? model : null, review };
+  savedProtection = protection;
   lastSeenModel = model;
   lastSeenReview = review;
   contentCleanModel = null;
@@ -1008,7 +1016,7 @@ async function checkpointRecovery() {
     if (!dirty) {
       clearRecoveryTimers();
       if (snapshotSaved) await dropOwnRecovery();
-    } else if (!snapshotSaved || revision !== checkpointRevision) {
+    } else if (!snapshotSaved || revision !== checkpointRevision || protection !== checkpointProtection) {
       scheduleRecovery(snapshotSaved ? RECOVERY_IDLE_DELAY_MS : RECOVERY_RETRY_DELAY_MS);
     }
   }
@@ -1292,6 +1300,47 @@ async function openWith(load: (password?: string) => Promise<OpenResult>, option
   }
 }
 
+/** Sets, changes or removes the password of the document. The file has it from the save that follows. */
+async function editPassword() {
+  if (!documentOpen) { notify("Open or create a document first.", "error"); return; }
+  if (saving || saveFlowActive) { notify("Wait for the current save, export or print preparation to finish.", "error"); return; }
+  const answer = await openFormDialog({
+    icon: icons.lock,
+    title: protection ? "Document password" : "Protect with password",
+    message: "The file is encrypted and opens only with its password. A forgotten password cannot be recovered: without it, nobody can open the file again.",
+    fields: [
+      { id: "password", label: protection ? "New password" : "Password", password: true, maxLength: 255 },
+      { id: "again", label: "Re-enter password", password: true, maxLength: 255 },
+    ],
+    submitLabel: protection ? "Change and save" : "Protect and save",
+    ...(protection ? { extraAction: { id: "remove", label: "Remove password" } } : {}),
+    validate: ({ password, again }) => (!password
+      ? { field: "password", message: "Type a password." }
+      : password !== again ? { field: "again", message: "The passwords do not match." } : null),
+  });
+  if (!answer) return;
+  if (answer.action === "remove") {
+    const choice = await askChoice({
+      title: "Remove the password?",
+      message: `“${documentName}” is saved without a password. Anyone who has the file can open it.`,
+      choices: [{ id: "cancel", label: "Cancel" }, { id: "remove", label: "Remove and save", primary: true }],
+    });
+    if (choice !== "remove") return;
+  }
+  try {
+    setProtection(answer.action === "remove" ? null : await window.simpleDocs.setPassword({ password: answer.values.password, previous: protection }));
+  } catch (error) {
+    console.error(error);
+    notify(cleanErrorMessage(error, "The password could not be set."), "error");
+    return;
+  }
+  syncDirty("password");
+  setTitle();
+  // Until it is saved, the change counts as unsaved work, and the recovery copy follows it.
+  if (dirty) scheduleRecovery();
+  await saveDocument(false);
+}
+
 async function openInNewWindow(filePath?: string) {
   try {
     await window.simpleDocs.openInNewWindow(filePath);
@@ -1351,13 +1400,14 @@ function reviewCopyNote(verb: "included" | "printed") {
 /** Converted originals (.doc without a local engine, RTF/HTML saved as .doc): edits go to a .docx beside them. */
 async function planBesideSource(): Promise<SiblingPlan | null> {
   if (!docsBridge.planSaveBesideSource || !docsBridge.saveBesideSource) return null;
-  const unchangedDoc = currentFormat === "doc" && Boolean(originalDocument?.sourceData) && sameAsFile();
+  // (A .doc file has no password here, so a protected one becomes a .docx.)
+  const unchangedDoc = currentFormat === "doc" && !protection && Boolean(originalDocument?.sourceData) && sameAsFile();
   if (documentOrigin !== "converted" && !(currentFormat === "doc" && currentPath && !unchangedDoc)) return null;
   try {
     const plan = await docsBridge.planSaveBesideSource();
     if (!plan) return null;
     // A formatted .doc saves in place while a local Office engine exists.
-    return documentOrigin === "converted" || !plan.officeEngine ? plan : null;
+    return documentOrigin === "converted" || protection || !plan.officeEngine ? plan : null;
   } catch (error) {
     console.warn("Could not plan a save beside the original", error);
     return null;
@@ -1462,6 +1512,9 @@ async function saveDocument(forceDialog = false): Promise<boolean> {
       }
       if (!result) return false;
       const propertiesLost = !unchanged && carryFailed;
+      const passwordChanged = protection !== savedProtection;
+      const backupIsOpen = Boolean(protection) && !savedProtection;
+      savedProtection = protection;
       packageSource = data;
       currentPath = result.path;
       currentFormat = result.format === 'doc' ? 'doc' : 'docx';
@@ -1494,6 +1547,8 @@ async function saveDocument(forceDialog = false): Promise<boolean> {
       else if (result.backupName) messages.push(`Saved. A backup of the original is next to it as “${result.backupName}”.`);
       else if (savingCopy && result.path !== previousPath) messages.push(`Saved a copy as “${result.name}”. The original “${fileName(previousPath)}” is unchanged.`);
       else messages.push("Saved.");
+      if (passwordChanged) messages.push(protection ? "It now opens only with this password." : "It no longer has a password.");
+      if (backupIsOpen && result.backupName) messages.push("The backup has no password.");
       if (propertiesLost) messages.push("The document properties and custom data of the opened file could not be copied into it.");
       if (!unchanged) messages.push(...reviewLeftOutNotes());
       for (const warning of result.warnings ?? []) messages.push(sentence(String(warning)));
@@ -1825,6 +1880,7 @@ async function exportDocument(format: DocumentExportFormat) {
           refreshDocumentNotice();
         }
         savedState = { model: exportedModel, review: freshExport && reviewLeftOut.failed ? "" : exportedReview };
+        savedProtection = protection;
         contentCleanModel = null;
         originalDocument = { revision: exportedRevision, model: exportedModel, review: exportedReview, data, sourceData: result.sourceData };
         dirty = hasUnsavedChanges();
@@ -2398,6 +2454,7 @@ $("redo-button").addEventListener("click", () => { if (editorShown() && bridge?.
 // Like the ribbon, the title bar's Undo and Redo leave the caret where it is.
 for (const id of ["undo-button", "redo-button"]) $(id).addEventListener("mousedown", (event) => event.preventDefault());
 $("author-button").addEventListener("click", () => void editAuthorName());
+$("password-button").addEventListener("click", () => { toggleMenu(false); void editPassword(); });
 $("discard-close").addEventListener("click", async () => {
   closeModal.hidden = true;
   // Discarding also retires the recovery copies of this work, including a restored one.
@@ -2694,6 +2751,7 @@ function searchCommands(): SearchCommand[] {
     { id: "simple:undo", label: "Undo", group: "Edit", shortcut: "Ctrl+Z", enabled: !$<HTMLButtonElement>("undo-button").disabled, run: () => { bridge?.undo(); } },
     { id: "simple:redo", label: "Redo", group: "Edit", shortcut: "Ctrl+Y", enabled: !$<HTMLButtonElement>("redo-button").disabled, run: () => { bridge?.redo(); } },
     { id: "simple:focus", label: "Focus mode", group: "View", keywords: ["full screen", "distraction free"], shortcut: "F11", enabled: true, run: () => window.simpleDocs.toggleFullscreen() },
+    { id: "simple:password", label: protection ? "Change or remove the password" : "Protect with password", group: "File", keywords: ["encrypt", "lock", "secure", "protect document", "remove password"], enabled: documentOpen && !saving, hint: "Open or create a document first.", run: () => void editPassword() },
     { id: "simple:author", label: "Author name for comments", group: "Review", keywords: ["user name", "my name", "initials", "suggestions"], enabled: true, run: () => void editAuthorName() },
     { id: "simple:close", label: "Close window", group: "File", keywords: ["exit", "quit"], shortcut: "Ctrl+W", enabled: true, run: () => requestClose() },
   );

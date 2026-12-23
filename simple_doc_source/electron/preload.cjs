@@ -71,6 +71,8 @@ contextBridge.exposeInMainWorld('simpleDocs', {
   pathForFile: (file) => {
     try { return webUtils.getPathForFile(file) || null } catch { return null }
   },
+  // Answers the id of the new password; the file has it from the next save on.
+  setPassword: (input) => ipcRenderer.invoke('document:set-password', input),
   // The document this window keeps: the passwords of its earlier ones are forgotten.
   keepProtection: (id) => ipcRenderer.send('document:protection', id),
   setTitle: (title) => ipcRenderer.send('window:set-title', title),
