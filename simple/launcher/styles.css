@@ -128,3 +128,28 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px s
 @media (prefers-reduced-motion: reduce) {
   * { transition-duration: .01ms !important; }
 }
+
+/* Mail merge (merge.js). */
+.merge-head { padding: 12px 0 8px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.merge-head strong { font-weight: 600; }
+.merge-head .tool-inline { flex-wrap: nowrap; gap: 4px; color: var(--muted-foreground); font-size: 12px; white-space: nowrap; }
+.tool-dialog .merge-head input { width: 52px; height: 28px; flex: none; padding: 0 6px; text-align: center; font-size: 12px; }
+.merge-head .text-button[aria-label] { min-width: 28px; font-size: 16px; line-height: 1; }
+.merge-none { color: var(--muted-foreground); }
+/* Only the middle scrolls: the progress, Stop and what happened are always in sight. */
+#merge-dialog[open] { display: flex; flex-direction: column; overflow: hidden; }
+.merge-body { min-height: 0; margin: 0 -8px; padding: 0 8px; flex: 0 1 auto; overflow: auto; }
+#merge-fields { max-height: max(138px, calc(100vh - 480px)); }
+#merge-output { flex: 1.4; }
+#merge-progress { flex: none; margin-top: 10px; }
+#merge-sheet { max-width: 40%; flex: 0 1 auto; }
+.merge-row { padding: 6px 0; }
+.merge-row select { width: 34%; }
+.merge-value { width: 30%; overflow: hidden; color: var(--muted-foreground); text-overflow: ellipsis; white-space: nowrap; }
+.merge-value.merge-misfit { color: var(--destructive); }
+.merge-unmatched select { border-style: dashed; border-color: var(--foreground); }
+.tool-dialog .merge-unmatched small { color: var(--foreground); }
+#merge-work > .combine-hint { margin: 8px 0 0; }
+#merge-work [hidden] { display: none; }
+#merge-message { margin: 10px 0 0; overflow-wrap: anywhere; }
+.merge-problems { max-height: min(80px, 14vh); flex: none; margin: 6px 0 0; padding: 0 0 0 16px; overflow: auto; color: var(--muted-foreground); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
