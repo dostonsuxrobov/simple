@@ -2475,7 +2475,8 @@ async function convertWordToPdf(bytes, extension = 'docx', options = {}) {
 /**
  * Converts any importable file to PDF bytes.
  * @param {Buffer|Uint8Array} input
- * @param {{name?: string, sourcePath?: string, kind?: string}} [options]
+ * @param {{name?: string, sourcePath?: string, kind?: string, confidential?: boolean}} [options]
+ *   confidential: the content was decrypted for this, so no other program gets it
  * @returns {Promise<{data: Buffer|Uint8Array, warnings: string[], kind: string, converted: boolean}>}
  */
 async function convertToPdf(input, options = {}) {
@@ -2504,7 +2505,7 @@ async function convertToPdf(input, options = {}) {
       return { data: await imageToPdfBytes(raster.data, raster.mime === 'image/png' ? '.png' : '.jpg', title), warnings: [], kind, converted: true }
     }
     const engineCandidate = ENGINE_INPUTS.has(extension) && ['word', 'word-legacy', 'spreadsheet', 'rtf', 'odt', 'presentation'].includes(kind)
-    const engine = engineCandidate ? await officeEngine() : null
+    const engine = engineCandidate && !options.confidential ? await officeEngine() : null
     if (engine) {
       try {
         return { data: await convertWithEngine(bytes, extension, kind), warnings: [], kind, converted: true }

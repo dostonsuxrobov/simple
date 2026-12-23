@@ -23,6 +23,9 @@ function createHarness() {
   const handlers = new Map()
   const saveDialogs = []
   const saveAnswers = []
+  const listeners = new Map()
+  // Set to a list to let the window answer password questions; null cancels one.
+  const window = { passwords: null, asked: [] }
   let resolveReady
   const ready = new Promise((resolve) => { resolveReady = resolve })
 
@@ -30,7 +33,14 @@ function createHarness() {
     constructor() { this.id = 1 }
     on() {}
     once() {}
-    send() {}
+    get isDestroyed() { return window.passwords ? () => false : undefined }
+    removeListener() {}
+    send(channel, message) {
+      if (channel !== 'pdf:password-wanted') return
+      window.asked.push([message.name, message.wrong])
+      const answer = window.passwords.shift() ?? null
+      setImmediate(() => listeners.get('pdf:password-answer')({ sender: this }, message.id, answer))
+    }
     startDrag() {}
     async getPrintersAsync() { return [] }
   }
@@ -69,7 +79,7 @@ function createHarness() {
     },
     ipcMain: {
       handle: (channel, handler) => handlers.set(channel, handler),
-      on() {},
+      on: (channel, listener) => listeners.set(channel, listener),
     },
     nativeImage: { createFromPath: () => ({}) },
     shell: { showItemInFolder() {}, async openExternal() {} },
@@ -102,7 +112,8 @@ function createHarness() {
     return target
   }
 
-  return { invoke, handlers, saveDialogs, saveAnswers, temp, tempFile }
+  const send = (channel, ...args) => listeners.get(channel)({ sender: new FakeWebContents() }, ...args)
+  return { invoke, send, window, handlers, saveDialogs, saveAnswers, temp, tempFile }
 }
 
 function loadMain() {

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, KeyboardEvent, ReactNode } from 'react'
-import type { FormFieldKind, FormFieldSettings, FormFieldTarget, PdfRect } from '../types'
+import type { FormFieldKind, FormFieldSettings, FormFieldTarget, PdfProtection, PdfRect, ProtectOptions } from '../types'
 import { parsePageRange } from './PrintDialog'
 import { Button } from './ui'
 
@@ -248,26 +248,57 @@ export function CropDialog({ scope, onSubmit, onClose }: { scope: PageScope; onS
   )
 }
 
-export interface ProtectSubmit {
-  openPassword: string
-  ownerPassword: string
-  allow: { print: boolean; copy: boolean; edit: boolean; comment: boolean; form: boolean }
-}
+export type ProtectSubmit = ProtectOptions
 
-export function ProtectDialog({ onSubmit, onClose }: { onSubmit: (submit: ProtectSubmit) => void; onClose: () => void }) {
+const EVERYTHING = { print: true, copy: true, edit: true, comment: true, form: true }
+
+export function ProtectDialog({ current, onChange, onSaveCopy, onClose }: {
+  /** How the open document is protected already. */
+  current?: PdfProtection
+  /** Null removes the protection. Resolves to what went wrong. */
+  onChange: (options: ProtectSubmit | null, permissionsPassword: string) => Promise<string | null>
+  onSaveCopy: (options: ProtectSubmit) => void
+  onClose: () => void
+}) {
   const [openPassword, setOpenPassword] = useState('')
   const [repeat, setRepeat] = useState('')
   const [restrict, setRestrict] = useState(false)
   const [ownerPassword, setOwnerPassword] = useState('')
   const [allow, setAllow] = useState({ print: false, copy: false, edit: false, comment: false, form: true })
+  const [copyOnly, setCopyOnly] = useState(false)
+  const [permissionsPassword, setPermissionsPassword] = useState('')
+  const [working, setWorking] = useState(false)
+  const [failed, setFailed] = useState('')
   const problem = openPassword && repeat && openPassword !== repeat ? 'The two passwords are not the same.'
-    : [openPassword, ownerPassword].some((password) => password.includes(',')) ? 'A password cannot contain a comma.'
-      : restrict && ownerPassword && ownerPassword === openPassword ? 'Use a different password for the restrictions.' : ''
-  const ready = !problem && (openPassword ? openPassword === repeat : restrict) && (!restrict || Boolean(ownerPassword))
+    : restrict && ownerPassword && ownerPassword === openPassword ? 'Use a different password for the restrictions.' : ''
+  const permitted = copyOnly || !current?.locked || Boolean(permissionsPassword)
+  const ready = !working && permitted && !problem && (openPassword ? openPassword === repeat : restrict) && (!restrict || Boolean(ownerPassword))
+
+  async function change(options: ProtectSubmit | null) {
+    setFailed('')
+    setWorking(true)
+    setFailed((await onChange(options, permissionsPassword)) || '')
+    setWorking(false)
+  }
+  function submit() {
+    const options = { openPassword, ownerPassword: restrict ? ownerPassword : '', allow: restrict ? allow : EVERYTHING }
+    if (copyOnly) onSaveCopy(options)
+    else void change(options)
+  }
   return (
-    <Dialog title="Protect with a password" submitLabel="Save protected copy" submitDisabled={!ready} onClose={onClose} onSubmit={() => onSubmit({ openPassword, ownerPassword: restrict ? ownerPassword : '', allow: restrict ? allow : { print: true, copy: true, edit: true, comment: true, form: true } })}>
+    <Dialog
+      title={current ? 'Change the protection' : 'Protect with a password'}
+      submitLabel={copyOnly ? 'Save protected copy' : current ? 'Change' : 'Protect'}
+      submitDisabled={!ready}
+      extra={current && <Button variant="ghost" disabled={working || !permitted || copyOnly} onClick={() => { void change(null) }}>Remove protection</Button>}
+      onClose={onClose}
+      onSubmit={submit}
+    >
+      {current?.locked && !copyOnly && (
+        <label className="dialog-field"><span>Password for the restrictions this PDF has now</span><input className="ui-input" type="password" autoComplete="off" value={permissionsPassword} onChange={(event) => setPermissionsPassword(event.target.value)} /></label>
+      )}
       <div className="dialog-row">
-        <label className="dialog-field"><span>Password to open</span><input className="ui-input" type="password" autoComplete="new-password" value={openPassword} onChange={(event) => setOpenPassword(event.target.value)} /></label>
+        <label className="dialog-field"><span>{current?.needsPassword ? 'New password to open' : 'Password to open'}</span><input className="ui-input" type="password" autoComplete="new-password" value={openPassword} onChange={(event) => setOpenPassword(event.target.value)} /></label>
         <label className="dialog-field"><span>Repeat</span><input className="ui-input" type="password" autoComplete="new-password" value={repeat} onChange={(event) => setRepeat(event.target.value)} /></label>
       </div>
       <label className="dialog-check"><input type="checkbox" checked={restrict} onChange={(event) => setRestrict(event.target.checked)} /> Restrict what readers may do</label>
@@ -283,8 +314,9 @@ export function ProtectDialog({ onSubmit, onClose }: { onSubmit: (submit: Protec
           <p className="ui-hint">Restrictions ask other programs to comply; only the password to open keeps the content secret.</p>
         </>
       )}
-      {problem && <p className="dialog-error" role="alert">{problem}</p>}
-      <p className="ui-hint">AES-256. A lost password cannot be recovered. The open document is not changed.</p>
+      <label className="dialog-check"><input type="checkbox" checked={copyOnly} onChange={(event) => setCopyOnly(event.target.checked)} /> Only protect a copy and leave this document as it is</label>
+      {(problem || failed) && <p className="dialog-error" role="alert">{problem || failed}</p>}
+      <p className="ui-hint">AES-256. A lost password cannot be recovered.{copyOnly ? '' : ' The change takes effect when you save.'}</p>
     </Dialog>
   )
 }

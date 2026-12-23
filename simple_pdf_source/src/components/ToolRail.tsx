@@ -35,7 +35,7 @@ const ITEMS: Array<{ id: RailAction; label: string; title: string; icon: LucideI
   'line',
   { id: 'export', label: 'Export', title: 'Export to other formats (Ctrl+Shift+E)', icon: Download },
   { id: 'combine', label: 'Combine', title: 'Add pages from other files', icon: Combine },
-  { id: 'protect', label: 'Protect', title: 'Save a copy with a password', icon: FileLock2 },
+  { id: 'protect', label: 'Protect', title: 'Set, change or remove the password', icon: FileLock2 },
   { id: 'compress', label: 'Compress', title: 'Save a smaller copy', icon: FileMinus2 },
   { id: 'ocr', label: 'Scan & OCR', title: 'Recognize text in scanned pages', icon: ScanText },
   { id: 'compare', label: 'Compare', title: 'Compare with another PDF', icon: FileDiff },

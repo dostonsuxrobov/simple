@@ -53,6 +53,12 @@ test('linearized owner-locked files over 256 KB are detected and unlocked', asyn
   assert.match(text, /Protected statement/)
 })
 
+test('a PDF encrypted for a certificate says so instead of asking for a password', async () => {
+  const bytes = Buffer.from(Buffer.from(await encryptedPdf('encrypt=aes-256,user-password=abc,owner-password=own')).toString('latin1').replace('/Filter/Standard', '/Filter/AdobePKI').replace('/Filter /Standard', '/Filter /AdobePKI'), 'latin1')
+  assert.ok(bytes.includes('AdobePKI'))
+  await assert.rejects(unlockPdf(bytes, ''), { code: 'PROTECTED_UNSUPPORTED' })
+})
+
 test('linearized user-password files ask for the password', async () => {
   const bytes = linearizedLayout(await textPdf('Protected statement', 'encrypt=aes-256,user-password=pw,owner-password=own'))
   assert.equal(tailMentionsEncrypt(bytes), false)

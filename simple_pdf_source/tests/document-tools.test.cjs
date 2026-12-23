@@ -171,7 +171,7 @@ test('a protected copy opens only with its password and carries the restrictions
   const unlocked = await unlockPdf(output, 'open me')
   assert.equal(unlocked.status, 'unlocked')
   assert.ok((await pageTexts(unlocked.data))[0].includes('Private'))
-  await assert.rejects(protect(await doc.save(), { openPassword: 'a,b' }), /comma/)
+  for (const password of ['a,b', '"q",', 'пароль', 'a\\b=c']) assert.equal((await unlockPdf(await protect(await doc.save(), { openPassword: password }), password)).status, 'unlocked', password)
   await assert.rejects(protect(await doc.save(), { openPassword: 'a', allow: { print: false } }), /permissions password/)
   // With only an open password, an empty owner password must not open the file.
   const simple = await protect(await doc.save(), { openPassword: 'only' })

@@ -20,7 +20,7 @@ function setup() {
   const client = {}
   vm.runInNewContext(compile('src/simple-io/io-client.ts'), { exports: client, require: () => ({}), TextDecoder, TextEncoder, window: {}, Uint8Array })
   const exports = {}
-  vm.runInNewContext(compile('src/lib/recovery.ts'), { exports, require: () => client, window, Date: FakeDate, console, Uint8Array })
+  vm.runInNewContext(compile('src/lib/recovery.ts'), { exports, require: () => client, window, Date: FakeDate, console, Uint8Array, TextDecoder, TextEncoder })
   const calls = []
   const io = { recovery: {
     write: async (snapshot) => { calls.push(['write', snapshot]); return { ok: true } },
@@ -54,6 +54,24 @@ test('unsaved work is copied after a pause, or after half a minute of steady edi
   for (let step = 0; step < 16; step += 1) { journal.changed(); await advance(2000) }
   assert.equal(calls.length, 2)
   assert.ok(calls[1][1].revision > calls[0][1].revision)
+})
+
+test('a protected document is only copied encrypted, and asks for its password again', async () => {
+  const { RecoveryJournal, readRecovered, io, calls } = setup()
+  const flip = (bytes) => Uint8Array.from(bytes, (byte) => byte ^ 255)
+  const seal = async (parts) => ({ envelope: new Uint8Array([9]), parts: parts.map(flip) })
+  const journal = new RecoveryJournal(io, 'pdf-1', () => ({ title: 'A.pdf', base: held(new Uint8Array([1, 2])), baseIsFile: false, edits, seal }))
+  journal.changed()
+  await journal.flush()
+  const { parts } = calls[0][1]
+  assert.deepEqual(parts.map((part) => part.name), ['base.sealed', 'edits.sealed', 'protection.pdf'])
+  assert.equal(new TextDecoder().decode(parts[1].data).includes('overlays'), false)
+  const protection = { id: 'p', needsPassword: true, mayEdit: true, locked: false }
+  const restored = await readRecovered({ parts }, async () => null, async (envelope, sealed) => ({ parts: sealed.map(flip), protection }))
+  assert.deepEqual([...restored.base], [1, 2])
+  assert.equal(restored.edits.pageIndex, 2)
+  assert.equal(restored.protection, protection)
+  assert.equal(await readRecovered({ parts }, async () => null, async () => null), null, 'cancelled')
 })
 
 test('a copy is removed after a save, and its revision keeps late writes out', async () => {

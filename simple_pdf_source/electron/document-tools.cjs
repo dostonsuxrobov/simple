@@ -233,8 +233,7 @@ async function protect(data, { openPassword = '', ownerPassword = '', allow = {}
   const passwords = [openPassword, ownerPassword]
   if (!passwords.some(Boolean)) throw new Error('Enter a password first.')
   for (const password of passwords) {
-    // The PDF writer separates its options with commas.
-    if (/[,\0]/.test(password)) throw new Error('A PDF password cannot contain a comma here. Choose another one.')
+    if (password.includes('\0')) throw new Error('A PDF password cannot contain this character. Choose another one.')
     if (Buffer.byteLength(password, 'utf8') > 127) throw new Error('This password is too long. Use at most 127 characters.')
   }
   const restricted = Object.keys(PERMISSIONS).filter((key) => allow[key] === false)
@@ -245,14 +244,16 @@ async function protect(data, { openPassword = '', ownerPassword = '', allow = {}
   const mupdf = await loadMupdf()
   const document = mupdf.Document.openDocument(data, 'application/pdf')
   try {
-    return new Uint8Array(document.saveToBuffer({
-      garbage: 1,
-      encrypt: 'aes-256',
-      ...(openPassword ? { 'user-password': openPassword } : {}),
+    // MuPDF separates its options with commas; in quotes a password may have them too.
+    const quoted = (password) => `"${password.replaceAll('"', '""')}"`
+    return new Uint8Array(document.saveToBuffer([
+      'garbage=1',
+      'encrypt=aes-256',
+      ...(openPassword ? [`user-password=${quoted(openPassword)}`] : []),
       // Without one, anybody could open the file as its owner with an empty password.
-      'owner-password': ownerPassword || openPassword,
-      permissions,
-    }).asUint8Array())
+      `owner-password=${quoted(ownerPassword || openPassword)}`,
+      `permissions=${permissions}`,
+    ].join(',')).asUint8Array())
   } finally {
     document.destroy()
   }
@@ -397,4 +398,4 @@ async function compress(data, { dpi = 150, quality = 70, onProgress } = {}) {
   }
 }
 
-module.exports = { compress, protect, redact, removeHiddenInformation }
+module.exports = { PERMISSIONS, compress, protect, redact, removeHiddenInformation }

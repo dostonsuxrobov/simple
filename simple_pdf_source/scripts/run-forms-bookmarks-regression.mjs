@@ -596,7 +596,7 @@ async function passwordPrompt(page) {
     throw new Error(`${error.message}; submitted: ${JSON.stringify(await page.evaluate('window.__passwordSubmits'))}`)
   }
   const notice = await page.evaluate(`document.querySelector('.document-notice')?.textContent ?? ''`)
-  assert.ok(notice.includes('unprotected copy'), `the unlocked copy is explained: ${notice}`)
+  assert.ok(notice.includes('keeps its password'), `the protection is explained: ${notice}`)
   const dirty = await page.evaluate(dirtyDot)
   assert.equal(dirty, false, 'unlocking alone is not an unsaved change')
   return { shownAfter, notice }

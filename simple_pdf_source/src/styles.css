@@ -1752,7 +1752,7 @@ textarea:focus-visible {
   padding: 0 9px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
-  color: var(--warning);
+  color: var(--muted-foreground);
   background: var(--muted);
   box-shadow: var(--shadow-sm);
   font-size: 11px;

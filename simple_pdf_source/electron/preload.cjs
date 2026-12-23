@@ -51,6 +51,17 @@ contextBridge.exposeInMainWorld('simple', {
   openBytes,
   getPathForFile,
   unlockPdf: (data, password) => ipcRenderer.invoke('pdf:unlock', data, password),
+  keepProtection: (id) => ipcRenderer.send('pdf:protection', id),
+  changeProtection: (id, options, permissionsPassword) => ipcRenderer.invoke('pdf:change-protection', id, options, permissionsPassword),
+  sealRecovery: (id, parts) => ipcRenderer.invoke('pdf:seal-recovery', id, parts),
+  openRecovery: (envelope, parts, password) => ipcRenderer.invoke('pdf:open-recovery', envelope, parts, password),
+  onPasswordWanted: (ask) => {
+    const listener = (_event, { id, name, wrong }) => {
+      Promise.resolve(ask(name, wrong)).catch(() => null).then((password) => ipcRenderer.send('pdf:password-answer', id, password))
+    }
+    ipcRenderer.on('pdf:password-wanted', listener)
+    return () => ipcRenderer.removeListener('pdf:password-wanted', listener)
+  },
   mutatePdf: (data, operation) => ipcRenderer.invoke('pdf:mutate', data, operation),
   textBackground: (data, pageIndex, edits, revision) => ipcRenderer.invoke('pdf:text-background', data, pageIndex, edits, revision),
   flattenOverlays: (data, overlays, formValues, documentEdits) => ipcRenderer.invoke('pdf:flatten-overlays', data, overlays, formValues, documentEdits),

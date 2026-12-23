@@ -1076,6 +1076,22 @@ export default function App() {
     })
   }
 
+  /** Tries without a password first, then asks until one fits. Null when the user cancels. */
+  async function askUntilOpen<T extends { status: string }>(name: string, open: (password: string) => Promise<T>): Promise<T | null> {
+    let attempt = await open('')
+    while (attempt.status === 'needs-password' || attempt.status === 'wrong-password') {
+      const password = await requestPassword(name, attempt.status === 'wrong-password')
+      if (password === null) return null
+      attempt = await open(password)
+    }
+    return attempt
+  }
+
+  // Protected files that are added, compared or converted: the main process reads them.
+  const requestPasswordRef = useRef(requestPassword)
+  requestPasswordRef.current = requestPassword
+  useEffect(() => window.simple.onPasswordWanted((name, wrong) => requestPasswordRef.current(name, wrong)), [])
+
   // The main process keeps one window per file and checks at Save whether the
   // file changed on disk; for both it must know which file this window shows.
   const reportedPathRef = useRef<string | null>(null)
@@ -1093,19 +1109,20 @@ export default function App() {
   const fileBytesRef = useRef<DocumentBytes | null>(null)
   const [recoverable, setRecoverable] = useState<RecoveryEntry[]>([])
   const offeredRecoveryRef = useRef(false)
-  const recoverableDocumentRef = useRef<() => { title: string; base: DocumentBytes; baseIsFile: boolean; edits: { overlays: PdfOverlay[]; formValues: Record<string, PdfFormValue>; bookmarks: Bookmark[]; bookmarksDirty: boolean; pageRotations: Record<number, number>; pageIndex: number } } | null>(() => null)
+  const recoverableDocumentRef = useRef<() => { title: string; base: DocumentBytes; baseIsFile: boolean; edits: { overlays: PdfOverlay[]; formValues: Record<string, PdfFormValue>; bookmarks: Bookmark[]; bookmarksDirty: boolean; pageRotations: Record<number, number>; pageIndex: number }; seal?: (parts: Uint8Array[]) => Promise<{ envelope: Uint8Array; parts: Uint8Array[] }> } | null>(() => null)
   recoverableDocumentRef.current = () => (bytes && documentFile ? {
     title: documentFile.name,
     base: bytes,
     baseIsFile: fileBytesRef.current === bytes,
     edits: { overlays: overlaysWithPendingEdits(overlays, textEdit, objectEdit), formValues, bookmarks, bookmarksDirty, pageRotations, pageIndex },
+    // What a password protects is never copied to disk in the clear.
+    seal: documentFile.protection && ((parts: Uint8Array[]) => window.simple.sealRecovery(documentFile.protection!.id, parts)),
   } : null)
 
   function startJournal(file: OpenDocument | null, restored?: { docId: string; revision: number }) {
     void journalRef.current?.close()
     const io = getSimpleIO()
-    // What a password protects is never copied to disk in the clear.
-    journalRef.current = io && file && !file.unlocked
+    journalRef.current = io && file
       ? new RecoveryJournal(io, restored?.docId || `pdf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`, () => recoverableDocumentRef.current(), restored?.revision)
       : null
   }
@@ -1138,15 +1155,20 @@ export default function App() {
     setBusy('Restoring unsaved changes…')
     try {
       const payload = await io.recovery.read(entry.id)
-      const { base, edits } = await readRecovered(payload, async (filePath) => {
+      const recovered = await readRecovered(payload, async (filePath) => {
         const opened = await window.simple.openPath(filePath)
         return opened ? normalizeBytes(opened.data) : null
+      }, async (envelope, parts) => {
+        const opened = await askUntilOpen(entry.title || 'Recovered.pdf', (password) => window.simple.openRecovery(envelope, parts, password))
+        return opened?.parts && opened.protection ? { parts: opened.parts, protection: opened.protection } : null
       })
+      if (!recovered) return
+      const { base, edits, protection } = recovered
       offeredRecoveryRef.current = true
       const adopted = await io.recovery.adopt?.(entry.id)
       if (adopted && !adopted.ok) throw new Error(adopted.message || 'Another window has this document open.')
       const path = adopted?.path || null
-      await openPayload({ data: base, name: entry.title || 'Recovered.pdf', path, sourcePath: path, converted: false, signatureDetected: false, encrypted: false }, { docId: adopted?.docId || entry.docId || entry.id, revision: (entry.revision || 0) + 1 })
+      await openPayload({ data: base, name: entry.title || 'Recovered.pdf', path, sourcePath: path, converted: false, signatureDetected: false, encrypted: false, protection }, { docId: adopted?.docId || entry.docId || entry.id, revision: (entry.revision || 0) + 1 })
       setOverlays(edits.overlays)
       setFormValues(edits.formValues)
       setPageRotations(edits.pageRotations)
@@ -1157,7 +1179,7 @@ export default function App() {
         setBookmarksDirty(true)
         setBookmarkKey(bookmarkStorageKey(path, entry.id))
       }
-      showToast(path ? 'Unsaved changes restored. Save to keep them.' : 'Unsaved changes restored. Save to choose where to keep them.')
+      showToast(path && (!protection || protection.mayEdit) ? 'Unsaved changes restored. Save to keep them.' : 'Unsaved changes restored. Save to choose where to keep them.')
     } catch (error) {
       showToast(`Not restored: ${errorMessage(error)}`, undefined, undefined, { sticky: true })
     } finally {
@@ -1192,6 +1214,7 @@ export default function App() {
     pendingExportRef.current = null
     setSaveReport(null)
     startJournal(null)
+    window.simple.keepProtection(null)
     setDocumentFile(null)
     setCertifyQuestion(false)
     setBytes(null)
@@ -1220,37 +1243,31 @@ export default function App() {
 
   async function openPayload(payload: DocumentPayload, restored?: { docId: string; revision: number }) {
     let fileBytes = normalizeBytes(payload.data)
-    let unlocked = false
+    let protection = payload.protection
     // Files read by the main process arrive with its whole-file answer.
     const encrypted = typeof payload.encrypted === 'boolean' ? payload.encrypted : mayBeEncrypted(fileBytes)
     if (encrypted) {
-      let attempt = await window.simple.unlockPdf(fileBytes, '')
-      let wrong = false
-      while (attempt.status === 'needs-password' || attempt.status === 'wrong-password') {
-        const password = await requestPassword(payload.name, wrong)
-        if (password === null) return
-        attempt = await window.simple.unlockPdf(fileBytes, password)
-        wrong = attempt.status === 'wrong-password'
-      }
+      const attempt = await askUntilOpen(payload.name, (password) => window.simple.unlockPdf(fileBytes, password))
+      if (!attempt) return
       if (attempt.status === 'unlocked' && attempt.data) {
         fileBytes = normalizeBytes(attempt.data)
-        unlocked = true
+        protection = attempt.protection
       }
     }
+    window.simple.keepProtection(protection?.id ?? null)
     const base = new DocumentBytes(fileBytes)
     const file: OpenDocument = {
       name: payload.name,
-      // An unlocked copy must never silently overwrite the protected original.
-      path: unlocked ? null : payload.path,
+      // Who restricted changes to a file did not mean it to be replaced: Save asks where to put the copy.
+      path: protection && !protection.mayEdit ? null : payload.path,
       sourcePath: payload.sourcePath ?? payload.path,
       converted: payload.converted,
       signatureDetected: payload.signatureDetected,
-      unlocked,
+      protection,
     }
     revisionRef.current = 0
     revisionCounterRef.current = 0
-    // A converted file has never been saved as a PDF; an unlocked copy has
-    // no changes yet (Save still asks where to write it, path is null).
+    // A converted file has never been saved as a PDF.
     savedRevisionRef.current = file.converted || restored ? -1 : 0
     pendingSaveRef.current = null
     // A recognition still running belongs to the previous document.
@@ -1271,7 +1288,7 @@ export default function App() {
     setSaveReport(null)
     setBookmarksReadOnly(false)
     startJournal(file, restored)
-    fileBytesRef.current = file.path && !file.converted && !restored ? base : null
+    fileBytesRef.current = file.path && !file.converted && !restored && !protection ? base : null
     reportedPathRef.current = null
     setDocumentFile(file)
     setExportDialogOpen(false)
@@ -1311,7 +1328,7 @@ export default function App() {
     setOrganizing(false)
     closeComparison()
     rememberFile(file)
-    // Signed and unlocked documents get a persistent one-line notice instead.
+    // Signed and protected documents get a persistent one-line notice instead.
     if (file.converted) showToast('Converted to PDF — save to choose where to keep it')
   }
 
@@ -1519,12 +1536,13 @@ export default function App() {
         path: signed ? null : documentFile.path,
         name: signed ? signedCopyName(documentFile) : documentFile.name,
         forceDialog: forceDialog || signed,
+        protection: documentFile.protection?.id,
       })
       if (!result) return
       // Keep the immutable editing base plus the logical overlays in memory.
       // Every later save is regenerated from that base, so a long edit session
       // never feeds already-flattened covers/replacements back into itself.
-      const nextFile: OpenDocument = { ...documentFile, path: result.path, name: result.name, converted: false, signatureDetected: false, unlocked: false }
+      const nextFile: OpenDocument = { ...documentFile, path: result.path, name: result.name, converted: false, signatureDetected: false }
       const nextBookmarkKey = bookmarkStorageKey(result.path, pdf?.fingerprints?.[0] || `${result.name}:${output.data.byteLength}`)
       if (bookmarkKey && bookmarkKey !== nextBookmarkKey) localStorage.removeItem(bookmarkKey)
       setBookmarkKey(nextBookmarkKey)
@@ -1547,7 +1565,7 @@ export default function App() {
         showToast('Saved as a copy; the signed original was not changed', 'Show file', showFile)
       } else {
         bookmarksUnwrittenRef.current = false
-        showToast('Saved successfully', 'Show file', showFile)
+        showToast(documentFile.protection?.needsPassword ? 'Saved with its password' : 'Saved successfully', 'Show file', showFile)
       }
     } catch (error) {
       showToast(`Not saved: ${errorMessage(error)}`, undefined, undefined, { sticky: true })
@@ -2587,6 +2605,31 @@ export default function App() {
     if (documentFile?.signatureDetected) showToast('This PDF is already signed. Certifying it again would break the signature it has.')
     else if (passwordProtected) showToast('Password-protected PDFs are read-only in this version.')
     else setPageDialog('certify')
+  }
+
+  /** A new password (null: none) for the open document. Resolves to what went wrong, for the dialog. */
+  async function changeProtection(options: ProtectSubmit | null, permissionsPassword: string): Promise<string | null> {
+    if (!documentFile) return null
+    if (documentOperationRef.current) return 'Please wait for the current document operation to finish.'
+    documentOperationRef.current = true
+    try {
+      const result = await window.simple.changeProtection(documentFile.protection?.id ?? null, options, permissionsPassword)
+      if (result.status === 'wrong-password') return 'That is not the password for the restrictions.'
+      const protection = result.protection ?? undefined
+      window.simple.keepProtection(protection?.id ?? null)
+      setDocumentFile((current) => current && { ...current, protection })
+      fileBytesRef.current = null
+      // Undo does not bring the old password back, so only a save makes the document clean again.
+      savedRevisionRef.current = -1
+      setDirty(true)
+      setPageDialog(null)
+      showToast(options ? 'The document is protected from the next save on' : 'The next save writes the document without protection')
+      return null
+    } catch (error) {
+      return errorMessage(error)
+    } finally {
+      documentOperationRef.current = false
+    }
   }
 
   function saveProtectedCopy(options: ProtectSubmit) {
@@ -4070,9 +4113,11 @@ export default function App() {
     ? 'Protected PDF · reading only'
     : documentFile.signatureDetected
       ? 'Signed PDF · Save keeps the signed original and saves your changes as a copy'
-      : documentFile.unlocked
-        ? 'Protected PDF · Save writes an unprotected copy; the original is not changed'
-        : ''
+      : !documentFile.protection
+        ? ''
+        : documentFile.protection.mayEdit || documentFile.path
+          ? documentFile.protection.needsPassword ? 'Protected PDF · Save keeps its password' : 'Restricted PDF · Save keeps its restrictions'
+          : 'Restricted PDF · Its author does not want it changed, so Save makes a copy with the same protection'
 
   return (
     <div
@@ -4376,7 +4421,7 @@ export default function App() {
           case 'header-footer': return <HeaderFooterDialog scope={scope} fileName={documentFile.name} onSubmit={applyPageMarks} onRemove={() => remove('headerFooter')} onClose={close} />
           case 'watermark': return <WatermarkDialog scope={scope} onSubmit={applyPageMarks} onRemove={() => remove('watermark')} onClose={close} />
           case 'crop': return <CropDialog scope={scope} onSubmit={applyPageMarks} onClose={close} />
-          case 'protect': return <ProtectDialog onSubmit={saveProtectedCopy} onClose={close} />
+          case 'protect': return <ProtectDialog current={documentFile.protection} onChange={changeProtection} onSaveCopy={saveProtectedCopy} onClose={close} />
           case 'certify': return <CertifyDialog onSubmit={saveCertifiedCopy} onClose={close} />
           case 'compress': return <CompressDialog size={bytes.byteLength} onSubmit={saveSmallerCopy} onClose={close} />
           case 'split': return <SplitDialog pageCount={pdf.numPages} chapters={bookmarks.flatMap((bookmark) => !bookmark.depth && typeof bookmark.pageIndex === 'number' ? [{ title: bookmark.label, pageIndex: bookmark.pageIndex }] : [])} onSubmit={(parts) => { void splitDocument(parts) }} onClose={close} />

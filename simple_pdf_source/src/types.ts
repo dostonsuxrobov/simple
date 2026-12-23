@@ -62,6 +62,25 @@ export interface DocumentPayload {
   signatureDetected: boolean
   /** Decided by the main process from the whole file; absent for bytes the renderer opened itself. */
   encrypted?: boolean
+  /** Of a restored document that is unlocked already. */
+  protection?: PdfProtection
+}
+
+/** How the open document is encrypted; the passwords themselves stay in the main process. */
+export interface PdfProtection {
+  id: string
+  /** It cannot be opened without a password (otherwise it only has restrictions). */
+  needsPassword: boolean
+  /** Its restrictions allow changes, or it was opened with the password for them. */
+  mayEdit: boolean
+  /** It has restrictions, and only another password may change them. */
+  locked: boolean
+}
+
+export interface ProtectOptions {
+  openPassword: string
+  ownerPassword: string
+  allow: { print: boolean; copy: boolean; edit: boolean; comment: boolean; form: boolean }
 }
 
 export interface OpenDocument {
@@ -70,8 +89,8 @@ export interface OpenDocument {
   sourcePath: string | null
   converted: boolean
   signatureDetected: boolean
-  /** An unprotected copy of a password- or permissions-protected PDF. */
-  unlocked?: boolean
+  /** Saving encrypts the document again like this. */
+  protection?: PdfProtection
 }
 
 export interface PdfRect {
@@ -599,7 +618,16 @@ export interface SimpleApi {
   openBytes: (name: string, data: ArrayBuffer) => Promise<DocumentPayload>
   /** The path of a dropped file on disk, or '' when it has none (for example a browser download). */
   getPathForFile?: (file: File) => string
-  unlockPdf: (data: Uint8Array, password: string) => Promise<{ status: 'none' | 'needs-password' | 'wrong-password' | 'unlocked'; data?: Uint8Array }>
+  unlockPdf: (data: Uint8Array, password: string) => Promise<{ status: 'none' | 'needs-password' | 'wrong-password' | 'unlocked'; data?: Uint8Array; protection?: PdfProtection }>
+  /** The window shows the document with this protection now; earlier ones are forgotten. */
+  keepProtection: (id: string | null) => void
+  /** New passwords (null: none) for the open document, from the next save on. */
+  changeProtection: (id: string | null, options: ProtectOptions | null, permissionsPassword: string) => Promise<{ status: 'changed' | 'wrong-password'; protection?: PdfProtection | null }>
+  /** Encrypts the parts of a recovery copy; `envelope` is what opens them again with the document's password. */
+  sealRecovery: (id: string, parts: Uint8Array[]) => Promise<{ envelope: Uint8Array; parts: Uint8Array[] }>
+  openRecovery: (envelope: Uint8Array, parts: Uint8Array[], password: string) => Promise<{ status: 'needs-password' | 'wrong-password' | 'unlocked'; parts?: Uint8Array[]; protection?: PdfProtection }>
+  /** The main process needs the password of a file that is being added; null cancels. */
+  onPasswordWanted: (ask: (name: string, wrong: boolean) => Promise<string | null>) => () => void
   mutatePdf: (data: Uint8Array, operation: Record<string, unknown>) => Promise<Uint8Array>
   /** `revision` names the document, so later requests can leave out its bytes; null asks for them again. */
   textBackground: (data: Uint8Array | null, pageIndex: number, edits: Array<{ type: 'text'; cover: boolean; originalRect: PdfRect; originalText?: string }>, revision?: string) => Promise<Uint8Array | null>
@@ -633,7 +661,7 @@ export interface SimpleApi {
   certificateFile: (pick: boolean) => Promise<{ name: string } | null>
   createCertificate: (options: { name: string; password: string }) => Promise<{ name: string } | null>
   saveCertified: (data: Uint8Array, suggestedName: string, options: { password: string; reason: string; lock: boolean; pageIndex: number }) => Promise<{ path: string; signer: string; selfSigned: boolean } | null>
-  saveProtected: (data: Uint8Array, suggestedName: string, options: { openPassword: string; ownerPassword: string; allow: Record<string, boolean> }) => Promise<string | null>
+  saveProtected: (data: Uint8Array, suggestedName: string, options: ProtectOptions) => Promise<string | null>
   /** Write a copy with smaller pictures; `path` is null when that would not make it smaller. */
   saveCompressed: (data: Uint8Array, suggestedName: string, options: { dpi: number; quality: number }) => Promise<{ path: string | null; before: number; after: number; images: number } | null>
   /** Write each part as its own PDF in a new folder. */
@@ -652,7 +680,7 @@ export interface SimpleApi {
    * A file that changed on disk since this window read it is replaced only
    * after asking. null: the user cancelled; nothing was written.
    */
-  savePdf: (input: { data: Uint8Array; path: string | null; name: string; forceDialog: boolean }) => Promise<{ path: string; name: string; keptSignedOriginal?: boolean } | null>
+  savePdf: (input: { data: Uint8Array; path: string | null; name: string; forceDialog: boolean; protection?: string }) => Promise<{ path: string; name: string; keptSignedOriginal?: boolean } | null>
   showItem: (filePath: string) => Promise<void>
   getVersion: () => Promise<string>
   minimize: () => void

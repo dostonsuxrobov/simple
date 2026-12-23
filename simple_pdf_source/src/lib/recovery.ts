@@ -1,4 +1,4 @@
-import type { Bookmark, PdfFormValue, PdfOverlay } from '../types'
+import type { Bookmark, PdfFormValue, PdfOverlay, PdfProtection } from '../types'
 import type { DocumentBytes } from './documentBytes'
 import { recoveredPart, recoveredParts, type RecoveryEntry, type RecoveryPart, type RecoveryPayload, type SimpleIO } from '../simple-io/io-client'
 
@@ -18,10 +18,15 @@ export interface RecoverableDocument {
   /** The base is byte for byte the file on disk. */
   baseIsFile: boolean
   edits: RecoverableEdits
+  /** Encrypts the copy of a protected document. */
+  seal?: (parts: Uint8Array[]) => Promise<{ envelope: Uint8Array; parts: Uint8Array[] }>
 }
 
 const BASE_PART = 'base.pdf'
 const EDITS_PART = 'edits.json'
+// A protected document has these instead; the envelope tells how they were encrypted.
+const SEALED_PARTS = ['base.sealed', 'edits.sealed']
+const ENVELOPE_PART = 'protection.pdf'
 const IDLE_MS = 3000
 const LONGEST_WAIT_MS = 30000
 /** Writing takes at most about a twentieth of the time, however large the PDF is. */
@@ -76,15 +81,25 @@ export class RecoveryJournal {
     await this.running
   }
 
+  private async parts(document: RecoverableDocument): Promise<RecoveryPart[]> {
+    const edits = JSON.stringify(document.edits)
+    if (document.seal) {
+      const sealed = await document.seal([await document.base.read(), new TextEncoder().encode(edits)])
+      return [...sealed.parts.map((data, index) => ({ name: SEALED_PARTS[index], data })), { name: ENVELOPE_PART, data: sealed.envelope }]
+    }
+    const base: RecoveryPart = document.baseIsFile && document.base.byteLength > COPY_LIMIT
+      ? { name: BASE_PART, ref: 'source', required: true }
+      : { name: BASE_PART, data: await document.base.read() }
+    return [base, { name: EDITS_PART, data: edits }]
+  }
+
   private async write() {
     const started = Date.now()
     this.firstChange = 0
     try {
       const document = this.read()
       if (!document) return
-      const base: RecoveryPart = document.baseIsFile && document.base.byteLength > COPY_LIMIT
-        ? { name: BASE_PART, ref: 'source', required: true }
-        : { name: BASE_PART, data: await document.base.read() }
+      const parts = await this.parts(document)
       this.revision += 1
       this.stored = true
       const result = await this.io.recovery.write({
@@ -94,7 +109,7 @@ export class RecoveryJournal {
         kind: 'PDF',
         format: 'pdf',
         revision: this.revision,
-        parts: [base, { name: EDITS_PART, data: JSON.stringify(document.edits) }],
+        parts,
       })
       if (result && !result.ok && !result.dropped) console.warn('No recovery copy was written.', result)
     } catch (error) {
@@ -129,24 +144,39 @@ export async function recoverableEntries(io: SimpleIO): Promise<RecoveryEntry[]>
     .sort((a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime())
 }
 
-/** The base PDF and the edits of a copy. `readFile` is used when the base is the unchanged file itself. */
-export async function readRecovered(payload: RecoveryPayload, readFile: (path: string) => Promise<Uint8Array | null>): Promise<{ base: Uint8Array; edits: RecoverableEdits }> {
+/**
+ * The base PDF and the edits of a copy. `readFile` is used when the base is the unchanged file itself;
+ * `unseal` asks for the password of a protected document. Null when the user cancels that.
+ */
+export async function readRecovered(
+  payload: RecoveryPayload,
+  readFile: (path: string) => Promise<Uint8Array | null>,
+  unseal: (envelope: Uint8Array, parts: Uint8Array[]) => Promise<{ parts: Uint8Array[]; protection: PdfProtection } | null>,
+): Promise<{ base: Uint8Array; edits: RecoverableEdits; protection?: PdfProtection } | null> {
   if (payload.ok === false) throw new Error(payload.message || 'The recovery copy could not be read.')
+  const envelope = recoveredPart(payload, ENVELOPE_PART, 'bytes')
+  if (envelope) {
+    const parts = SEALED_PARTS.map((name) => recoveredPart(payload, name, 'bytes'))
+    if (!parts[0]?.byteLength || !parts[1]?.byteLength) throw new Error('The recovery copy is not complete.')
+    const opened = await unseal(envelope, [parts[0], parts[1]])
+    return opened && { base: opened.parts[0], edits: readEdits(new TextDecoder().decode(opened.parts[1])), protection: opened.protection }
+  }
   const reference = recoveredParts(payload).find((part) => part.name === BASE_PART)?.ref
   if (reference && reference.matches === false) throw new Error('The PDF was changed by another program, so these changes no longer fit it.')
   const base = reference ? await readFile(reference.path) : recoveredPart(payload, BASE_PART, 'bytes')
   const text = recoveredPart(payload, EDITS_PART)
   if (!base?.byteLength || !text) throw new Error('The recovery copy is not complete.')
+  return { base, edits: readEdits(text) }
+}
+
+function readEdits(text: string): RecoverableEdits {
   const edits = JSON.parse(text) as Partial<RecoverableEdits>
   return {
-    base,
-    edits: {
-      overlays: Array.isArray(edits.overlays) ? edits.overlays : [],
-      formValues: edits.formValues || {},
-      bookmarks: Array.isArray(edits.bookmarks) ? edits.bookmarks : [],
-      bookmarksDirty: edits.bookmarksDirty === true,
-      pageRotations: edits.pageRotations || {},
-      pageIndex: Number.isInteger(edits.pageIndex) ? edits.pageIndex! : 0,
-    },
+    overlays: Array.isArray(edits.overlays) ? edits.overlays : [],
+    formValues: edits.formValues || {},
+    bookmarks: Array.isArray(edits.bookmarks) ? edits.bookmarks : [],
+    bookmarksDirty: edits.bookmarksDirty === true,
+    pageRotations: edits.pageRotations || {},
+    pageIndex: Number.isInteger(edits.pageIndex) ? edits.pageIndex! : 0,
   }
 }

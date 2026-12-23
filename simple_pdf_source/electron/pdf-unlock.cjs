@@ -68,7 +68,14 @@ async function unlockPdf(data, password = '') {
   const bytes = data instanceof Uint8Array ? data : new Uint8Array(data)
   if (!hasEncryptionDictionary(bytes)) return { status: 'none' }
   const mupdf = await loadMupdf()
-  const doc = mupdf.Document.openDocument(bytes, 'application/pdf')
+  let doc
+  try {
+    doc = mupdf.Document.openDocument(bytes, 'application/pdf')
+  } catch (error) {
+    // Certificates (Adobe.PubSec) and rights management have no password that could be asked for.
+    if (!/encryption (handler|version|method|revision)|crypt/i.test(String(error?.message))) throw error
+    throw codedError('PROTECTED_UNSUPPORTED', 'This PDF is encrypted for a certificate or by an organisation’s rights management, not with a password, so Simple can’t open it.')
+  }
   try {
     // Owner-password-only files open without a prompt; they are still rewritten unencrypted.
     if (doc.needsPassword() && !doc.authenticatePassword(String(password || ''))) {
@@ -131,6 +138,7 @@ module.exports = {
   encryptionKind,
   hasEncryptionDictionary,
   isEncryptedPdfError,
+  loadMupdf,
   readableCopy,
   unlockPdf,
 }

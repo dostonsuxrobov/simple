@@ -225,8 +225,59 @@ function windowsFontDefinition(family, bold, italic, StandardFonts) {
  * through, everything else is converted without an office suite.
  * @returns {Promise<{data: Buffer|Uint8Array, warnings: string[], kind: string, converted: boolean}>}
  */
-function importAsPdf(bytes, name, sourcePath = null) {
-  return convertToPdf(bytes, sourcePath ? { name, sourcePath } : { name })
+async function importAsPdf(bytes, name, sourcePath = null, { ask, unlockPdfs = false } = {}) {
+  // A PDF that is opened by itself is unlocked by its window, which also keeps its protection.
+  const source = unlockPdfs || !hasEncryptionDictionary(bytes)
+    ? await require('./protected-import.cjs').readProtected(toBytes(bytes), name, ask)
+    : { data: bytes, unlocked: false }
+  return convertToPdf(source.data, { name, ...(sourcePath ? { sourcePath } : {}), ...(source.unlocked ? { confidential: true } : {}) })
+}
+
+// Passwords the windows are being asked for: id → what to do with the answer.
+const passwordQuestions = new Map()
+
+/** Lets a window ask for the password of a file; null when the user cancels or the window goes. */
+function passwordAsker(sender) {
+  if (typeof sender?.isDestroyed !== 'function') return undefined
+  return (name, wrong) => new Promise((resolve) => {
+    if (sender.isDestroyed()) { resolve(null); return }
+    const id = crypto.randomUUID()
+    const answer = (password) => {
+      passwordQuestions.delete(id)
+      sender.removeListener('destroyed', gone)
+      sender.removeListener('render-process-gone', gone)
+      resolve(typeof password === 'string' ? password : null)
+    }
+    const gone = () => answer(null)
+    sender.once('destroyed', gone)
+    sender.once('render-process-gone', gone)
+    passwordQuestions.set(id, { senderId: sender.id, answer })
+    sender.send('pdf:password-wanted', { id, name, wrong })
+  })
+}
+
+// How the protected documents that are open are encrypted (see pdf-protection.cjs), in memory only. A page
+// holds just the id of its document's entry and hands it over with every save, so a save can never use
+// another document's password or lose the protection unnoticed.
+const protections = new Map()
+
+function rememberProtection(sender, protection, password) {
+  const id = crypto.randomUUID()
+  protections.set(id, { ...protection, password, senderId: sender?.id ?? null })
+  const { needsPassword, mayEdit, locked } = protection
+  return { id, needsPassword, mayEdit, locked }
+}
+
+function protectionOf(sender, id) {
+  if (!id) return null
+  const entry = protections.get(id)
+  if (!entry || entry.senderId !== (sender?.id ?? null)) throw codedError('PROTECTION_FAILED', 'Simple no longer has the password of this document, so nothing was written. Open the file again.')
+  return entry
+}
+
+/** Forgets the protection of a window's earlier documents (all of them without an id). */
+function forgetProtections(senderId, keepId = null) {
+  for (const [id, entry] of protections) if (entry.senderId === senderId && id !== keepId) protections.delete(id)
 }
 
 /** True for a path Simple opens: a known extension, or a PDF without one. */
@@ -255,7 +306,7 @@ function freeOnceSent(bytes) {
 }
 
 /** The answer for a window that opens this file; the bytes in it are only for sending. */
-async function filePayload(filePath, ownerId = null) {
+async function filePayload(filePath, ownerId = null, ask = undefined) {
   // Taken before the read: a change that lands in between is then noticed at
   // save time instead of being missed.
   let stat
@@ -277,7 +328,7 @@ async function filePayload(filePath, ownerId = null) {
   if (ownerId !== null) windowDocuments.noteStamp(ownerId, filePath, stat)
   // A PDF keeps the fs Buffer: constructing a Uint8Array from it used to
   // duplicate the complete file before Electron's unavoidable IPC copy.
-  const result = await importAsPdf(original, path.basename(filePath), filePath)
+  const result = await importAsPdf(original, path.basename(filePath), filePath, { ask })
   const protection = documentProtection(result.converted ? '' : '.pdf', original)
   freeOnceSent(original)
   return {
@@ -526,7 +577,7 @@ function withoutNamePrefix(error, name) {
  * list and its undo history, and writes it when the document is saved.
  * @returns {Promise<{data: Uint8Array, added: number, files: {name: string, pages: number, converted: boolean}[], skipped: {name: string, code: string|null, reason: string}[], warnings: string[], bookmarks: object[]}>}
  */
-async function insertSources(baseData, insertIndex, sources) {
+async function insertSources(baseData, insertIndex, sources, ask) {
   const baseDoc = await loadPdf(baseData)
   const originalCount = baseDoc.getPageCount()
   const start = Math.max(0, Math.min(Number(insertIndex) || 0, originalCount))
@@ -538,7 +589,7 @@ async function insertSources(baseData, insertIndex, sources) {
   let firstError = null
   for (const source of sources) {
     try {
-      const converted = await importAsPdf(await source.read(), source.name, source.sourcePath)
+      const converted = await importAsPdf(await source.read(), source.name, source.sourcePath, { ask, unlockPdfs: true })
       const sourceDoc = await loadSourcePdf(converted.data, source.name)
       // Links between the inserted pages point at their inserted copies, not
       // at hidden duplicates of the source pages.
@@ -574,12 +625,12 @@ async function insertSources(baseData, insertIndex, sources) {
   }
 }
 
-function insertDocuments(baseData, insertIndex, paths) {
+function insertDocuments(baseData, insertIndex, paths, ask) {
   return insertSources(baseData, insertIndex, paths.map((filePath) => ({
     name: path.basename(filePath),
     sourcePath: filePath,
     read: () => fs.readFile(filePath),
-  })))
+  })), ask)
 }
 
 /** Files taken from one dropped folder at most. */
@@ -620,16 +671,16 @@ async function droppedSources(inputs) {
   return sources
 }
 
-async function insertDocumentPayloads(baseData, insertIndex, inputs) {
-  return insertSources(baseData, insertIndex, await droppedSources(inputs))
+async function insertDocumentPayloads(baseData, insertIndex, inputs, ask) {
+  return insertSources(baseData, insertIndex, await droppedSources(inputs), ask)
 }
 
 /** Several files as one new document. */
-async function combineDropped(inputs) {
+async function combineDropped(inputs, ask) {
   const { PDFDocument } = getPdfLib()
   const empty = await PDFDocument.create()
   empty.addPage()
-  const inserted = await insertSources(await empty.save(), 0, await droppedSources(inputs))
+  const inserted = await insertSources(await empty.save(), 0, await droppedSources(inputs), ask)
   const combined = await loadPdf(inserted.data)
   combined.removePage(combined.getPageCount() - 1)
   if (inserted.bookmarks.length) replacePdfOutlines(combined, inserted.bookmarks, getPdfLib())
@@ -1447,8 +1498,9 @@ function createWindow(openPath = null) {
   const rendererId = browserWindow.webContents.id
   if (openPath) windowDocuments.expect(rendererId, openPath)
   // A crashed page reloads to the home screen without saying so: it no longer shows its file.
-  browserWindow.webContents.on('render-process-gone', () => windowDocuments.forget(rendererId))
+  browserWindow.webContents.on('render-process-gone', () => { windowDocuments.forget(rendererId); forgetProtections(rendererId) })
   browserWindow.on('closed', () => {
+    forgetProtections(rendererId)
     windowDocuments.forget(rendererId)
     for (const [id, session] of imageExportSessions) {
       if (session.ownerId !== rendererId) continue
@@ -1713,7 +1765,7 @@ function registerIpc() {
     })
     if (result.canceled || !result.filePaths[0]) return null
     if (focusedElsewhere(event, result.filePaths[0])) return null
-    return filePayload(result.filePaths[0], event.sender.id)
+    return filePayload(result.filePaths[0], event.sender.id, passwordAsker(event.sender))
   })
 
   ipcMain.handle('file:open-in-new-window', async (event, requestedPath = null) => {
@@ -1735,7 +1787,7 @@ function registerIpc() {
   ipcMain.handle('file:open-path', async (event, filePath) => {
     if (focusedElsewhere(event, filePath)) return null
     try {
-      return await filePayload(filePath, event.sender.id)
+      return await filePayload(filePath, event.sender.id, passwordAsker(event.sender))
     } catch (error) {
       // A window made for this file that could not open it no longer stands in for it.
       windowDocuments.releasePending(event.sender.id)
@@ -1752,10 +1804,10 @@ function registerIpc() {
     trackForRecovery(event.sender, shown, docId)
   })
 
-  ipcMain.handle('file:open-bytes', async (_event, input) => {
+  ipcMain.handle('file:open-bytes', async (event, input) => {
     const buffer = toBytes(input.data)
     const name = String(input?.name || 'Document')
-    const result = await importAsPdf(buffer, name)
+    const result = await importAsPdf(buffer, name, null, { ask: passwordAsker(event.sender) })
     return {
       data: serializableBytes(result.data),
       name: result.converted ? `${safeBaseName(name)}.pdf` : name,
@@ -1767,9 +1819,45 @@ function registerIpc() {
     }
   })
 
-  ipcMain.handle('pdf:unlock', async (_event, data, password) => {
-    const result = await require('./pdf-unlock.cjs').unlockPdf(data, typeof password === 'string' ? password : '')
-    return result.data ? { status: result.status, data: serializableBytes(result.data) } : result
+  ipcMain.on('pdf:password-answer', (event, id, password) => {
+    const question = passwordQuestions.get(id)
+    if (question?.senderId === event.sender.id) question.answer(password)
+  })
+
+  ipcMain.handle('pdf:unlock', async (event, data, given) => {
+    const password = typeof given === 'string' ? given : ''
+    const bytes = toBytes(data)
+    const result = await require('./pdf-unlock.cjs').unlockPdf(bytes, password)
+    if (!result.data) return result
+    const protection = await require('./pdf-protection.cjs').readProtection(bytes, password)
+    return { status: result.status, data: serializableBytes(result.data), protection: rememberProtection(event.sender, protection, password) }
+  })
+  // The page shows this document now (null: none, or one without protection).
+  ipcMain.on('pdf:protection', (event, id) => forgetProtections(event.sender.id, id))
+
+  // A new password, or none, for the open document. It takes effect with the next save. Changing restrictions
+  // that somebody else set needs the password for them, as in every PDF program.
+  ipcMain.handle('pdf:change-protection', async (event, id, options, permissionsPassword) => {
+    const { hasFullRights, newProtection } = require('./pdf-protection.cjs')
+    const current = protectionOf(event.sender, id)
+    if (current?.locked && !(await hasFullRights(current, String(permissionsPassword || '')))) return { status: 'wrong-password' }
+    if (!options) return { status: 'changed', protection: null }
+    const { protection, password } = await newProtection(options)
+    return { status: 'changed', protection: rememberProtection(event.sender, protection, password) }
+  })
+
+  // Recovery copies of a protected document: sealed with a key that lies in its envelope.
+  ipcMain.handle('pdf:seal-recovery', async (event, id, parts) => {
+    const { sealRecovery } = require('./pdf-protection.cjs')
+    const protection = protectionOf(event.sender, id)
+    return { envelope: serializableBytes(protection.envelope), parts: parts.map((part) => serializableBytes(sealRecovery(toBytes(part), protection))) }
+  })
+  ipcMain.handle('pdf:open-recovery', async (event, envelope, parts, given) => {
+    const { openEnvelope, openRecovery } = require('./pdf-protection.cjs')
+    const password = typeof given === 'string' ? given : ''
+    const protection = await openEnvelope(toBytes(envelope), password)
+    if (!protection) return { status: password ? 'wrong-password' : 'needs-password' }
+    return { status: 'unlocked', parts: parts.map((part) => serializableBytes(openRecovery(toBytes(part), protection))), protection: rememberProtection(event.sender, protection, password) }
   })
 
   ipcMain.handle('pdf:mutate', async (_event, data, operation) => serializableBytes(await applyMutation(data, operation)))
@@ -1803,18 +1891,18 @@ function registerIpc() {
       filters: await documentDialogFilters(),
     })
     if (result.canceled || !result.filePaths.length) return null
-    const inserted = await insertDocuments(data, insertIndex, result.filePaths)
+    const inserted = await insertDocuments(data, insertIndex, result.filePaths, passwordAsker(event.sender))
     return { ...inserted, data: serializableBytes(inserted.data) }
   })
 
-  ipcMain.handle('pdf:insert-dropped-files', async (_event, data, insertIndex, inputs) => {
-    const inserted = await insertDocumentPayloads(data, insertIndex, inputs)
+  ipcMain.handle('pdf:insert-dropped-files', async (event, data, insertIndex, inputs) => {
+    const inserted = await insertDocumentPayloads(data, insertIndex, inputs, passwordAsker(event.sender))
     return { ...inserted, data: serializableBytes(inserted.data) }
   })
 
   // Files dropped together on the home screen: one new, unsaved document.
-  ipcMain.handle('file:combine-dropped', async (_event, inputs) => {
-    const combined = await combineDropped(inputs)
+  ipcMain.handle('file:combine-dropped', async (event, inputs) => {
+    const combined = await combineDropped(inputs, passwordAsker(event.sender))
     return {
       data: serializableBytes(combined.data),
       name: 'Combined.pdf',
@@ -1986,7 +2074,8 @@ function registerIpc() {
     const result = await showOpenDialogFor(event, { title: 'Compare with', properties: ['openFile'], filters: [{ name: 'PDF file', extensions: ['pdf'] }] })
     if (result.canceled || !result.filePaths[0]) return null
     const bytes = await fs.readFile(result.filePaths[0])
-    return { name: path.basename(result.filePaths[0]), data: serializableBytes(readableCopy ? await readableCopy(bytes) : bytes) }
+    const { data } = await require('./protected-import.cjs').readProtected(bytes, path.basename(result.filePaths[0]), passwordAsker(event.sender))
+    return { name: path.basename(result.filePaths[0]), data: serializableBytes(data) }
   })
 
   // Dragging pages out takes two steps: the file is made while the pointer is still on its way out of the
@@ -2027,6 +2116,8 @@ function registerIpc() {
   })
 
   ipcMain.handle('pdf:save', async (event, input) => {
+    // Checked before any question: without its password a protected document is not written at all.
+    const protection = protectionOf(event.sender, input.protection)
     let targetPath = input.forceDialog ? null : input.path
     let defaultPath = input.name || 'Untitled.pdf'
     let keptSignedOriginal = false
@@ -2068,7 +2159,7 @@ function registerIpc() {
       if (result.canceled || !result.filePath) return null
       targetPath = result.filePath.toLowerCase().endsWith('.pdf') ? result.filePath : `${result.filePath}.pdf`
     }
-    await atomicWrite(targetPath, input.data)
+    await atomicWrite(targetPath, protection ? await require('./pdf-protection.cjs').seal(toBytes(input.data), protection) : input.data)
     // The window now shows this file as it was just written.
     windowDocuments.noteStamp(event.sender.id, targetPath, await fs.stat(targetPath).catch(() => null))
     windowDocuments.setCurrent(event.sender.id, targetPath)

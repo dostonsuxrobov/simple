@@ -40,7 +40,7 @@ A local-first PDF reader and editor. It is the PDF module of the Simple desktop 
 - **Certify**: save a copy signed with a digital certificate (.p12 or .pfx with an RSA key), your own or one made here. Readers can then check that nothing was changed. The copy is locked only if you tick that box. A certificate made here is self-signed, so other programs call the signer unknown. PDFs that are signed already are not signed again.
 - Redact: mark areas or text, then remove what is under them from the file: text, picture pixels, form values and comments. Drawings that a mark touches are removed as well unless you choose otherwise. The document title and bookmarks are not checked for you.
 - Remove hidden information: properties, attachments and scripts.
-- Save a protected copy (AES-256) with a password to open and restrictions on printing, copying and changing.
+- **Protect** sets, changes or removes the password of the open document (AES-256), with restrictions on printing, copying and changing if you want them. It takes effect when you save; a protected copy can be made instead.
 - Save a smaller copy: large pictures are resampled and stored as JPEG in their own colour space. Pictures with a palette, spot or Lab colours, and black-and-white scans are left alone.
 
 ### Convert, compare and print
@@ -60,7 +60,8 @@ A local-first PDF reader and editor. It is the PDF module of the Simple desktop 
 ## Limits
 
 - PDF text is positioned drawing, not paragraphs: editing a box does not push other text along. Word, Markdown and HTML exports are readable, not exact copies of the layout.
-- A password-protected PDF opens with its password. Saving writes an unprotected copy and leaves the original alone; one that cannot be unlocked stays read-only.
+- A password-protected PDF opens with its password and is saved with it: both passwords, the restrictions and the kind of encryption stay as they were, and its recovery copy is encrypted too. If the author restricted changes, **Save** makes a copy with the same protection; changing or removing restrictions needs the password for them.
+- Protected PDF, Word (.docx), Excel and OpenDocument files can be added to a document; their password is asked for. The result is as protected as the document they are added to. PDFs made for a certificate, or managed by an organisation's rights server, cannot be opened.
 - Changes to a digitally signed PDF are saved as a copy, because they would make its signature invalid. The signed original is kept.
 - No accessibility tagging; no text recognition for Arabic, Chinese, Japanese or Korean.
 
