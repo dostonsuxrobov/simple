@@ -55,11 +55,11 @@ declare global {
     openBytes(input: { data: Uint8Array; name: string; password?: string }): Promise<DocumentPayload | LockedDocument>;
     openInNewWindow(path?: string): Promise<boolean>;
     newWindow(): Promise<boolean>;
-    saveDocx(input: { data: Uint8Array; path: string | null; name: string; forceDialog: boolean; format?: 'doc' | 'docx'; sourceData?: Uint8Array; expectedHash?: string; protectOriginal?: boolean; protection?: string | null; withoutPassword?: boolean }): Promise<SavedFile | { protectionFailed: true } | null>;
+    saveDocx(input: { data: Uint8Array; path: string | null; name: string; forceDialog: boolean; format?: 'doc' | 'docx'; sourceData?: Uint8Array; expectedHash?: string; protectOriginal?: boolean; protection?: string | null; withoutPassword?: boolean; kept?: boolean }): Promise<SavedFile | { protectionFailed: true } | null>;
     savePdf(input: { data: Uint8Array; name: string }): Promise<SavedFile | null>;
     prepareDrag(input: { data: Uint8Array; name: string }): Promise<string>;
     startDrag(path: string): Promise<void>;
-    saveExport(input: { data: Uint8Array; name: string; format: "docx" | "pdf" | "odt" | "rtf" | "html" | "md" | "txt"; protection?: string | null }): Promise<SavedFile | null>;
+    saveExport(input: { data: Uint8Array; name: string; format: "docx" | "pdf" | "odt" | "rtf" | "html" | "md" | "txt"; protection?: string | null; kept?: boolean }): Promise<SavedFile | null>;
     composePrintPdf(input: { data: Uint8Array; name: string; settings: PrintSettings }): Promise<PrintComposition>;
     listPrinters(): Promise<PrinterSummary[]>;
     printPdf(input: {

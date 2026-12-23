@@ -241,3 +241,11 @@ test('fidelity claims match a real WordCanvas import and export', { timeout: 120
     assert.equal(flagged, !kept, `scan flags ${marker} exactly when the engine drops it`)
   }
 })
+
+test('after a save into the original only what is really gone is named, and what is not shown is named apart', async () => {
+  const { lostFromKeptPackage, unseenItems } = await guards()
+  const items = ['macros', 'signature', 'unchecked', 'charts', 'smartArt', 'embeddedObjects', 'fields'].map((kind) => ({ kind, label: kind }))
+  assert.deepEqual(lostFromKeptPackage(items).map((item) => item.kind), ['macros', 'signature', 'unchecked'])
+  assert.deepEqual(unseenItems(items).map((item) => item.kind), ['charts', 'smartArt', 'embeddedObjects'])
+  assert.deepEqual([lostFromKeptPackage(null), unseenItems(undefined)], [[], []])
+})

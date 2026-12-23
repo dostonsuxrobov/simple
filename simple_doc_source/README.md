@@ -16,12 +16,23 @@ A local LibreOffice converts legacy `.doc` files with tables, pictures and forma
 
 ## What a save keeps
 
-An unchanged document is saved byte for byte. After an edit the DOCX is written again from the editor's model:
+An unchanged document is saved byte for byte. After an edit, Simple puts the edits into the package as it was opened (`src/docx-keep.ts`, `src/docx-merge.ts`): it compares what the editor would write before and after, and changes only that in the original XML.
 
-- Kept by the editor: text and formatting (including run shading and any highlight colour), styles, lists, tables with merged cells, pictures with cropping and rotation, footnotes and endnotes, headers and footers, links, bookmarks, equations.
-- Carried around it from the original file (`src/docx-package.ts`, `electron/docx-repair.cjs`): document properties, custom XML, note relationships and other parts the editor does not model. Moved text and nested wrappers are read as ordinary text first, so they stay.
-- Comments and tracked changes (`src/docx-review.ts`): comments with their answers, authors, dates and resolved state, and inserted, deleted, moved and restyled text, paragraph marks, pictures and table rows. They open in the **Review** pane (the button is in the tools ribbon), and what is written, answered, accepted, rejected or deleted there is in the saved file. Moved text is written back as a deletion and an insertion.
-- Not kept: macros, tracked changes of paragraph, table and section formatting, of table columns, and inside tables in tables (shown as accepted), charts, SmartArt, embedded objects and similar; some fields and content controls stay as plain text. The notice names each kind found in the file, and Save asks before it replaces the original.
+- Paragraphs, tables and parts that were not edited stay as they were. That includes what the editor does not know or show: charts, SmartArt, embedded objects, text boxes, fields (tables of contents, cross-references, dates, mail merge, conditions, form fields), content controls, tracked changes of paragraph, table and section formatting, section settings, theme fonts and colours, numbering, styles and document settings.
+- Inside an edited paragraph or table the same holds for everything beside the edit: a field, control, chart or bookmark stays where it is, and is gone only when it is deleted. Moved and copied text is written from the editor's model.
+- Fields are not calculated again. A table of contents or a cross-reference shows its old text until Word updates it.
+- Comments and tracked changes (`src/docx-review.ts`): comments with their answers, authors, dates and resolved state, and inserted, deleted, moved and restyled text, paragraph marks, pictures and table rows. They open in the **Review** pane (the button is in the tools ribbon), and what is written, answered, accepted, rejected or deleted there is in the saved file.
+- What the editor cannot show is named in the notice and stays in the file. Tracked changes of paragraph, table and section formatting, of table columns, and inside tables in tables are shown as accepted, but stay in the file too.
+
+Not kept:
+
+- Macros and digital signatures. The notice names them, and Save asks before it replaces the original.
+- Details of a picture or table that was changed so much that it had to be written again; the message after the save says so.
+- The link between a content control and the document's data, when the text in the control was changed; a field or a tracked move that lost its beginning or end to a deletion, which becomes ordinary text.
+
+If the edits cannot be put into the original, for example because the file is damaged, Simple writes a new package from the editor's model, with the document properties, custom XML and notes copied over (`src/docx-package.ts`, `electron/docx-repair.cjs`). Then charts, SmartArt, embedded objects and most fields and controls are lost. When the scan found any of them, Save names them and asks first.
+
+`tests/docx-keep.test.cjs` checks this on documents made in code, and `tests/docx-keep-smoke.mjs` in the real window.
 
 Before Simple replaces such an original it copies it beside the file as `name.before-simple-edit.docx` (then `-2`, `-3`; identical copies are kept once). The same happens when Save as or an export is pointed at the opened file; a Word export onto it counts as a save, so the next Save goes on from there. If the backup cannot be written, nothing is saved. A file that another program changed in the meantime is never overwritten by Save, saves of two windows run one after the other, and every write goes to a temporary file first, so a full disk or a read-only folder leaves the original intact.
 

@@ -524,6 +524,21 @@ export function keptReviewItems(items, unkept) {
   });
 }
 
+/** What a save leaves out although the opened package stays the base of it (docx-keep.ts). */
+const LEFT_OUT_KINDS = new Set(["macros", "signature", "unchecked"]);
+/** What the editor has no picture of, although it stays in the file. */
+const UNSEEN_KINDS = new Set(["charts", "smartArt", "drawings", "unsupportedPictures", "linkedPictures", "embeddedObjects", "wordArt"]);
+
+/** The list when the edits went into the original package: only this is lost. */
+export function lostFromKeptPackage(items) {
+  return (items || []).filter((item) => LEFT_OUT_KINDS.has(item.kind));
+}
+
+/** What is kept, but not to be seen in the editor. */
+export function unseenItems(items) {
+  return (items || []).filter((item) => UNSEEN_KINDS.has(item.kind));
+}
+
 /** "2 comments, 1 chart and tracked changes (shown as accepted)". */
 export function describeFidelityItems(items) {
   return joinWords((items || []).map((item) => item.label));

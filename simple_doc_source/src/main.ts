@@ -14,6 +14,7 @@ import {
   isMissingFileError,
   isModalBlockedShortcut,
   keptReviewItems,
+  lostFromKeptPackage,
   nextPrintPreviewGeneration,
   notificationDuration,
   openErrorMessage,
@@ -21,10 +22,12 @@ import {
   reviewContentKey,
   reviewSummary,
   scanDocxFidelity,
+  unseenItems,
   UNCHECKED_ITEM,
   type EditingRestriction,
   type FidelityItem,
 } from "./ui-guards.js";
+import { DocxKeep } from "./docx-keep.ts";
 import { carryPackageParts, prepareDocxForEditor, withoutEditingRestriction } from "./docx-package.ts";
 import { adoptReview, markForExport, ReviewReader, writeReview, type Review } from "./docx-review.ts";
 import * as reviewRules from "./review-rules.ts";
@@ -422,6 +425,12 @@ type DocumentSnapshot = { revision: number; model: WordDocument; review: string 
 let originalDocument: DocumentSnapshot & { data: Uint8Array; sourceData?: Uint8Array } | null = null;
 /** The Word package behind this document: what the editor does not hold is copied from it on export. */
 let packageSource: Uint8Array | null = null;
+/** The opened package, to put the edits into (docx-keep.ts); null when a save writes a new one. */
+let packageKeep: DocxKeep | null = null;
+/** What came out of it: these need no repair, and only macros and signatures are missing. */
+const keptPackages = new WeakSet<Uint8Array>();
+/** Whether something the user changed lost details in the last export. */
+let simplified = false;
 /** For a password-protected document: the id under which the main process keeps its password. */
 let protection: string | null = null;
 /** The same for the file as it was opened or last saved; another value means the password changes with the next save. */
@@ -452,7 +461,6 @@ let documentGeneration = 0;
 let documentOrigin: "new" | "file" | "converted" | "recovered" = "new";
 /** The original file on disk (converted originals and recovered copies keep it for dialogs and messages). */
 let documentSourcePath: string | null = null;
-let fidelityItems: FidelityItem[] = [];
 let fidelityScan: Promise<FidelityItem[]> = Promise.resolve([]);
 let restoredRecoveryId: string | null = null;
 let ownRecoveryExists = false;
@@ -467,7 +475,7 @@ type SiblingPlan = { sourcePath: string; path: string; name: string; officeEngin
 // file does not depend on when src/types.d.ts gains them.
 type SaveBesideSourceBridge = {
   planSaveBesideSource?: () => Promise<SiblingPlan | null>;
-  saveBesideSource?: (input: { data: Uint8Array; sourcePath?: string | null; protection?: string | null }) => Promise<SaveResult>;
+  saveBesideSource?: (input: { data: Uint8Array; sourcePath?: string | null; protection?: string | null; kept?: boolean }) => Promise<SaveResult>;
 };
 // The system user name for comment authors, once main exposes it (feature-detected).
 type UserNameBridge = { getUserName?: () => Promise<string | null | undefined> | string | null | undefined };
@@ -949,7 +957,6 @@ function adoptDocumentModel(saved: boolean) {
 
 /** Forgets the open-time content scan: after a save the file holds exactly what the editor keeps. */
 function resetFidelity() {
-  fidelityItems = [];
   fidelityScan = Promise.resolve([]);
 }
 
@@ -1091,6 +1098,16 @@ function conversionNotice(payload: OpenPayload, textOnlyImport: boolean, importW
   return "";
 }
 
+/** What the file that was just written, or the next one, does not have. */
+async function lostItems(kept: boolean) {
+  const items = await fidelityScan;
+  return kept ? lostFromKeptPackage(items) : items;
+}
+
+function unseenNotice(items: FidelityItem[]) {
+  return items.length ? `Some content isn't shown here, but stays in the file: ${describeFidelityItems(items)}.` : "";
+}
+
 function fidelityNotice(items: FidelityItem[]) {
   if (!items.length) return "";
   const list = describeFidelityItems(items);
@@ -1120,6 +1137,7 @@ async function removeRestriction() {
     if (generation !== documentGeneration || saving) return;
     packageSource = source;
     if (originalDocument && original) originalDocument = { ...originalDocument, data: original };
+    await packageKeep?.removeRestriction();
   } catch (error) {
     console.error(error);
     notify("The editing restriction could not be removed.", "error");
@@ -1150,6 +1168,7 @@ async function loadPayload(payload: OpenPayload, options: { recoveryId?: string 
   let importWarnings: string[] = [];
   let unprepared = false;
   let reader: ReviewReader | null = null;
+  let keep: DocxKeep | null = null;
   loadingDocument = true;
   try {
     if (importFormat) {
@@ -1164,9 +1183,14 @@ async function loadPayload(payload: OpenPayload, options: { recoveryId?: string 
       try {
         // Comments and tracked changes come in with the text.
         const review = new ReviewReader();
-        const marked = await prepareDocxForEditor(payload.data, review);
-        await patchedHandle().openDocx(toArrayBuffer(marked), (document) => adoptReview(document, review, authorDisplayName(author)));
+        const numbers = new DocxKeep(new Uint8Array(payload.data));
+        const marked = await prepareDocxForEditor(payload.data, review, numbers);
+        await patchedHandle().openDocx(toArrayBuffer(marked), (document) => {
+          numbers.adopt(document);
+          return adoptReview(document, review, authorDisplayName(author));
+        });
         reader = review;
+        keep = numbers;
       } catch (error) {
         console.warn("Comments and tracked changes could not be read", error);
         const readable = await prepareDocxForEditor(payload.data).catch((reason) => {
@@ -1207,6 +1231,8 @@ async function loadPayload(payload: OpenPayload, options: { recoveryId?: string 
   // they came: their first save exports a fresh .docx from the editor.
   const freshExport = Boolean(importFormat) || template || payload.convertedFrom === "docm";
   packageSource = importFormat ? null : new Uint8Array(payload.data);
+  keep?.start(model, structuredClone(handle.getReview()));
+  packageKeep = keep?.usable ? keep : null;
   originalDocument = freshExport ? null : { revision, model, review: savedState!.review, data: new Uint8Array(payload.data), sourceData: payload.sourceData };
   welcome.hidden = true;
   editorHost.classList.add("is-active");
@@ -1237,9 +1263,9 @@ async function loadPayload(payload: OpenPayload, options: { recoveryId?: string 
     });
     void fidelityScan.then((items) => {
       if (generation !== documentGeneration || !items.length) return;
-      fidelityItems = items;
-      documentNotice.fidelity = fidelityNotice(items);
-      documentNotice.tone = "warning";
+      const lost = packageKeep ? lostFromKeptPackage(items) : items;
+      documentNotice.fidelity = [fidelityNotice(lost), packageKeep ? unseenNotice(unseenItems(items)) : ""].filter(Boolean).join(" ");
+      if (lost.length) documentNotice.tone = "warning";
       refreshDocumentNotice();
     });
   }
@@ -1397,6 +1423,7 @@ function beginBlankDocument() {
   resetFidelity();
   originalDocument = null;
   packageSource = null;
+  packageKeep = null;
   setProtection(null);
   cachedDocumentPdf = null;
   documentOpen = true;
@@ -1491,10 +1518,13 @@ async function saveDocument(forceDialog = false): Promise<boolean> {
         }
       }
     }
+    let prepared: { model: WordDocument; review: string; data: Uint8Array } | null = null;
     if (mode === "in-place" && !unchanged) {
-      // Until the first save over the original, content the editor drops
-      // makes "Save a copy" the default.
-      const items = await fidelityScan;
+      // Until the first save over the original, content that would be lost makes "Save a copy"
+      // the default. Only the written file shows whether the edits fit into the original.
+      const scanned = await fidelityScan;
+      if (scanned.length) prepared = await exportDocxBytes().then((data) => ({ model: handle!.getDocument(), review: currentReviewKey(), data }), () => null);
+      const items = await lostItems(Boolean(prepared && keptPackages.has(prepared.data)));
       if (items.length) {
         const original = fileName(currentPath);
         const choice = await askChoice({
@@ -1520,13 +1550,15 @@ async function saveDocument(forceDialog = false): Promise<boolean> {
     const savingReview = currentReviewKey();
     const previousPath = currentPath;
     try {
-      const data = await currentDocxBytes();
+      const data = prepared && prepared.model === savingModel && prepared.review === savingReview ? prepared.data : await currentDocxBytes();
+      const kept = keptPackages.has(data);
       let result: SaveResult | null;
       if (mode === "beside") {
-        result = await docsBridge.saveBesideSource!({ data, sourcePath: besideSource, protection });
+        result = await docsBridge.saveBesideSource!({ data, sourcePath: besideSource, protection, kept });
       } else {
         const request = {
           data,
+          kept,
           protection,
           path: currentPath,
           name: `${dialogName}.docx`,
@@ -1535,7 +1567,7 @@ async function saveDocument(forceDialog = false): Promise<boolean> {
           sourceData: mode === "in-place" && unchanged ? originalDocument?.sourceData : undefined,
           expectedHash: currentSourceHash,
           // Save as can point back at the original too; then it keeps a backup as well.
-          protectOriginal: !unchanged && (protectOriginal || (mode === "dialog" && (documentOrigin === "recovered" || (await fidelityScan).length > 0))),
+          protectOriginal: !unchanged && (protectOriginal || (mode === "dialog" && (documentOrigin === "recovered" || (await lostItems(kept)).length > 0))),
         };
         let answer = await window.simpleDocs.saveDocx(request);
         if (answer && "protectionFailed" in answer) {
@@ -1590,7 +1622,7 @@ async function saveDocument(forceDialog = false): Promise<boolean> {
       if (passwordChanged) messages.push(protection ? "It now opens only with this password." : "It no longer has a password.");
       if (backupIsOpen && result.backupName) messages.push("The backup has no password.");
       if (propertiesLost) messages.push("The document properties and custom data of the opened file could not be copied into it.");
-      if (!unchanged) messages.push(...reviewLeftOutNotes());
+      if (!unchanged) messages.push(...reviewLeftOutNotes(), ...simplifiedNotes());
       for (const warning of result.warnings ?? []) messages.push(sentence(String(warning)));
       if (dirty) {
         scheduleRecovery();
@@ -1648,8 +1680,24 @@ async function exportDocxBytes(): Promise<Uint8Array> {
   if (!handle) throw new Error("Open a document first.");
   const source = packageSource;
   carryFailed = false;
+  simplified = false;
   reviewLeftOut = { failed: false, untracked: 0 };
   let written: Uint8Array;
+  if (packageKeep) {
+    try {
+      // The edits go into the file as it was opened, so everything around them stays.
+      const kept = await packageKeep.write(handle.getDocument(), handle.getReview(), {
+        exportDocx: async (document) => new Uint8Array(await (await patchedHandle().exportDocx(document as WordDocument)).arrayBuffer()),
+        pictureBytes: async (picture) => new Uint8Array(await (await fetch(picture)).arrayBuffer()),
+      }, source);
+      reviewLeftOut.untracked = kept.unsaved;
+      simplified = kept.replaced > 0;
+      keptPackages.add(kept.bytes);
+      return kept.bytes;
+    } catch (error) {
+      console.warn("The edits could not be put into the original file, so a new one is written", error);
+    }
+  }
   try {
     const marked = markForExport(handle.getDocument(), handle.getReview() as unknown as Review);
     written = new Uint8Array(await (await patchedHandle().exportDocx(marked?.document as WordDocument | undefined)).arrayBuffer());
@@ -1669,6 +1717,10 @@ async function exportDocxBytes(): Promise<Uint8Array> {
     carryFailed = true;
     return written;
   }
+}
+
+function simplifiedNotes() {
+  return simplified ? ["Something you changed, such as a picture or a table, was written again without details Simple doesn't know."] : [];
 }
 
 function reviewLeftOutNotes() {
@@ -1888,7 +1940,7 @@ async function exportDocument(format: DocumentExportFormat) {
       data = await currentDocxBytes();
       freshExport = data !== originalDocument?.data;
       failedToCarry = freshExport && carryFailed;
-      if (freshExport) warnings.push(...reviewLeftOutNotes());
+      if (freshExport) warnings.push(...reviewLeftOutNotes(), ...simplifiedNotes());
       if (protection) warnings.push("The copy has the same password");
     } else if (format === "pdf") {
       const pdf = await currentPdf();
@@ -1905,7 +1957,7 @@ async function exportDocument(format: DocumentExportFormat) {
       data = new TextEncoder().encode(serialized.text);
       warnings.push(...serialized.warnings);
     }
-    const result = await window.simpleDocs.saveExport({ data, name: documentName, format, protection }) as SaveResult | null;
+    const result = await window.simpleDocs.saveExport({ data, name: documentName, format, protection, kept: keptPackages.has(data) }) as SaveResult | null;
     if (result) {
       warnings.push(...(result.warnings ?? []));
       if (failedToCarry) warnings.push("The document properties and custom data of the opened file could not be copied into it");
@@ -2303,6 +2355,7 @@ async function createEnvelope() {
   envelopeModal.hidden = true;
   originalDocument = null;
   packageSource = null;
+  packageKeep = null;
   setProtection(null);
   currentPath = null;
   currentFormat = 'docx';

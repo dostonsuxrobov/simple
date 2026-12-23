@@ -98,6 +98,8 @@ export function editingRestriction(settings: string | null | undefined): Editing
 export function scanDocxFidelity(data: Uint8Array | ArrayBuffer): Promise<FidelityReport & { restriction: EditingRestriction | null }>;
 export function analyzeDocxParts(parts: readonly DocxPart[], packageFlags?: { macros?: boolean; signature?: boolean }): FidelityReport;
 export function keptReviewItems(items: readonly FidelityItem[], unkept: { formatting: number; other: number }): FidelityItem[];
+export function lostFromKeptPackage(items: readonly FidelityItem[]): FidelityItem[];
+export function unseenItems(items: readonly FidelityItem[]): FidelityItem[];
 export function describeFidelityItems(items: readonly FidelityItem[]): string;
 
 export function cleanErrorMessage(error: unknown, fallback?: string): string;

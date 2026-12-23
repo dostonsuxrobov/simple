@@ -595,8 +595,9 @@ function registerIpc() {
     if (format === 'doc') data = input.sourceData
       ? legacyDoc().validateLegacyDocBytes(input.sourceData)
       : legacyDoc().validateLegacyDocBytes(await convertOfficeBytes({ bytes: data, inputExtension: 'docx', outputExtension: 'doc', filter: 'MS Word 97' }))
-    else if (!unchanged) {
-      // Never alter bytes identical to the file on disk; repair edited packages.
+    else if (!unchanged && !input.kept) {
+      // Never alter bytes identical to the file on disk; repair packages the engine wrote.
+      // (Edits that went into the original package leave it as Word wrote it.)
       const repaired = await docxRepair().repairDocxPackage(data)
       data = repaired.bytes
       warnings = repaired.warnings
@@ -648,7 +649,8 @@ function registerIpc() {
     const sourcePath = context.sourcePath
     if (!sourcePath) throw new Error('Simple does not know where the original document is. Use Save as to choose a location.')
     if (input?.sourcePath && !sameFilePath(input.sourcePath, sourcePath)) throw new Error('This window’s original document has changed. Use Save as to choose a location.')
-    const repaired = await docxRepair().repairDocxPackage(validateDocxBytes(input?.data))
+    const data = validateDocxBytes(input?.data)
+    const repaired = input.kept ? { bytes: data, warnings: [] } : await docxRepair().repairDocxPackage(data)
     const protection = passwords.get(event.sender.id, input?.protection)
     const bytes = protection ? await passwords.seal(repaired.bytes, protection) : repaired.bytes
     const target = await writeBesideSource(sourcePath, bytes, atomicWrite)
@@ -692,7 +694,8 @@ function registerIpc() {
     if (definition.id === 'doc' && !await findOfficeConverter()) {
       throw new Error('Word 97–2003 (.doc) export needs a local Office engine, and none is installed on this computer. Export a Word document (.docx) instead.')
     }
-    if (definition.id === 'docx' || definition.id === 'doc') {
+    if ((definition.id === 'docx' || definition.id === 'doc') && input?.kept) data = validateDocxBytes(data)
+    else if (definition.id === 'docx' || definition.id === 'doc') {
       const repaired = await docxRepair().repairDocxPackage(validateDocxBytes(data))
       data = repaired.bytes
       warnings = repaired.warnings
