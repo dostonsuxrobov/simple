@@ -228,6 +228,10 @@ export interface BrushTip {
   readonly roundness: number
   /** degrees */
   readonly angle: number
+  /** Outline of a tip without a picture. Default round. */
+  readonly shape?: 'round' | 'square' | 'diamond'
+  /** Pencil: every pixel is either painted or not (no soft or anti-aliased edge). */
+  readonly aliased?: boolean
 }
 
 export interface StrokeSample {
@@ -245,6 +249,18 @@ export interface Dab {
   readonly diameter: number
   /** 0..1 per-dab flow after pressure */
   readonly flow: number
+  /** The most this dab can build the stroke up to (0..1). Default 1. */
+  readonly strength?: number
+  /** Degrees, instead of the tip's angle. */
+  readonly angle?: number
+  /** Instead of the tip's roundness. */
+  readonly roundness?: number
+  readonly flipX?: boolean
+  readonly flipY?: boolean
+  /** Which picture of a tip with several. Default 0. */
+  readonly frame?: number
+  /** This dab's own colour (colour dynamics). */
+  readonly color?: Rgb8
 }
 
 export interface HealOptions {
