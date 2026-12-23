@@ -1,14 +1,10 @@
-const path = require('node:path')
 const legacyDoc = require('./legacy-doc.cjs')
+const { OPEN_FORMATS } = require('./docx-files.cjs')
 
-const SUPPORTED_EXTENSIONS = new Set(['.docx', '.doc'])
-
-function isSupportedDocumentPath(filePath) {
-  return typeof filePath === 'string' && SUPPORTED_EXTENSIONS.has(path.extname(filePath).toLowerCase())
-}
+/** What the module opens; ../../simple/scripts/verify.cjs compares it with the unified app's routing. */
+const SUPPORTED_EXTENSIONS = new Set(Object.keys(OPEN_FORMATS))
 
 module.exports = {
   SUPPORTED_EXTENSIONS,
-  isSupportedDocumentPath,
   ...legacyDoc,
 }

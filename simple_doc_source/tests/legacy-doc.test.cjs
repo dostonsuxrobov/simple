@@ -7,7 +7,8 @@ const {
   convertLegacyDocToDocx,
   validateLegacyDocBytes,
 } = require('../electron/legacy-doc.cjs')
-const { SUPPORTED_EXTENSIONS, isSupportedDocumentPath } = require('../electron/document-files.cjs')
+const { SUPPORTED_EXTENSIONS } = require('../electron/document-files.cjs')
+const { isOpenableDocumentPath } = require('../electron/docx-files.cjs')
 const { validateDocxBytes, validateDocxPackage } = require('../electron/docx-files.cjs')
 
 function fakeLegacyDocBytes() {
@@ -27,11 +28,11 @@ function fakeExtractorFor(documentOrError) {
 }
 
 test('document routing recognizes legacy and modern Word extensions case-insensitively', () => {
-  assert.deepEqual([...SUPPORTED_EXTENSIONS], ['.docx', '.doc'])
-  assert.equal(isSupportedDocumentPath('C:\\Documents\\Legacy.DOC'), true)
-  assert.equal(isSupportedDocumentPath('/tmp/report.docx'), true)
-  assert.equal(isSupportedDocumentPath('/tmp/report.pdf'), false)
-  assert.equal(isSupportedDocumentPath(null), false)
+  for (const extension of ['.docx', '.docm', '.dotx', '.dotm', '.doc', '.rtf', '.odt']) assert.equal(SUPPORTED_EXTENSIONS.has(extension), true, extension)
+  assert.equal(isOpenableDocumentPath('C:\\Documents\\Legacy.DOC'), true)
+  assert.equal(isOpenableDocumentPath('/tmp/report.docx'), true)
+  assert.equal(isOpenableDocumentPath('/tmp/report.pdf'), false)
+  assert.equal(isOpenableDocumentPath(null), false)
 })
 
 test('legacy validation requires a complete OLE compound-file signature', () => {
