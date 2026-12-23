@@ -80,7 +80,7 @@ const SERVICE_NAME_HASHES = new Set(JSON.parse(fs.readFileSync(path.join(__dirna
 const ALLOWED_URL_HOSTS = new Set([
   'localhost', '127.0.0.1', '[::1]',
   'openoffice.org', 'www.openoffice.org', 'schemas.openxmlformats.org', 'schemas.microsoft.com', 'www.w3.org',
-  'purl.org', 'ns.adobe.com', 'www.ecma-international.org', 'docs.oasis-open.org', 'urn.oasis-open.org',
+  'purl.org', 'purl.oclc.org', 'ns.adobe.com', 'www.ecma-international.org', 'docs.oasis-open.org', 'urn.oasis-open.org',
   'xml.org', 'www.idpf.org', 'www.opengis.net', 'www.loc.gov', 'iptc.org', 'cipa.jp',
 ])
 const URL_PATTERN = /\bhttps?:\/\/([^\s'"`<>()\\/]+)/gi

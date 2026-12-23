@@ -292,7 +292,7 @@
       if (!result.canceled) {
         outcome = report(result)
         $('#merge-open').hidden = !result.saved
-        $('#merge-open').textContent = result.output === 'one' ? 'Open the PDF' : 'Open the folder'
+        $('#merge-open').textContent = result.output === 'one' ? 'Open the PDF' : 'Show in folder'
       }
     } catch (error) { outcome = { text: cleanMessage(error, 'Could not merge these files.'), kind: 'error', listed: [] } }
     running = false

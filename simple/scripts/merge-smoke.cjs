@@ -26,7 +26,7 @@ dialog.showOpenDialog = async () => ({ canceled: !picked.length, filePaths: pick
 dialog.showSaveDialog = async () => ({ canceled: !saveAs, filePath: saveAs })
 const launched = []
 require('../electron/launch.cjs').launchDetached = async (list) => { launched.push(...list.filter((item) => !item.startsWith('--'))) }
-shell.openPath = async (target) => { launched.push(target); return '' }
+shell.showItemInFolder = (target) => { launched.push(target) }
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
@@ -130,6 +130,7 @@ app.whenReady().then(async () => {
     const mupdf = await import(pathToFileURL(require('../launcher/combine-host.cjs').mupdfPath()).href)
     fs.writeFileSync(at('Locked form.pdf'), mupdf.Document.openDocument(fs.readFileSync(at('Form.pdf')), 'application/pdf').saveToBuffer('encrypt=aes-256,user-password=open,owner-password=own').asUint8Array())
     fs.writeFileSync(at('Locked.xlsx'), encryptOffice(customers(), { password: 'open' }))
+    fs.writeFileSync(at('Locked letter.docx'), encryptOffice(await letter(), { password: 'open' }))
     const pageTexts = (file) => {
       const document = mupdf.Document.openDocument(fs.readFileSync(file), 'application/pdf')
       return Array.from({ length: document.countPages() }, (_, index) => document.loadPage(index).toStructuredText().asText())
@@ -204,8 +205,8 @@ app.whenReady().then(async () => {
     assert.match(ann['word/footer1.xml'], / PAGE /)
     assert.doesNotMatch(Object.values(ann).join(''), /mailMerge|MERGEFIELD|\{\{|«Name|old\.xlsx/)
     await click('merge-open')
-    await until('true', '')
-    assert.equal(launched.pop(), at('word'))
+    for (let tries = 0; tries < 100 && !launched.length; tries += 1) await pause(20)
+    assert.equal(launched.pop(), path.join(at('word'), 'Bo Li 😀 Letter (3).docx'))
 
     // A PDF for each of some records, and one PDF with all.
     await set('merge-output', 'pdf', 'change')
@@ -224,6 +225,9 @@ app.whenReady().then(async () => {
     await merge('one PDF')
     assert.equal(await message(), 'Saved “All letters.pdf” with 4 records on 4 pages.')
     await shot('5-one-done')
+    await click('merge-open')
+    for (let tries = 0; tries < 100 && !launched.length; tries += 1) await pause(20)
+    assert.equal(launched.pop(), saveAs)
     const letters = pageTexts(saveAs)
     assert.deepEqual(letters.map((text) => /Customer (\d+)/.exec(text)?.[1]), ['00017', '00018', '00019', '00020'])
 
@@ -295,6 +299,19 @@ app.whenReady().then(async () => {
     assert.ok(made.length >= 2 && made.length < 300 && made.every((name) => /^Many \d+\.pdf$/.test(name)), made.join())
     assert.equal(await message(), `Stopped. ${made.length} files of 300 made; they are in “many”.`)
     for (const name of made) await PDFDocument.load(fs.readFileSync(path.join(at('many'), name)))
+
+    // Both files dropped at once, the letter with a password; the result has none.
+    const data = { items: [], files: [at('customers.xlsx'), at('Locked letter.docx')], dragOperationsMask: 1 }
+    for (const type of ['dragEnter', 'dragOver', 'drop']) await window.webContents.debugger.sendCommand('Input.dispatchDragEvent', { type, x: 360, y: 300, data })
+    await asking(false)
+    await type('open')
+    await until("document.querySelector('#merge-template-name').textContent === 'Locked letter.docx' && document.querySelector('#merge-data-name').textContent === 'customers.xlsx' && document.querySelector('#merge-of').textContent === 'of 4' && !document.querySelector('#merge-run').disabled", 'the dropped files')
+    await set('merge-output', 'word', 'change')
+    await set('merge-records', '2')
+    await set('merge-pattern', 'Dropped {Name}')
+    picked = [at('many')]
+    await merge('the dropped letter')
+    assert.match((await wordText(path.join(at('many'), 'Dropped Bo Li 😀.docx')))['word/document.xml'], /Bo Li 😀/)
     await key('Escape')
     await until("!document.querySelector('#merge-dialog').open", 'closed with Escape')
 

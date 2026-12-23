@@ -210,13 +210,14 @@ async function run(payload, context) {
   lastResult = null
 
   let saved = 0
+  let lastFile = null
   let saving = Promise.resolve()
   const write = output === 'one' ? null : folderWriter(target)
   let result
   try {
     result = await runTool('merge', job, {
       ...services(context),
-      save: (name, extension, bytes) => (saving = write(name, extension, bytes).then(() => { saved += 1; return true })),
+      save: (name, extension, bytes) => (saving = write(name, extension, bytes).then((file) => { saved += 1; lastFile = file; return true })),
       saveOne: (bytes) => (saving = atomicWrite(target, bytes).then(() => { saved += 1; return true })),
     }, { signal: context.signal })
   } catch (error) {
@@ -225,7 +226,7 @@ async function run(payload, context) {
     if (error.code !== 'CANCELED') throw error
     result = { made: saved, failures: 0, failed: [], warned: 0, notes: [], stopped: true }
   }
-  if (saved) lastResult = { output, target }
+  if (saved) lastResult = { output, target, file: lastFile }
   return { ...result, output, saved, total: records.length, place: path.basename(target) || target }
 }
 
@@ -272,8 +273,7 @@ async function openResult(_payload, context) {
   if (!lastResult) return {}
   if (lastResult.output === 'one') await context.open([lastResult.target])
   else {
-    const problem = await require('electron').shell.openPath(lastResult.target)
-    if (problem) throw new CombineError('FAILED', "Simple couldn't open the folder.", { technical: problem })
+    require('electron').shell.showItemInFolder(lastResult.file)
   }
   return {}
 }
