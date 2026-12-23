@@ -49,6 +49,7 @@ import { createCommandSearch, describeRibbonTitle, type SearchCommand } from "./
 import { findParagraph, firstParagraphId, headingStyleDefinition, isCollapsed, paragraphText, resolveStyleChar, runStyleAt, selectionRanges, type DocumentLike, type StylesheetLike } from "./ui/editing.ts";
 import { createEditorCommands, EDITOR_SEARCH_COMMANDS, type EditorCommands } from "./ui/editor-commands.ts";
 import { cancelFormDialog, openFormDialog } from "./ui/form-dialog.ts";
+import { installDragOut } from "./ui/drag-out.ts";
 import { formatCombo, shortcutLetter, withShortcutHint } from "./ui/keys.ts";
 import { findShortcut, ribbonItemShortcut, shortcutFor, type ShortcutCommand } from "./ui/shortcuts.ts";
 import { createFontPicker, type FontPicker } from "./ui/font-picker.ts";
@@ -619,6 +620,10 @@ modeChip.addEventListener("click", () => { handle?.setMode("edit"); });
 
 function setTitle() {
   titleLabel.textContent = documentName;
+  titleLabel.classList.toggle("is-draggable", documentOpen && !protection);
+  titleLabel.title = !documentOpen ? "" : protection
+    ? `${documentName}\nProtected with a password. Export As makes a PDF without one.`
+    : `${documentName}\nDrag out of the window for a PDF copy`;
   refreshModeChip();
   saveState.textContent = saving ? "Saving…" : dirty ? "Unsaved" : documentOpen ? savedStateLabel() : "Ready";
   saveState.classList.toggle("is-dirty", dirty);
@@ -1623,6 +1628,27 @@ async function currentPdf(): Promise<PdfResult> {
     cut?.release();
   }
 }
+
+/** What the last PDF made for a drag could not hold. */
+let dragNotes: string[] = [];
+// A protected document is not dragged out: its PDF has no password, and Export As asks first.
+installDragOut(titleLabel, {
+  enabled: () => documentOpen && !protection && !saving && !activeModal(document),
+  async prepare() {
+    const { data, warnings } = await currentPdf();
+    dragNotes = [reviewCopyNote("included"), ...warnings].filter(Boolean);
+    return window.simpleDocs.prepareDrag({ data, name: documentName });
+  },
+  start: (path) => window.simpleDocs.startDrag(path),
+  onStarted: () => { if (dragNotes.length) notify(["PDF copy made.", ...dragNotes.map((note) => sentence(String(note)))].join(" ")); },
+  onNotice: notify,
+  onProblem: (error) => {
+    console.error(error);
+    notify(cleanErrorMessage(error, "The PDF copy could not be made."), "error");
+  },
+});
+// (The rest of the title bar does this by itself; the name is not part of the window's own drag area.)
+titleLabel.addEventListener("dblclick", () => { if (titleLabel.classList.contains("is-draggable")) window.simpleDocs.toggleMaximize(); });
 
 /** A copy whose cropped pictures hold only the visible part. */
 async function cropPictures(model: WordDocument) {
@@ -3234,6 +3260,21 @@ async function openDroppedDocument(file: File) {
     : async (password) => window.simpleDocs.openBytes({ data: new Uint8Array(await file.arrayBuffer()), name: file.name, password }));
 }
 
+const MAX_DROPPED_DOCUMENTS = 10;
+
+/** Several documents open together: the first where a single one would, the others in windows of their own. */
+async function openDroppedDocuments(documents: File[], dropped: number) {
+  const [first, ...others] = documents.slice(0, MAX_DROPPED_DOCUMENTS);
+  await openDroppedDocument(first);
+  let opened = 1;
+  for (const other of others) {
+    const filePath = window.simpleDocs.pathForFile(other);
+    if (filePath && await openInNewWindow(filePath)) opened += 1;
+  }
+  if (documents.length > MAX_DROPPED_DOCUMENTS) notify(`${opened} of ${dropped} dropped files opened. Simple opens up to ${MAX_DROPPED_DOCUMENTS} documents at once.`);
+  else if (dropped > documents.length) notify(`${opened} of ${dropped} dropped files opened. The others are not documents.`);
+}
+
 /** A document to drop into: a new one from the start screen, the editing view from Page view. */
 function editableDocumentForDrop() {
   if (!handle || !bridge) return false;
@@ -3252,11 +3293,15 @@ window.addEventListener("drop", (event) => {
   dragDepth = 0;
   $("drop-overlay").hidden = true;
   const transfer = event.dataTransfer;
-  if (!transfer || activeModal(document)) return;
+  if (!transfer) return;
+  if (activeModal(document)) {
+    notify("Close the dialog first, then drop again.");
+    return;
+  }
   const files = [...transfer.files];
-  const documentFile = files.find((file) => OPENABLE_DOCUMENT.test(file.name));
-  if (documentFile) {
-    void openDroppedDocument(documentFile);
+  const documents = files.filter((file) => OPENABLE_DOCUMENT.test(file.name));
+  if (documents.length) {
+    void openDroppedDocuments(documents, files.length);
     return;
   }
   const pictures = files.filter(isPictureFile);
@@ -3267,11 +3312,16 @@ window.addEventListener("drop", (event) => {
   const point = { clientX: event.clientX, clientY: event.clientY };
   const onPage = editorHost.contains(document.elementFromPoint(point.clientX, point.clientY));
   if (pictures.length) {
-    if (editableDocumentForDrop()) void insertPictures(pictures, onPage ? { at: point } : {});
+    if (!editableDocumentForDrop()) return;
+    void insertPictures(pictures, onPage ? { at: point } : {});
+    if (pictures.length < files.length) notify(`Only the ${pictures.length === 1 ? "picture was" : "pictures were"} added. The other files are not pictures or documents.`);
     return;
   }
   const content = clipboardPayload(transfer);
-  if (!content.html && !content.text) return;
+  if (!content.html && !content.text) {
+    notify("Simple can’t add what was dropped. It takes documents, pictures and text.");
+    return;
+  }
   if (!editableDocumentForDrop()) return;
   const position = onPage ? bridge!.positionFromPoint(point.clientX, point.clientY) : null;
   if (position) bridge!.setSelection({ anchor: position, focus: position });

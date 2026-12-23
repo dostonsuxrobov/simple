@@ -19,6 +19,7 @@
     "test:print:ui": "node scripts/run-print-dialog-smoke.mjs",
     "test:print:host": "electron scripts/run-print-host-smoke.cjs",
     "test:fidelity": "node scripts/run-document-fidelity-smoke.mjs",
+    "test:drag": "xvfb-run -a -s \"-screen 0 1800x900x24\" node scripts/drag-smoke.cjs",
     "test:editor:stress": "node scripts/run-editor-stress.mjs"
   },
   "dependencies": {

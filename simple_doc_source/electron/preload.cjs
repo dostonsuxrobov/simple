@@ -49,6 +49,9 @@ contextBridge.exposeInMainWorld('simpleDocs', {
   newWindow: () => ipcRenderer.invoke('app:new-window'),
   saveDocx: (input) => ipcRenderer.invoke('file:save-docx', input),
   savePdf: (input) => ipcRenderer.invoke('file:save-pdf', input),
+  // A PDF copy for dragging the document out of the window; the drag ends the second call.
+  prepareDrag: (input) => ipcRenderer.invoke('file:prepare-drag', input),
+  startDrag: (filePath) => ipcRenderer.invoke('file:start-drag', filePath),
   saveExport: (input) => ipcRenderer.invoke('file:save-export', input),
   // Formats Export As can offer now; .doc only when a local Office engine exists.
   getExportFormats: () => ipcRenderer.invoke('export:formats'),

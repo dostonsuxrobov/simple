@@ -18,6 +18,9 @@ button { color: inherit; }
 .app-name { font-size: 13px; font-weight: 600; white-space: nowrap; }
 .title-divider { width: 1px; height: 16px; background: var(--border); margin: 0 2px; }
 .document-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--foreground); font-size: 13px; }
+.document-title.is-draggable { padding: 3px 6px; margin: 0 -6px; border-radius: var(--radius-sm); cursor: grab; -webkit-app-region: no-drag; }
+.document-title.is-draggable:hover { background: var(--accent); }
+body[data-dragging-out], body[data-dragging-out] * { cursor: grabbing !important; }
 .save-state { flex: none; padding: 3px 7px; border-radius: 999px; background: var(--muted); color: var(--muted-foreground); font-size: 11px; font-weight: 500; }
 .save-state.is-dirty { background: var(--accent); color: var(--foreground); }
 .save-state.is-saving { color: var(--foreground); background: var(--accent); }
@@ -107,6 +110,8 @@ button { color: inherit; }
 .progress-track span { display: block; width: 4%; height: 100%; background: var(--primary); transition: width 180ms ease; }
 .drop-overlay { position: absolute; inset: 8px; z-index: 80; display: grid; place-items: center; border: 2px dashed var(--foreground); border-radius: var(--radius-lg); background: color-mix(in oklab, var(--background) 94%, transparent); }
 .drop-overlay > div { display: grid; justify-items: center; gap: 7px; }
+/* A drop on the icon would be lost: the overlay itself takes it. */
+.drop-overlay > * { pointer-events: none; }
 .drop-overlay svg { width: 32px; height: 32px; }
 .drop-overlay strong { font-size: 14px; }
 .drop-overlay span { color: var(--muted-foreground); font-size: 12px; }

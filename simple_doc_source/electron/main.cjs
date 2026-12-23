@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, shell, protocol, net } = require('electron')
+const { app, BrowserWindow, dialog, ipcMain, nativeImage, shell, protocol, net } = require('electron')
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const os = require('node:os')
@@ -12,6 +12,7 @@ const { needsOfficeLayout } = require('./document-layout.cjs')
 const { availableExportFormats, exportedFile, exportFormat, validateExportContent } = require('./export-files.cjs')
 const { isStalePrintDirectory, loadPdfForPrinting, printWebContentsSilently, PRINT_DIRECTORY_PREFIX } = require('./print-host.cjs')
 const { defaultPrinterName, printerSummaries } = require('./printers.cjs')
+const { createDragTemp, sweepStale } = require('./drag-temp.cjs')
 const { createFontCatalog } = require('./document-fonts.cjs')
 const { findOfficeConverter, convertOfficeBytes } = require('./office-converter.cjs')
 const { dialogDefaultPath, isAbsoluteDocumentPath, safeStem, sameFilePath } = require('./document-paths.cjs')
@@ -142,6 +143,7 @@ const recentFiles = createRecentFiles({
 })
 /** The list is a convenience: failing to write it never fails the open or save it notes. */
 const noteRecentFile = (filePath) => recentFiles.add(filePath).catch((error) => console.warn('[recent-files]', error))
+const dragTemp = createDragTemp()
 // Two windows can save one file at the same moment; the check for outside changes and
 // the write that follows it belong together.
 const inSaveOrder = createQueue()
@@ -441,6 +443,15 @@ async function printPdf(input, owner, contents) {
   }
 }
 
+/** Linux refuses to start a drag without a picture. */
+function dragIcon() {
+  for (const folder of ['dist', 'public']) {
+    const image = nativeImage.createFromPath(path.join(__dirname, '..', folder, 'brand-icon.png'))
+    if (!image.isEmpty()) return image.resize({ width: 48 })
+  }
+  throw new Error('The drag image is missing, so the document cannot be dragged out.')
+}
+
 async function cleanupStalePrintDirectories() {
   const temporaryRoot = os.tmpdir()
   let entries = []
@@ -699,6 +710,18 @@ function registerIpc() {
     await atomicWrite(target, input.data)
     return { path: target, name: path.basename(target) }
   })
+  // Dragging the document out by its name: the PDF is made while the pointer leaves the
+  // window, and the system's drag starts the moment it is out.
+  ipcMain.handle('file:prepare-drag', async (_event, input) => {
+    const target = path.join(dragTemp.next(), `${safeStem(input?.name)}.pdf`)
+    await atomicWrite(target, printLayout().validatePdfBytes(input?.data))
+    return target
+  })
+  // Answers when the drag is over.
+  ipcMain.handle('file:start-drag', (event, filePath) => {
+    if (!dragTemp.holds(filePath)) throw new Error('This document is not ready to be dragged.')
+    event.sender.startDrag({ file: filePath, icon: dragIcon() })
+  })
   ipcMain.handle('export:formats', async () => availableExportFormats({ officeEngine: Boolean(await findOfficeConverter()) }))
   ipcMain.handle('file:save-export', async (event, input) => {
     const definition = exportFormat(input?.format)
@@ -817,6 +840,7 @@ else {
       else createWindow()
     }
   })
+  app.on('will-quit', () => dragTemp.removeAll())
   app.whenReady().then(() => {
     app.setAppUserModelId('com.simple.docs')
     protocol.handle('simple-font', async (request) => {
@@ -843,7 +867,7 @@ else {
     // Finish or undo any save a crash interrupted before documents open.
     void sweep().catch((error) => console.error('[simple-io] sweep failed', error))
       .then(storeUpkeep)
-      .then(() => cleanupStalePrintDirectories()).finally(() => {
+      .then(() => Promise.all([cleanupStalePrintDirectories(), sweepStale()])).finally(() => {
       const incoming = incomingDocumentPaths(process.argv)
       if (incoming.length) incoming.forEach((filePath) => createWindow(filePath))
       else createWindow()

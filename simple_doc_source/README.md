@@ -41,6 +41,12 @@ Not supported: old `.doc` files with a password (converting them would put the d
 
 ODT and RTF keep paragraphs, lists, right-to-left text, table spans, shading, borders and repeated header rows, links, bookmarks, notes and page headers, and Simple reads all of these back. Cropped and rotated pictures are drawn as the page shows them, so cut-off parts do not reappear. PDF export and printing also embed only the visible part of a cropped picture; only DOCX keeps the whole picture inside the file. Picture descriptions are kept in DOCX, ODT, RTF, web page and Markdown files, but not in PDF, because the PDF writer makes untagged files. The message after an export names what the format could not hold: shapes, equations, text around pictures, tables inside table cells (RTF), pictures that could not be embedded, and comments. When an ODT or RTF file changes its page headers between sections, Simple uses those of the first section and says so.
 
+## Dragging
+
+Dragging the document's name out of the title bar gives a PDF of the document as it is now, to drop in a folder, a mail or another program. The copy is made in the temporary folder while the pointer leaves the window and is removed when Simple closes. A document with a password is not dragged out, because its PDF would have none.
+
+Documents dropped on the start page open there, several at once each in a window of its own (up to ten); on an open document they open in a new window. Pictures and text go where they are dropped, or start a new document on the start page. What Simple cannot take is named in a message.
+
 ## Editing
 
 Undo keeps the latest 300 steps. Spelling uses the installed Aspell or Hunspell dictionaries on Linux and the Windows spell checker on Windows; after an edit only the changed paragraphs are checked again.
@@ -59,6 +65,7 @@ Printing opens an in-app two-pane setup: controls on the left and the actual com
 - `npm run test:print:ui` opens the multi-page fixture and verifies the split live-preview workflow over Electron.
 - `npm run test:fidelity` checks real opening, byte-preserving Save, original-layout rendering and repeated print preview. `SIMPLE_DOCS_QA_INPUT` selects a private test source; `SIMPLE_DOCS_QA_EDIT=1` also checks edited DOC saving, its original backup and an external-change conflict, using temporary copies only.
 - `npm run test:editor:stress` creates a synthetic six-page document through the actual Electron editor, fills two tables, uses lists, mixed scripts/fonts, a landscape section, wrapped image and footnote, and checks DOCX save/reopen plus PDF/HTML/Markdown/text exports. Run `npm run build:web` first. Artifacts stay in ignored `tmp/editor-stress`; native file pickers are stubbed only in the test host.
+- `npm run test:drag` drags the document out of the window and files into it with real mouse input on a hidden X display (Linux, needs `xvfb-run` and Python). Run `npm run build:web` first; `ELECTRON_BIN` selects another Electron.
 - `npm run build` creates the single-file portable Windows executable.
 
 The editor engine is `@forevka/wordcanvas`, used under its MIT license.
