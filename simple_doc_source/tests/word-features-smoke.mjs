@@ -3,7 +3,8 @@
 // as you type (underline, right-click suggestion, Ignore all, the switch), Insert >
 // Page number (in the footer on every page of the exported PDF), the Paragraph
 // dialog (values survive DOCX save and reopen) and the font box (an installed font
-// outside the curated list is chosen, saved, reopened and loaded by the new window).
+    // An installed font is drawn from the system, without a second copy in document.fonts.
+    await w2.until(`(()=>{const c=document.createElement('canvas').getContext('2d');const wide=(f)=>{c.font='40px '+f;return c.measureText('Simple, iiii WWWW').width};return Math.abs(wide('"${OTHER_FONT}", serif')-wide('serif'))>1&&wide('"${OTHER_FONT}", serif')===wide('"${OTHER_FONT}", monospace')})()`, `${OTHER_FONT} drawn by the new window`, 15_000);
 //
 // Run `npm run build:web` first, or point SIMPLE_DOCS_DIST at another build.
 // SIMPLE_SMOKE_OUT picks the work folder (default tmp/word-features-smoke). Windows
@@ -52,7 +53,11 @@ const port = 26100 + Math.floor(Math.random() * 700);
 const env = { ...process.env };
 delete env.ELECTRON_RUN_AS_NODE;
 if (dist) env.VITE_DEV_SERVER_URL = pathToFileURL(path.join(dist, 'index.html')).href;
-const child = spawn(require('electron'), [`--remote-debugging-port=${port}`, `--user-data-dir=${path.join(output, 'profile')}`, hostPath], { cwd: root, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+// A virtual display has no graphics card and may stop drawing frames; these keep the page drawn.
+const LINUX_WINDOW = process.platform === 'linux' ? ['--ozone-platform=x11', '--disable-gpu', '--in-process-gpu', '--disable-gpu-vsync', '--disable-frame-rate-limit', '--disable-backgrounding-occluded-windows'] : [];
+/** An installed font that is not in Simple's own list. */
+const OTHER_FONT = process.platform === 'linux' ? 'DejaVu Sans Mono' : 'Bahnschrift';
+const child = spawn(require('electron'), [...LINUX_WINDOW, `--remote-debugging-port=${port}`, `--user-data-dir=${path.join(output, 'profile')}`, hostPath], { cwd: root, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
 let stderr = '';
 child.stderr.on('data', (data) => { stderr += String(data); });
 const killAll = () => { try { execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' }); } catch { try { child.kill(); } catch {} } };
@@ -276,15 +281,18 @@ try {
   await check('Font box: an installed font outside the curated set is found by typing and applied', async () => {
     await w1.evaluate(`(()=>{const b=${block(1)};${H}.setSelection({anchor:{blockId:b.id,offset:0},focus:{blockId:b.id,offset:8}});${H}.focus();return true})()`);
     await w1.evaluate(`document.querySelector('[data-ribbon-tab="home"]').click()`);
+    // The toolbar is out of sight until Tools is pressed.
+    if (!await w1.evaluate(`document.querySelector('.font-box-input').offsetWidth`)) await w1.evaluate(`document.getElementById('tools-button').click()`);
+    await w1.until(`document.querySelector('.font-box-input').offsetWidth`, 'the toolbar', 5_000);
     const box = await w1.evaluate(`(()=>{const r=document.querySelector('.font-box-input').getBoundingClientRect();return {x:r.left+20,y:r.top+r.height/2}})()`);
     await w1.mouse(box.x, box.y);
     await w1.until(`!document.querySelector('.font-list').hidden && document.querySelectorAll('.font-option').length>20`, 'font list with installed fonts', 10_000);
-    await w1.type('Bahn');
-    await w1.until(`document.querySelector('.font-option')?.dataset.family==='Bahnschrift'`, 'Bahnschrift first', 5_000);
+    await w1.type(OTHER_FONT.slice(0, 13));
+    await w1.until(`document.querySelector('.font-option')?.dataset.family==='${OTHER_FONT}'`, `${OTHER_FONT} first`, 5_000);
     await w1.key('Enter', 'Enter', 13, [], '\r');
-    await w1.until(`${block(1)}.runs.some(r=>r.text==='She said'&&r.style.fontFamily==='Bahnschrift')`, 'font applied to the selection', 3_000);
-    assert.deepEqual(JSON.parse(await w1.evaluate(`localStorage.getItem('simple-docs:recent-fonts')`)), ['Bahnschrift']);
-    assert.equal(await w1.evaluate(`document.querySelector('.font-box-input').value`), 'Bahnschrift');
+    await w1.until(`${block(1)}.runs.some(r=>r.text==='She said'&&r.style.fontFamily==='${OTHER_FONT}')`, 'font applied to the selection', 3_000);
+    assert.deepEqual(JSON.parse(await w1.evaluate(`localStorage.getItem('simple-docs:recent-fonts')`)), [OTHER_FONT]);
+    assert.equal(await w1.evaluate(`document.querySelector('.font-box-input').value`), OTHER_FONT);
   });
 
   await check('Save, reopen in a new window: paragraph settings, page numbers and the chosen font all survive', async () => {
@@ -306,9 +314,9 @@ try {
     assert.equal(style.contextualSpacing, true);
     assert.ok(await w2.evaluate(`(${H}.getDocument().section.footer||[]).some(b=>b.runs.map(r=>r.text).join('').includes('{page}'))`), 'the footer page number reopens');
     const family = await w2.evaluate(`${H}.getDocument().blocks.filter(b=>b.kind==='paragraph').flatMap(b=>b.runs).find(r=>r.text.startsWith('She said')).style.fontFamily`);
-    assert.equal(family.split(',')[0].trim(), 'Bahnschrift');
+    assert.equal(family.split(',')[0].trim(), OTHER_FONT);
     // The new window asked for the recent font at startup, so the editor shows the font itself.
-    await w2.until(`[...document.fonts].some(f=>f.family.replace(/["']/g,'')==='Bahnschrift'&&f.status==='loaded')`, 'Bahnschrift loaded by the new window', 15_000);
+    await w2.until(`[...document.fonts].some(f=>f.family.replace(/["']/g,'')==='${OTHER_FONT}'&&f.status==='loaded')`, `${OTHER_FONT} loaded by the new window`, 15_000);
     w2.socket.close();
   });
 } finally {
