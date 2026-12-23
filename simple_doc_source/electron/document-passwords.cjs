@@ -1,15 +1,42 @@
 'use strict'
 
 const crypto = require('node:crypto')
+const { sniffDocumentBytes } = require('./docx-files.cjs')
+
+// Loaded with the first file that needs one of them.
+const docxPassword = () => require('./docx-password.cjs')
+const docPassword = () => require('./doc-password.cjs')
+const odfPassword = () => require('./simple-io/odf-password.cjs')
 
 const sha256 = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex')
+
+/**
+ * Null for a file without a password; what is inside one with a password ('word', 'doc' or
+ * 'odt'); or that the (right) password is still needed.
+ */
+async function unlockDocument(bytes, password) {
+  let kind = null
+  let decrypt
+  if (bytes[0] === 0xd0) {
+    if (docxPassword().isProtectedPackage(bytes)) [kind, decrypt] = ['word', docxPassword().decryptPackage]
+    else if (docPassword().isProtectedDoc(bytes)) [kind, decrypt] = ['doc', docPassword().decryptDoc]
+  } else if (['odt', 'odf'].includes(sniffDocumentBytes(bytes)) && await odfPassword().isEncryptedOdf(bytes)) [kind, decrypt] = ['odt', odfPassword().decryptOdf]
+  if (!kind) return null
+  if (typeof password !== 'string') return { locked: true }
+  try {
+    return { kind, data: await decrypt(bytes, password) }
+  } catch (error) {
+    if (error.code === 'WRONG_PASSWORD') return { locked: true, wrongPassword: true }
+    throw error
+  }
+}
 
 /**
  * The passwords of the protected documents that are open, in memory only. A page holds
  * just the id of its document's entry and hands it over with every save, so a save can
  * never use another document's password or lose the protection unnoticed.
  */
-function createDocumentPasswords(loadCipher = () => require('./docx-password.cjs')) {
+function createDocumentPasswords(loadCipher = docxPassword) {
   const entries = new Map()
 
   function get(owner, id) {
@@ -57,4 +84,4 @@ function createDocumentPasswords(loadCipher = () => require('./docx-password.cjs
   }
 }
 
-module.exports = { createDocumentPasswords }
+module.exports = { createDocumentPasswords, unlockDocument }

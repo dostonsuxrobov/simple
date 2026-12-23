@@ -31,13 +31,18 @@ Unsaved work is copied to a local recovery folder 12 seconds after the last chan
 
 In **Suggesting** what is typed is added as an insertion and what is deleted stays, struck through, until the deletion is accepted. Deleting an own insertion just removes it. PDF, print and every export except Word show the document with all suggestions accepted and without comments; the message says so. Word has no comments in headers and footers, so a comment made there is saved at the start of the text. Changes to table columns are saved without being tracked.
 
-## Password-protected Word files
+## Password-protected documents
 
 A DOCX with a password (Office's agile and standard encryption, through `officecrypto-tool`; `electron/docx-password.cjs`) asks for it when it opens. The decrypted document and the password stay in memory: they are not written to the disk, to logs or to the list of recent files, and Page view, which needs LibreOffice, is left out. Save, Save as and an exported Word copy keep the same password, always written as AES-256; an unchanged document is saved byte for byte. If a file could not be protected, Simple asks before it writes one without a password. Every other export asks first, because the copy has none. Recovery copies have the same password as the document and ask for it. Printing hands the finished pages to the system as a temporary PDF, which is removed afterwards.
 
 **More › Protect with password** (also in the command search) sets, changes or removes the password of the open document. The password is typed twice, and removing it asks first. The document is saved right away; if that save is cancelled, the change waits as unsaved work, and the recovery copy, the name's tooltip and dragging out already follow it. A forgotten password cannot be recovered. A backup kept from before the first password has none, and the app says so.
 
-Not supported: old `.doc` files with a password, and files protected by an organization's rights management.
+Two more formats open with their password and are saved as a `.docx` with the same password next to the original, which stays as it is:
+
+- **OpenDocument text** (AES and Blowfish of ODF 1.2 and older, and LibreOffice's Argon2id encryption; `electron/simple-io/odf-password.cjs`).
+- **Word 97–2003 `.doc`** (XOR, RC4 and RC4 CryptoAPI; `electron/doc-password.cjs`). It is decrypted in memory and never handed to LibreOffice, so only its text opens, without formatting, pictures and tables. These old formats have no integrity check: damage inside the text cannot be noticed. An XOR password counts to its 15th letter.
+
+Not supported: Word 95 and older files, files encrypted for a certificate, and files protected by an organization's rights management. A forgotten password cannot be found out.
 
 ## Exports
 

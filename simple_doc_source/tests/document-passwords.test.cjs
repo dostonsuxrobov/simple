@@ -1,9 +1,29 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
-const { createDocumentPasswords } = require('../electron/document-passwords.cjs')
-const { decryptPackage } = require('../electron/docx-password.cjs')
+const { createDocumentPasswords, unlockDocument } = require('../electron/document-passwords.cjs')
+const { decryptPackage, encryptPackage } = require('../electron/docx-password.cjs')
+const { sniffDocumentBytes } = require('../electron/docx-files.cjs')
+const { buildEditableDocx } = require('../electron/legacy-doc.cjs')
+const { encryptDoc, sampleDoc } = require('./doc-fixtures.cjs')
+const { encryptOdf, sampleOdt } = require('./odf-fixtures.cjs')
 
 const PLAIN = Buffer.concat([Buffer.from('PK\x03\x04'), Buffer.alloc(5000, 7)])
+
+test('every kind of protected document asks for its password, and only then opens', async () => {
+  const docx = Buffer.from(await buildEditableDocx({ body: 'Test' }, { title: 'Test' }))
+  const doc = sampleDoc('Test')
+  const odt = await sampleOdt('Test')
+  for (const plain of [docx, doc, odt, Buffer.from('Plain text')]) assert.equal(await unlockDocument(plain), null)
+  const files = [['word', encryptPackage(docx, 'test-one')], ['doc', encryptDoc(doc, 'test-one', 'rc4')]]
+  for (const kind of ['aes', 'blowfish', 'package']) files.push(['odt', await encryptOdf(odt, 'test-one', kind)])
+  for (const [kind, sealed] of files) {
+    assert.deepEqual(await unlockDocument(sealed), { locked: true })
+    assert.deepEqual(await unlockDocument(sealed, 'test-two'), { locked: true, wrongPassword: true })
+    const opened = await unlockDocument(sealed, 'test-one')
+    assert.equal(opened.kind, kind)
+    assert.equal(sniffDocumentBytes(opened.data), { word: 'word', doc: 'ole', odt: 'odt' }[kind])
+  }
+})
 
 test('a document keeps its password, and only its own window can use it', async () => {
   const passwords = createDocumentPasswords()

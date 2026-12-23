@@ -314,7 +314,8 @@ async function convertLegacyDocToDocx(data, options = {}) {
 
   const bytes = validateLegacyDocBytes(inputBytes)
   let conversionWarning = null
-  if (!options.Extractor) {
+  // (inMemory: a decrypted document is never handed to another program or written to the disk.)
+  if (!options.Extractor && !options.inMemory) {
     try {
       const executable = await findOfficeConverter()
       if (executable || options.convertOffice) {
@@ -346,7 +347,7 @@ async function convertLegacyDocToDocx(data, options = {}) {
     data: converted,
     conversionMethod: 'text',
     warnings: [
-      'Text-only import: this Word 97–2003 file’s formatting, images, tables and page layout cannot be read on this computer, so only its text was recovered. Saving creates a separate .docx file and leaves the original .doc unchanged. Formatted import uses a local Office engine (such as LibreOffice) only when one is already installed.',
+      options.inMemory ? 'Text-only import: a Word 97–2003 file with a password is read in memory, so only its text was recovered, without formatting, images, tables and page layout. Saving creates a separate .docx file with the same password and leaves the original .doc unchanged. To keep the formatting, save the file as .docx in Word first.' : 'Text-only import: this Word 97–2003 file’s formatting, images, tables and page layout cannot be read on this computer, so only its text was recovered. Saving creates a separate .docx file and leaves the original .doc unchanged. Formatted import uses a local Office engine (such as LibreOffice) only when one is already installed.',
       ...(conversionWarning ? [conversionWarning] : []),
       ...(supplementaryPartCount ? ['Headers, footers, notes, comments, or text boxes were appended as editable sections.'] : []),
       ...result.warnings,

@@ -13,7 +13,7 @@ const { availableExportFormats, exportedFile, exportFormat, validateExportConten
 const { isStalePrintDirectory, loadPdfForPrinting, printWebContentsSilently, PRINT_DIRECTORY_PREFIX } = require('./print-host.cjs')
 const { defaultPrinterName, printerSummaries } = require('./printers.cjs')
 const { createDragTemp, sweepStale } = require('./drag-temp.cjs')
-const { createDocumentPasswords } = require('./document-passwords.cjs')
+const { createDocumentPasswords, unlockDocument } = require('./document-passwords.cjs')
 const { createFontCatalog } = require('./document-fonts.cjs')
 const { findOfficeConverter, convertOfficeBytes } = require('./office-converter.cjs')
 const { dialogDefaultPath, isAbsoluteDocumentPath, safeStem, sameFilePath } = require('./document-paths.cjs')
@@ -146,14 +146,20 @@ async function loadDocumentBytes(data, name, { sourcePath = null, sender = null,
   const bytes = toBytes(data)
   if (!bytes.byteLength) throw new Error('This file is empty.')
   if (bytes.byteLength > MAX_FILE_BYTES) throw new Error('This file is too large to open as a document.')
-  const unlocked = await unlockBytes(bytes, password)
+  const unlocked = await unlockDocument(bytes, password)
   if (unlocked?.locked) return { ...unlocked, name: fileName, path: sourcePath }
   if (unlocked) {
-    if (sniffDocumentBytes(unlocked.data) !== 'word') throw new Error('This password-protected file is not a Word document.')
-    const payload = await loadDocumentBytes(unlocked.data, fileName, { sourcePath })
+    if (unlocked.kind !== 'doc' && sniffDocumentBytes(unlocked.data) !== unlocked.kind) throw new Error('This password-protected file is not a text document.')
+    const payload = unlocked.kind === 'doc'
+      ? await loadLegacyDocBytes(unlocked.data, fileName, sourcePath, { inMemory: true })
+      : await loadPlainBytes(unlocked.data, fileName, sourcePath)
     // Page view needs files on disk for LibreOffice; the decrypted document stays in memory.
     return { ...payload, originalLayout: undefined, sourceHash: sourcePath ? sha256(bytes) : undefined, protection: passwords.opened(sender?.id ?? null, password, payload.data) }
   }
+  return loadPlainBytes(bytes, fileName, sourcePath)
+}
+
+async function loadPlainBytes(bytes, fileName, sourcePath) {
   const { kind, renamed } = documentOpenKind(fileName, bytes)
 
   if (kind === 'doc') {
@@ -189,7 +195,7 @@ async function loadDocumentBytes(data, name, { sourcePath = null, sender = null,
 }
 
 /** Word 97-2003 (.doc), including RTF, web pages and DOCX packages saved with a .doc name. */
-async function loadLegacyDocBytes(bytes, fileName, sourcePath) {
+async function loadLegacyDocBytes(bytes, fileName, sourcePath, { inMemory = false } = {}) {
   if (bytes[0] === 0x50 && bytes[1] === 0x4b) {
     const validated = validateDocxBytes(bytes)
     return {
@@ -223,8 +229,8 @@ async function loadLegacyDocBytes(bytes, fileName, sourcePath) {
   }
   // Prepare the reading/printing view while the editable conversion runs.
   // The bounded engine cache makes the later preview request reuse this work.
-  if (await findOfficeConverter()) void convertOfficeBytes({ bytes, inputExtension: 'doc', outputExtension: 'pdf', filter: 'writer_pdf_Export' }).catch(() => {})
-  const converted = await documentFiles().convertLegacyDocToDocx(bytes, { title: fileName })
+  if (!inMemory && await findOfficeConverter()) void convertOfficeBytes({ bytes, inputExtension: 'doc', outputExtension: 'pdf', filter: 'writer_pdf_Export' }).catch(() => {})
+  const converted = await documentFiles().convertLegacyDocToDocx(bytes, { title: fileName, inMemory })
   return {
     data: new Uint8Array(converted.data),
     name: converted.conversionMethod === 'layout' ? fileName : `${safeStem(fileName)}.docx`,
@@ -298,18 +304,6 @@ async function loadWordPackageBytes(bytes, fileName, sourcePath, kind, renamed) 
     ...(macros ? { macros: true } : {}),
     originalLayout,
     sourceHash: sourcePath ? sha256(bytes) : undefined,
-  }
-}
-
-/** Null for a file without a password; what is inside one with a password; or that the (right) password is still needed. */
-async function unlockBytes(bytes, password) {
-  if (bytes[0] !== 0xd0 || !docxPassword().isProtectedPackage(bytes)) return null
-  if (typeof password !== 'string') return { locked: true }
-  try {
-    return { data: await docxPassword().decryptPackage(bytes, password) }
-  } catch (error) {
-    if (error.code === 'WRONG_PASSWORD') return { locked: true, wrongPassword: true }
-    throw error
   }
 }
 
@@ -750,7 +744,7 @@ function registerIpc() {
   ipcMain.handle('recovery:list', () => recoveryStore.list())
   ipcMain.handle('recovery:load', async (event, id, password) => {
     const { metadata, bytes } = await recoveryStore.load(id)
-    const unlocked = await unlockBytes(bytes, password)
+    const unlocked = await unlockDocument(bytes, password)
     if (unlocked?.locked) return { ...unlocked, name: metadata.title, path: null }
     const data = validateDocxBytes(unlocked?.data ?? bytes)
     rememberDocument(event.sender, { sourcePath: metadata.sourcePath || null, path: null, kind: 'recovery' })

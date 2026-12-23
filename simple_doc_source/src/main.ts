@@ -1078,7 +1078,7 @@ const IMPORT_LABELS: Record<ImportFormat, string> = {
 
 function conversionNotice(payload: OpenPayload, textOnlyImport: boolean, importWarnings: readonly string[] = []) {
   const warnings = [...(payload.conversionWarnings ?? []), ...importWarnings].map((warning) => sentence(String(warning))).filter(Boolean);
-  if (payload.importFormat) return [`${IMPORT_LABELS[payload.importFormat]} · Saving creates a .docx file; “${payload.name}” stays unchanged.`, ...warnings].join(" ");
+  if (payload.importFormat) return [`${IMPORT_LABELS[payload.importFormat]} · Saving creates a .docx file${payload.protection ? " with the same password" : ""}; “${payload.name}” stays unchanged.`, ...warnings].join(" ");
   if (payload.template) return `New document from the template “${payload.name}”.${payload.macros ? " Its macros aren’t run or kept." : ""} Saving creates a new .docx file; the template stays unchanged.`;
   if (payload.convertedFrom === "docm") return `Macro-enabled document · Macros aren’t run or kept. Saving creates a .docx file; “${payload.name}” stays unchanged.`;
   if (warnings.length) return warnings.join(" ");
@@ -1440,7 +1440,9 @@ async function saveDocument(forceDialog = false): Promise<boolean> {
         const original = fileName(plan.sourcePath);
         const choice = await askChoice({
           title: `Save as “${plan.name}”?`,
-          message: `Simple can't write edits into “${original}”, so they go to a new file next to it. The original stays unchanged.`,
+          message: currentFormat === "doc" && protection
+            ? `Simple can't add a password to “${original}”, so the document goes to a new file next to it. The original stays unchanged, without a password.`
+            : `Simple can't write edits into “${original}”, so they go to a new file next to it. The original stays unchanged.`,
           choices: [{ id: "cancel", label: "Cancel" }, { id: "choose", label: "Choose location…" }, { id: "save", label: "Save", primary: true }],
         });
         if (choice === "cancel") return false;

@@ -139,4 +139,4 @@ function encryptPackage(bytes, password) {
   return Buffer.from(CFB.write(container, { type: 'buffer' }))
 }
 
-module.exports = { MAX_PASSWORD_LENGTH, decryptPackage, encryptPackage, isProtectedPackage }
+module.exports = { MAX_PASSWORD_LENGTH, damaged, decryptPackage, encryptPackage, isProtectedPackage, unsupported, wrongPassword }
