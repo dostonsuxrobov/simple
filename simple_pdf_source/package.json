@@ -3,7 +3,7 @@
   "version": "1.4.3",
   "description": "A private, local-first PDF reader and editor for Windows.",
   "author": "simple",
-  "license": "MIT",
+  "license": "(MIT AND AGPL-3.0-or-later)",
   "main": "electron/main.cjs",
   "type": "module",
   "scripts": {

@@ -3,7 +3,7 @@
   "version": "1.1.0",
   "description": "One local desktop app for documents, spreadsheets, PDFs, images, videos, and text files.",
   "author": "simple",
-  "license": "MIT",
+  "license": "(MIT AND AGPL-3.0-or-later)",
   "private": true,
   "main": "electron/bootstrap.cjs",
   "type": "commonjs",
@@ -43,6 +43,7 @@
       "shared/**/*",
       "build/icon.ico",
       "build/icon.png",
+      "LICENSES.md",
       "package.json"
     ],
     "directories": {

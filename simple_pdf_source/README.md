@@ -111,4 +111,4 @@ Text edits remove the selected source glyphs instead of painting over them; pict
 
 ## Licence note
 
-Text removal, redaction, protection and compression use the pinned `mupdf` package, licensed **AGPL-3.0-or-later** by Artifex. Its licence is included with the dependency and in the desktop app's `modules/pdf/vendor/mupdf/LICENSE`. Distribution must account for this licence; the application's MIT notice does not replace it.
+Text removal, redaction, protection and compression use the pinned `mupdf` package, licensed **AGPL-3.0-or-later** by Artifex. Its licence is included with the dependency and in the desktop app's `modules/pdf/vendor/mupdf/LICENSE`. Simple's own code is MIT, but the app that contains MuPDF is passed on under AGPL-3.0-or-later as a whole; see `../simple/LICENSES.md`.

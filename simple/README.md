@@ -29,9 +29,9 @@ npm install
 npm run install:linux
 ```
 
-Simple has its own black and white file icons in `assets/file-icons`. `node scripts/file-icons.cjs --install` adds them to the icon theme your Linux desktop uses, when that theme is in `~/.local/share/icons`; run the script without `--install` to draw them again after adding a file type.
+This builds the workspaces and updates the installed app. Close simple first: the installer stops if it is running. It keeps a backup, tests the new version, and puts the old one back if that test fails. File types that are new in this version are added to the desktop entry (`simple.desktop`), so they appear under "Open with"; chosen default apps stay as they are.
 
-This builds the workspaces and updates the installed app. Close simple first: the installer stops if it is running. It keeps a backup, tests the new version, and puts the old one back if that test fails.
+Simple has its own black and white file icons in `assets/file-icons`. `node scripts/file-icons.cjs --install` adds them to the icon theme your Linux desktop uses, when that theme is in `~/.local/share/icons`. An update then keeps them current. Run the script without `--install` to draw them again after adding a file type.
 
 The tests need Node's TypeScript support from the bundled Electron, and a hidden display for the few that open windows:
 
@@ -52,7 +52,7 @@ The result is `release/simple.exe`. Every build reads and rebuilds the current s
 
 ## Routing policy
 
-- `.docx` and legacy `.doc` always open Documents, even though the PDF source can import Word files for explicit PDF-conversion workflows.
+- Word files (`.docx`, `.docm`, `.dotx`, `.dotm` and legacy `.doc`), `.odt` and `.rtf` always open Documents, even though the PDF source can import Word files for explicit PDF-conversion workflows.
 - Images open the dedicated Images workspace; the PDF source can still import them when that workflow is chosen explicitly.
 - Common video formats open the dedicated Video workspace.
 - `.txt` and `.md` open Read & edit; spreadsheet text formats use `.csv`, `.tsv`, or `.tab`.
@@ -74,3 +74,7 @@ The single EXE contains Electron and all five built modules. Like the original a
 Simple never needs LibreOffice and never fetches or sets one up. Every format offered in a file picker works without it: older `.doc` files open as text and are saved as `.docx` next to the original, older and OpenDocument workbooks are saved as `.xlsx` next to the original, and Combine lays out Word, Excel, OpenDocument and CSV files itself (an older `.doc` or `.xls` is saved as `.docx` or `.xlsx` in Simple first).
 
 When LibreOffice is already on the PC (a normal installation, `soffice` on the `PATH` on Linux, a `tools/libreoffice/program/soffice.exe` folder next to the portable EXE, `SIMPLE_LIBREOFFICE_PATH`, or a prepared folder in `%LOCALAPPDATA%\simple\office-runtime`), Simple uses it for original-layout previews and conversions. `SIMPLE_FORCE_NO_OFFICE=1` makes Simple behave as if there were none. `scripts/setup-office-runtime.ps1` is a developer tool for preparing a test PC; the app never runs or mentions it.
+
+## Licence
+
+Simple's own code is MIT. The finished app contains MuPDF and is therefore under AGPL-3.0-or-later as a whole; [LICENSES.md](LICENSES.md) has the details.
