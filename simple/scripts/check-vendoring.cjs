@@ -115,6 +115,8 @@ async function bundleVendored(electronRoot, files) {
     format: 'cjs',
     target: 'node22',
     external: ['electron', 'mupdf'],
+    // The temporary copy has no packages of its own; the real workspace's are used, as in the build.
+    nodePaths: [path.join(REPO_ROOT, path.basename(path.dirname(electronRoot)), 'node_modules')],
     legalComments: 'none',
     sourcemap: false,
     logLevel: 'silent',
