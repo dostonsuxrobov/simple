@@ -11,6 +11,11 @@ interface ImagePayload {
   directSave: boolean
   /** Modification time of the file when it was read (null without a file). */
   mtimeMs?: number | null
+  /** Nothing in the picture is transparent (known for formats the main process decodes: HEIC and TIFF). */
+  opaque?: boolean
+  /** TIFF: the page shown (from 1) and how many the file has. */
+  page?: number
+  pageCount?: number
 }
 
 interface SavedImage {
@@ -58,8 +63,11 @@ interface PrinterChoice {
 
 interface SimpleImageBridge {
   openFile(): Promise<ImagePayload | null>
-  /** `latest`: a newer request with it stops this one early (holding Next shows only the last picture). */
-  openPath(path: string, options?: { latest?: boolean }): Promise<ImagePayload>
+  /**
+   * `latest`: a newer request with it stops this one early (holding Next shows only the last picture).
+   * `page`: of a TIFF, from 1. `maxPixels`: refuse a larger HEIC or TIFF before the work of decoding it.
+   */
+  openPath(path: string, options?: { latest?: boolean; page?: number; maxPixels?: number }): Promise<ImagePayload>
   /** Whether the file still has the size and time it had when it was read ahead. Optional: older test hosts lack it. */
   isCurrent?(path: string, size: number, mtimeMs: number): Promise<boolean>
   listSiblings(path: string): Promise<string[]>

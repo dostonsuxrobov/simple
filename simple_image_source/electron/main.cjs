@@ -4,7 +4,9 @@ const fs = require('node:fs/promises')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const {
+  DECODED_FORMATS,
   MAX_IMAGE_BYTES,
+  MAX_IMAGE_PIXELS,
   SUPPORTED_EXTENSIONS,
   detectAnimation,
   ensureOutputExtension,
@@ -20,6 +22,7 @@ const {
   validateImageBytes,
   validateImageDimensions,
 } = require('./image-files.cjs')
+const { decodeForWindow } = require('./decoded-image.cjs')
 const { droppedWarnings, extractMetadata, fidelityWarnings, metadataSize, spliceMetadata } = require('./image-metadata.cjs')
 const { ensurePdfExtension, imageToPdfBytes } = require('./pdf-export.cjs')
 const { buildPrintHtml, computePrintLayout, electronPrintOptions } = require('./print-layout.cjs')
@@ -93,6 +96,8 @@ function fileFilters() {
     { name: 'Bitmap image', extensions: ['bmp'] },
     { name: 'SVG image', extensions: ['svg', 'svgz'] },
     { name: 'AVIF image', extensions: ['avif'] },
+    { name: 'HEIC photo', extensions: ['heic', 'heif', 'hif'] },
+    { name: 'TIFF image', extensions: ['tif', 'tiff'] },
     { name: 'Icon', extensions: ['ico'] },
     { name: 'Photoshop document', extensions: ['psd'] },
   ]
@@ -158,22 +163,28 @@ function rememberedSource(sender, token) {
 }
 
 function metadataFormat(format) {
-  return ['jpeg', 'png', 'webp', 'avif', 'psd'].includes(format)
+  return ['jpeg', 'png', 'webp', 'avif', 'psd', ...DECODED_FORMATS].includes(format)
+}
+
+/** The metadata of a file that is read again for a save. */
+async function metadataAgain(bytes, source) {
+  if (!DECODED_FORMATS.includes(source.format)) return extractMetadata(bytes)
+  return (await decodeForWindow(source.format, bytes, { page: source.page })).metadata
 }
 
 // Holding Next asks for many images and shows only the last one: the reads that were overtaken stop early.
 // Only requests marked `latest` (the picture to show next) take part; layers and read-ahead always finish.
 const newestOpen = new Map()
 
+/** The AbortSignal of this request, or undefined when it always finishes. */
 function openTurn(sender, latest) {
-  if (!latest || typeof sender?.id !== 'number') return () => {}
+  if (!latest || typeof sender?.id !== 'number') return undefined
   const { id } = sender
-  if (!newestOpen.has(id)) sender.once?.('destroyed', () => newestOpen.delete(id))
-  const turn = (newestOpen.get(id) || 0) + 1
+  if (!newestOpen.has(id)) sender.once?.('destroyed', () => { newestOpen.get(id)?.abort(); newestOpen.delete(id) })
+  newestOpen.get(id)?.abort(new Error('Another image was opened instead.'))
+  const turn = new AbortController()
   newestOpen.set(id, turn)
-  return () => {
-    if ((newestOpen.get(id) || turn) !== turn) throw new Error('Another image was opened instead.')
-  }
+  return turn.signal
 }
 
 // #region folder listings (Next and Previous)
@@ -224,8 +235,9 @@ async function checkDiskConflict(event, source, targetPath) {
   return { action: answer === 'save-as' ? 'save-as' : 'cancel' }
 }
 
-function openPayload(inspected, original, location, sender) {
-  const metadata = metadataFormat(inspected.format) ? extractMetadata(original) : null
+/** `decoded`: the picture of a format Chromium cannot show (decoded-image.cjs), else null. */
+function openPayload(inspected, original, location, sender, decoded = null) {
+  const metadata = decoded ? decoded.metadata : metadataFormat(inspected.format) ? extractMetadata(original) : null
   const orientation = metadata?.orientation ?? null
   // JPEG and WebP headers use sensor axes; report the upright size the renderer will draw.
   const swap = ['jpeg', 'webp'].includes(inspected.format) && orientation >= 5 && orientation <= 8
@@ -237,19 +249,20 @@ function openPayload(inspected, original, location, sender) {
     name: location.name,
     format: inspected.format,
     animated: inspected.animated,
+    page: decoded?.page ?? 1,
     digest,
     disks: location.path && location.stat ? [{ path: location.path, stamp: { size: original.byteLength, mtimeMs: location.stat.mtimeMs } }] : [],
     metadata: metadata && metadataSize(metadata) <= MAX_REMEMBERED_METADATA_BYTES ? metadata : null,
   })
   return {
-    data: ownBytes(inspected.bytes),
+    data: ownBytes(decoded ? decoded.data : inspected.bytes),
     name: location.name,
     path: location.path,
     size: original.byteLength,
     /** With size, tells whether a picture kept ready is still the file on disk (file:is-current). */
     mtimeMs: location.stat?.mtimeMs ?? null,
     format: inspected.payloadFormat,
-    mime: inspected.mime,
+    mime: decoded ? 'image/bmp' : inspected.mime,
     directSave: Boolean(location.path) && inspected.canSaveInPlace,
     /** Extension of the file name without the dot ('' when there is none). */
     extension: inspected.extension.slice(1),
@@ -259,41 +272,54 @@ function openPayload(inspected, original, location, sender) {
     /** Frames in the source animation (1 for a still image, null when unknown). */
     frameCount: inspected.frameCount,
     /** Size the renderer should decode/draw at (SVG: the raster size; JPEG: after EXIF orientation). */
-    width: swap ? inspected.height : inspected.width,
-    height: swap ? inspected.width : inspected.height,
+    width: decoded ? decoded.width : swap ? inspected.height : inspected.width,
+    height: decoded ? decoded.height : swap ? inspected.width : inspected.height,
     /** SVG only: the drawing's own size in CSS pixels before rasterizing. */
     intrinsicSize: inspected.intrinsic,
     bitDepth: metadata?.bitDepth ?? 8,
     colorModel: metadata?.colorModel ?? 'rgb',
     orientation,
     /** User-facing notes about how this file opened (format mismatch, animation, SVG raster size). */
-    notices: inspected.notices,
+    notices: decoded ? [...inspected.notices, ...decoded.notices] : inspected.notices,
+    /** Known without looking at the pixels: nothing in the picture is transparent. */
+    opaque: decoded?.opaque ?? false,
+    /** TIFF: the page shown (from 1) and how many the file has. */
+    page: decoded?.page ?? 1,
+    pageCount: decoded?.pageCount ?? 1,
     /** File name Save As should propose when the file cannot be saved in place, else null. */
     suggestedName: inspected.suggestedName,
     sourceToken,
   }
 }
 
-async function filePayload(filePath, sender = null, { latest = false } = {}) {
+async function decodeInspected(inspected, original, options, hasPath = false) {
+  if (!DECODED_FORMATS.includes(inspected.format)) return null
+  const decoded = await decodeForWindow(inspected.format, original, options)
+  if (decoded.pageCount > 1 && !options?.page) decoded.notices.unshift(`Page ${decoded.page} of ${decoded.pageCount}. ${hasPath ? 'Choose another page at the bottom of the window.' : 'Open the file itself to see the others.'}`)
+  return decoded
+}
+
+async function filePayload(filePath, sender = null, { latest = false, page, maxPixels } = {}) {
   if (typeof filePath !== 'string' || !filePath || filePath.length > 32_768) throw new Error('The image path is invalid.')
   const resolved = path.resolve(filePath)
-  const checkTurn = openTurn(sender, latest)
+  const signal = openTurn(sender, latest)
   const stat = await fs.stat(resolved)
-  checkTurn()
+  signal?.throwIfAborted()
   if (!stat.isFile()) throw new Error('Choose an image file.')
   if (!stat.size || stat.size > MAX_IMAGE_BYTES) throw new Error('This image is empty or larger than the 512 MB safety limit.')
   const original = await fs.readFile(resolved)
-  checkTurn()
+  signal?.throwIfAborted()
   // The content decides the format: a WebP saved as .jpg opens as WebP (and is not overwritten in place).
   const inspected = inspectImageBytes(original, resolved)
-  return openPayload(inspected, original, { name: path.basename(resolved), path: resolved, stat }, sender)
+  const decoded = await decodeInspected(inspected, original, { page, maxPixels, signal }, true)
+  return openPayload(inspected, original, { name: path.basename(resolved), path: resolved, stat }, sender, decoded)
 }
 
 async function bytesPayload(input, sender = null) {
   const name = path.basename(String(input?.name || 'Dropped image'))
   const original = toBytes(input?.data)
   const inspected = inspectImageBytes(original, name)
-  return openPayload(inspected, original, { name, path: null }, sender)
+  return openPayload(inspected, original, { name, path: null }, sender, await decodeInspected(inspected, original))
 }
 
 async function readExistingImage(filePath) {
@@ -440,7 +466,11 @@ function registerIpc() {
   })
   ipcMain.handle('file:open-path', (event, filePath, options) => {
     requireCallingWindow(event)
-    return filePayload(filePath, event.sender, { latest: options?.latest === true })
+    return filePayload(filePath, event.sender, {
+      latest: options?.latest === true,
+      page: Number.isInteger(options?.page) && options.page > 0 ? options.page : 1,
+      maxPixels: Number.isFinite(options?.maxPixels) ? Math.min(MAX_IMAGE_PIXELS, Math.max(1, options.maxPixels)) : undefined,
+    })
   })
   // Whether a picture that was read ahead is still what the file holds.
   ipcMain.handle('file:is-current', async (event, filePath, size, mtimeMs) => {
@@ -523,7 +553,7 @@ function registerIpc() {
       const fromPath = (typeof input?.path === 'string' && input.path) || source?.path
         || (typeof input?.sourcePath === 'string' && input.sourcePath) || null
       const baseName = input?.name || (fromPath && path.basename(fromPath))
-      const frameSuffix = stillOfAnimation && !/\(frame 1\)$/i.test(safeStem(baseName)) ? ' (frame 1)' : ''
+      const frameSuffix = stillOfAnimation && !/\(frame 1\)$/i.test(safeStem(baseName)) ? ' (frame 1)' : source?.page > 1 ? ` (page ${source.page})` : ''
       const fileName = nameWithFormat(baseName, contentFormat, frameSuffix)
       const folder = fromPath && await existingDirectory(path.dirname(fromPath)) ? path.dirname(fromPath) : null
       const result = await showSaveDialogFor(event, {
@@ -546,7 +576,7 @@ function registerIpc() {
       // Several other images were opened since: read the blocks again if the file is still the one that was opened.
       if (!original && source && !source.metadata && source.path && metadataFormat(source.format) && source.format !== 'psd') {
         const again = await readExistingImage(source.path)
-        if (again && source.digest && await digestOf(again) === await source.digest) original = extractMetadata(again)
+        if (again && source.digest && await digestOf(again) === await source.digest) original = await metadataAgain(again, source)
       }
       if (!original && replaced) original = extractMetadata(replaced)
       if (!original && !source && typeof input?.sourcePath === 'string' && input.sourcePath.length <= 32_768) {

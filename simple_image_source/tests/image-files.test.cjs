@@ -7,6 +7,7 @@ const zlib = require('node:zlib')
 const Module = require('node:module')
 const { pathToFileURL } = require('node:url')
 const {
+  DECODED_FORMATS,
   EDITABLE_EXTENSIONS,
   MIME_BY_EXTENSION,
   SUPPORTED_EXTENSIONS,
@@ -27,6 +28,8 @@ const {
   validateImageDimensions,
 } = require('../electron/image-files.cjs')
 const { crc32 } = require('../electron/image-metadata.cjs')
+const { buildHeic, picture } = require('./heic-fixtures.cjs')
+const { written: tiffFiles } = require('./tiff-fixtures.cjs')
 
 // #region fixture builders
 
@@ -153,6 +156,7 @@ const BMP = (() => {
   bytes.writeInt32LE(9, 22)
   return bytes
 })()
+const HEIC = buildHeic({ items: [picture(1, 'quad')] })
 const AVIF = (() => {
   const ftyp = Buffer.from([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66, 0, 0, 0, 0, 0x6d, 0x69, 0x66, 0x31, 0x61, 0x76, 0x69, 0x66])
   const ispe = Buffer.alloc(20)
@@ -208,13 +212,19 @@ const fixtures = {
   '.avif': AVIF,
   '.ico': makeIco(),
   '.psd': PSD,
+  '.heic': HEIC,
+  '.heif': HEIC,
+  '.hif': HEIC,
+  '.tif': tiffFiles.lzw,
+  '.tiff': tiffFiles.lzw,
 }
 
 test('the extension contract is explicit and maps every format to a MIME type', () => {
   assert.deepEqual(SUPPORTED_EXTENSIONS, [
     '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg', '.avif',
-    '.jfif', '.jpe', '.jif', '.apng', '.ico', '.svgz', '.psd',
+    '.jfif', '.jpe', '.jif', '.apng', '.ico', '.svgz', '.psd', '.heic', '.heif', '.hif', '.tif', '.tiff',
   ])
+  assert.deepEqual(require('../package.json').build.fileAssociations[0].ext.map((extension) => `.${extension}`).sort(), [...SUPPORTED_EXTENSIONS].sort())
   for (const extension of SUPPORTED_EXTENSIONS) {
     assert.equal(isSupportedExtension(`C:\\Pictures\\sample${extension.toUpperCase()}`), true)
     assert.match(MIME_BY_EXTENSION[extension], /^image\//)
@@ -233,7 +243,8 @@ test('each supported format must match its file signature', () => {
   }
   assert.throws(() => validateImageBytes(fixtures['.png'], '.jpg'), /does not match/)
   assert.throws(() => validateImageBytes(Buffer.alloc(0), '.png'), /empty/)
-  assert.throws(() => validateImageBytes(Buffer.from('hello'), '.tiff'), /not supported/)
+  assert.throws(() => validateImageBytes(Buffer.from('hello'), '.tiff'), /does not match/)
+  assert.throws(() => validateImageBytes(Buffer.from('hello'), '.jxl'), /not supported/)
   assert.throws(() => validateImageBytes(Buffer.concat([Buffer.from('BM'), Buffer.alloc(24)]), '.bmp'), /does not match/)
   const cmyk = Buffer.from(PSD)
   cmyk.writeUInt16BE(4, 24)
@@ -270,7 +281,21 @@ test('mislabeled files open by content and are never saved in place', () => {
   }
   assert.match(inspectImageBytes(makeWebp(), 'x.jpg').notices[0], /actually a WebP image/)
   assert.throws(() => inspectImageBytes(Buffer.from('plain text'), 'notes.jpg'), /does not match the JPG format, and is not another supported image/)
-  assert.throws(() => inspectImageBytes(Buffer.from('II*\0\x08\0\0\0', 'latin1'), 'scan.jpg'), /TIFF images are not supported yet/)
+  assert.throws(() => inspectImageBytes(Buffer.from([0xff, 0x0a, 0, 0]), 'new.jpg'), /JPEG XL images are not supported yet/)
+})
+
+test('HEIC and TIFF open as themselves, are left to their decoder, and are never saved in place', () => {
+  for (const [name, bytes, format] of [['IMG_1.HEIC', HEIC, 'heic'], ['a.hif', HEIC, 'heic'], ['scan.tif', tiffFiles.g4, 'tiff'], ['b.tiff', tiffFiles.lzw, 'tiff']]) {
+    const inspected = inspectImageBytes(bytes, name)
+    assert.deepEqual([inspected.format, inspected.payloadFormat, inspected.mismatch, inspected.canSaveInPlace], [format, format, false, false], name)
+    assert.match(inspected.suggestedName, /\.png$/)
+    assert.equal(DECODED_FORMATS.includes(inspected.format), true)
+  }
+  assert.match(inspectImageBytes(HEIC, 'photo.jpg').notices[0], /actually a HEIC image\. Save will create photo\.png/)
+  assert.equal(sniffFormat(Buffer.from([0x4d, 0x4d, 0, 0x2b, 0, 8, 0, 0])), 'tiff', 'BigTIFF')
+  assert.deepEqual(imageDimensions(HEIC, '.heic'), { width: 96, height: 64 })
+  assert.deepEqual(imageDimensions(tiffFiles.lzw, '.tif'), { width: 48, height: 32 })
+  for (const target of ['/x/photo.heic', '/x/scan.tif']) assert.match(ensureOutputExtension(target, 'png'), /\.png$/, 'a save never lands on the original')
 })
 
 test('new extensions open with the right format and save policy', () => {

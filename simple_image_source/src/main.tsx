@@ -81,7 +81,7 @@ import { MarkupLayer, MarkupOptions, useMarkupSession } from './simple/Markup.ts
 import { createImageItem, markupBounds, nextMarkupId, paintableItems, textStyleOf, toShapeSpec, toTextSpec } from './simple/markupModel.ts'
 import { autoEnhance } from './imaging/autoEnhance.ts'
 import { albumFor, albumIndexOf } from './simple/album.ts'
-import { createReadAhead } from './simple/readAhead.ts'
+import { MAX_READY_PIXELS, createReadAhead } from './simple/readAhead.ts'
 import type { WorkTicket } from './simple/workGuard.ts'
 import { createWorkGuard } from './simple/workGuard.ts'
 import { getSimpleIO } from './simple-io/io-client.ts'
@@ -136,7 +136,9 @@ interface StrokeState {
   element: HTMLCanvasElement
 }
 
-const SUPPORTED = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'avif', 'jfif', 'jpe', 'jif', 'apng', 'ico', 'svgz', 'psd']
+const SUPPORTED = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'avif', 'jfif', 'jpe', 'jif', 'apng', 'ico', 'svgz', 'psd', 'heic', 'heif', 'hif', 'tif', 'tiff']
+/** Formats that arrive as a plain bitmap, because Chromium cannot read the file itself. */
+const DECODED_FORMATS = ['heic', 'tiff']
 const EXPORT_OPTIONS: ReadonlyArray<{ format: ExportFormat; label: string; detail: string }> = [
   { format: 'png', label: 'PNG image', detail: 'Lossless and transparency-safe' },
   { format: 'jpeg', label: 'JPEG image', detail: 'Compact for photos; transparent areas become white' },
@@ -144,19 +146,26 @@ const EXPORT_OPTIONS: ReadonlyArray<{ format: ExportFormat; label: string; detai
   { format: 'pdf', label: 'PDF document', detail: 'One page sized to the image aspect ratio' },
 ]
 /** Next and Previous show these at once (src/simple/readAhead.ts). SVGs and layered documents open their own way. */
-const READ_AHEAD_FORMATS = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'avif']
+const READ_AHEAD_FORMATS = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'avif', ...DECODED_FORMATS]
 const READ_AHEAD_DELAY_MS = 150
+/** Opening is announced only when it takes longer than this (large HEIC photos do). */
+const OPENING_NOTE_MS = 350
 /** Pictures kept ready are released when nobody browses for this long. */
 const READ_AHEAD_KEEP_MS = 60_000
 
 function createImageReadAhead() {
   return createReadAhead<ImagePayload, ImageBitmap>({
-    read: (filePath) => window.simpleImage.openPath(filePath),
+    read: (filePath) => window.simpleImage.openPath(filePath, { maxPixels: MAX_READY_PIXELS }),
     pixels: (payload) => {
       const { width = 0, height = 0 } = payload as ImagePayload & { width?: number; height?: number }
       return READ_AHEAD_FORMATS.includes(payload.format) ? width * height : 0
     },
-    decode: (payload) => createImageBitmap(new Blob([payload.data as BlobPart], { type: payload.mime })),
+    decode: async (payload) => {
+      const picture = await createImageBitmap(new Blob([payload.data as BlobPart], { type: payload.mime }))
+      // The bitmap says it all; keeping its source too would double the memory of every photo held ready.
+      if (DECODED_FORMATS.includes(payload.format)) payload.data = new Uint8Array(0)
+      return picture
+    },
     isCurrent: async (payload) => Boolean(payload.path && typeof payload.mtimeMs === 'number'
       && await window.simpleImage.isCurrent?.(payload.path, payload.size, payload.mtimeMs)),
   })
@@ -348,6 +357,9 @@ function App() {
   const [comparing, setComparing] = useState(false)
   const [resizeOpen, setResizeOpen] = useState(false)
   const [working, setWorkingState] = useState<WorkingState | null>(null)
+  const [opening, setOpening] = useState(false)
+  /** The TIFF the picture is a page of, when it has several. */
+  const [pages, setPages] = useState<{ path: string; page: number; count: number } | null>(null)
   const [inspectorOpen, setInspectorOpen] = useState(() => {
     try { return inspectorOpenFromStored(window.localStorage.getItem(INSPECTOR_STORAGE_KEY)) } catch { return true }
   })
@@ -1067,7 +1079,7 @@ function App() {
     if (request !== loadRequestRef.current) { ready?.close(); return true }
     const asked = contentRevisionRef.current
     // advanced-integration (WP1): layered Photoshop documents open in Advanced mode.
-    if (payload.format === 'psd') { setPdfSource(null); return openLayeredPayload(payload, request) }
+    if (payload.format === 'psd') { setPdfSource(null); setPages(null); return openLayeredPayload(payload, request) }
     const extras = payload as ImagePayload & OpenPayloadExtras
     const blob = new Blob([payload.data as BlobPart], { type: payload.mime })
     const url = ready ? null : URL.createObjectURL(blob)
@@ -1106,13 +1118,14 @@ function App() {
       context.drawImage(picture, 0, 0)
       context.restore()
       // Most photographs say in their header that they have no transparency: no need to read every pixel back.
-      const hasAlpha = isOpaqueFile(payload.format, payload.data) ? false : canvasHasTransparency(canvas)
+      const hasAlpha = payload.opaque || isOpaqueFile(payload.format, payload.data) ? false : canvasHasTransparency(canvas)
       const animated = Boolean(extras.animated)
       // IMAGE-SIE-3: an animated source is never flattened in place; Save writes a still PNG copy.
       const saveFormat = animated ? 'png' : defaultSaveFormat(payload.format)
       const hints = encodeHintsFor(payload.format, payload.data)
       originalImageRef.current = {
-        blob,
+        // Kept to save or print the unchanged file again, which a decoded bitmap is not.
+        blob: DECODED_FORMATS.includes(payload.format) ? new Blob([], { type: payload.mime }) : blob,
         format: defaultSaveFormat(payload.format),
         printable: /^(png|jpe?g)$/i.test(payload.format),
       }
@@ -1151,6 +1164,7 @@ function App() {
         }).catch(() => {})
       }
       setDimensions({ width: canvas.width, height: canvas.height })
+      setPages(payload.path && (payload.pageCount ?? 1) > 1 ? { path: payload.path, page: payload.page ?? 1, count: payload.pageCount ?? 1 } : null)
       setPdfSource(extras.pdfPreview && typeof extras.pdfSource === 'string' ? extras.pdfSource : null)
       // A pasted or path-less dropped picture exists nowhere else yet: it is unsaved, and closing asks.
       // (A PDF preview is only a look at a file that is already there.)
@@ -1227,7 +1241,16 @@ function App() {
     return { data: png, name, path: filePath, size: bytes.byteLength, format: 'png', mime: 'image/png', directSave: false, ...extras }
   }, [])
 
-  const openPath = useCallback(async (filePath: string) => {
+  /** Says "Opening…" while `work` takes noticeably long. */
+  const announceOpening = useCallback(async <T,>(request: number, work: Promise<T>): Promise<T> => {
+    const timer = window.setTimeout(() => { if (request === loadRequestRef.current) setOpening(true) }, OPENING_NOTE_MS)
+    try { return await work } finally {
+      window.clearTimeout(timer)
+      if (request === loadRequestRef.current) setOpening(false)
+    }
+  }, [])
+
+  const openPath = useCallback(async (filePath: string, page = 1) => {
     if (printDialogOpenRef.current) return
     const request = ++loadRequestRef.current
     try {
@@ -1236,12 +1259,12 @@ function App() {
         loadPayload(await pdfPreviewPayload(file.data, file.name, file.path), request)
         return
       }
-      const ready = await readAhead.take(filePath)
+      const ready = page > 1 ? null : await announceOpening(request, readAhead.take(filePath))
       if (ready) loadPayload(ready.payload, request, ready.picture)
-      else if (request === loadRequestRef.current) loadPayload(await window.simpleImage.openPath(filePath, { latest: true }), request)
+      else if (request === loadRequestRef.current) loadPayload(await announceOpening(request, window.simpleImage.openPath(filePath, { latest: true, ...(page > 1 ? { page } : {}) })), request)
     }
     catch (error) { if (request === loadRequestRef.current) notify(error instanceof Error ? error.message : 'The image could not be opened.', 'error') }
-  }, [loadPayload, notify, pdfPreviewPayload, readAhead])
+  }, [announceOpening, loadPayload, notify, pdfPreviewPayload, readAhead])
 
   // The album cursor moves even when a file fails to open, so Next/Previous step past an
   // unreadable sibling instead of retrying it forever. A successful open re-syncs it.
@@ -1300,14 +1323,14 @@ function App() {
         return
       }
       if (!SUPPORTED.includes(extension)) throw new Error(file.name.includes('.') && !directory ? `.${extension || '?'} images are not supported.` : `${file.name} is not a picture. Drop a picture file.`)
-      const payload = filePath
-        ? await window.simpleImage.openPath(filePath)
-        : await window.simpleImage.openBytes(file.name, await file.arrayBuffer())
+      const payload = await announceOpening(request, filePath
+        ? window.simpleImage.openPath(filePath)
+        : file.arrayBuffer().then((data) => window.simpleImage.openBytes(file.name, data)))
       loadPayload(payload, request)
     } catch (error) {
       notify(error instanceof Error ? error.message : 'The dropped image could not be opened.', 'error')
     }
-  }, [loadPayload, notify, pdfPreviewPayload])
+  }, [announceOpening, loadPayload, notify, pdfPreviewPayload])
 
   /** A small modal with explicit choices; resolves with the chosen value or 'cancel'. */
   const askChoice = useCallback((title: string, detail: string, tone: ChoiceState['tone'], options: ChoiceOption[]) => new Promise<string>((resolve) => {
@@ -1964,7 +1987,7 @@ function App() {
   }, [markup, redoCanvas, tool])
 
   useEffect(() => window.simpleImage.onMaximized(setIsMaximized), [])
-  useEffect(() => window.simpleImage.onOpenExternal(openPath), [openPath])
+  useEffect(() => window.simpleImage.onOpenExternal((filePath) => void openPath(filePath)), [openPath])
   // Answers for the shared window guard (Alt+F4, taskbar, quit, Windows sign-out, crash/hang).
   // Pending strokes, markup, adjustments and Advanced sessions are committed first so the
   // answer covers every edit; an unapplied crop counts as unsaved work.
@@ -2622,6 +2645,16 @@ function App() {
               {readout.readout.color && <><i style={{ background: rgbHex(readout.readout.color) }} />{rgbHex(readout.readout.color).toUpperCase()}{readout.readout.color.a < 255 ? ` · ${Math.round(readout.readout.color.a / 2.55)}%` : ''}</>}
             </span>
           )}
+          {pages && (
+            <label className="page-choice">
+              Page
+              <select value={pages.page} disabled={toolsDisabled} onChange={(event) => void openPath(pages.path, Number(event.target.value))}>
+                {Array.from({ length: pages.count }, (_, index) => <option key={index + 1} value={index + 1}>{index + 1}</option>)}
+              </select>
+              of {pages.count}
+            </label>
+          )}
+          {opening && <span className="working-state">Opening…</span>}
           {working && <span className="working-state">{working.label}… {working.progress !== null ? `${Math.round(working.progress * 100)}%` : ''}</span>}
         </div>
         <div className="zoom-controls">

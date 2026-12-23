@@ -20,6 +20,9 @@ const {
   spliceMetadata,
 } = require('../electron/image-metadata.cjs')
 
+const { buildExif, buildHeic, buildIcc, exifItem, iccColour, irot, picture } = require('./heic-fixtures.cjs')
+const { buildTiff: writeTiff, pageTags } = require('./tiff-fixtures.cjs')
+
 // #region builders
 
 const TYPE_SIZES = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1 }
@@ -559,6 +562,63 @@ test('a profile counts as sRGB by its primaries and tone curve, not only by its 
   assert.deepEqual([iccInfo(empty).ignored, iccInfo(ADOBE_ICC).ignored], [true, false])
   assert.deepEqual(extractMetadata(spliceMetadata(makeJpeg(), extractMetadata(cameraJpeg({ icc: empty }))).bytes).icc, empty, 'Chromium did not convert these pixels: the profile stays')
   assert.deepEqual(droppedWarnings(source, ['IPTC', 'PNG text']), ['Not kept from the original: IPTC, PNG text.'])
+})
+
+test('HEIC and TIFF open as bitmaps, keep their camera notes when saved, and are never written over', async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'simple-image-decoded-'))
+  try {
+    const dialogResults = []
+    const { invoke, dialogCalls } = await loadMain(directory, dialogResults)
+    const heic = buildHeic({
+      items: [picture(1, 'quad', [irot(3), iccColour(buildIcc())]), exifItem(2, buildExif({ orientation: 6 }))],
+      references: [{ type: 'cdsc', from: 2, to: [1] }],
+    })
+    const photo = path.join(directory, 'IMG_1.HEIC')
+    await fs.writeFile(photo, heic)
+    const opened = await invoke('file:open-path', photo, { latest: true })
+    assert.deepEqual([opened.format, opened.mime, opened.width, opened.height, opened.directSave, opened.opaque, opened.pageCount], ['heic', 'image/bmp', 64, 96, false, true, 1])
+    assert.equal(opened.size, heic.length)
+    assert.deepEqual([...opened.data.subarray(0, 2)], [0x42, 0x4d])
+    assert.equal(opened.data.length, 122 + 64 * 96 * 4)
+    // Other pictures push its notes out of memory: they are read from the file again.
+    for (let index = 0; index < 7; index += 1) { const other = path.join(directory, `${index}.jpg`); await fs.writeFile(other, cameraJpeg()); await invoke('file:open-path', other) }
+    const copy = path.join(directory, 'copy.jpg')
+    dialogResults.push({ canceled: false, filePath: copy })
+    const saved = await invoke('file:save', { data: new Uint8Array(makeJpeg({ width: 64, height: 96 })), path: null, name: 'IMG_1.HEIC', format: 'jpeg', forceDialog: true, purpose: 'export', sourceToken: opened.sourceToken })
+    assert.equal(path.basename(dialogCalls.at(-1).defaultPath), 'IMG_1.jpg')
+    const notes = readTiff(extractMetadata(await fs.readFile(copy)).exif)
+    assert.deepEqual([notes.ifd0[0x010f], notes.ifd0[0x0112], notes.exif[0x9003]], ['Apple', 1, '2024:05:06 07:08:09'])
+    assert.match(saved.warnings.join(' '), /converted from .* to sRGB/)
+
+    // Even when the photo itself is chosen as the target, its bytes stay.
+    dialogResults.push({ canceled: false, filePath: photo })
+    await invoke('file:save', { data: new Uint8Array(makePng()), path: photo, name: 'IMG_1.HEIC', format: 'png', forceDialog: false, sourceToken: opened.sourceToken })
+    assert.deepEqual(await fs.readFile(photo), heic)
+    assert.equal((await fs.readFile(`${photo}.png`)).subarray(1, 4).toString(), 'PNG')
+
+    const page = (value, make) => ({ tags: pageTags(6, 4, { bits: [8], photometric: 1, 271: [2, make] }), pieces: [Buffer.alloc(24, value)] })
+    const scan = path.join(directory, 'scan.tif')
+    await fs.writeFile(scan, writeTiff([page(50, 'First scanner'), page(200, 'Second scanner')]))
+    const first = await invoke('file:open-path', scan)
+    assert.deepEqual([first.format, first.page, first.pageCount], ['tiff', 1, 2])
+    assert.match(first.notices.join(' '), /Page 1 of 2/)
+    const second = await invoke('file:open-path', scan, { page: 2 })
+    assert.deepEqual([second.page, second.data[122]], [2, 200])
+    dialogResults.push({ canceled: false, filePath: copy })
+    await invoke('file:save', { data: new Uint8Array(makeJpeg()), path: null, name: 'scan.tif', format: 'jpeg', forceDialog: true, sourceToken: second.sourceToken })
+    assert.equal(path.basename(dialogCalls.at(-1).defaultPath), 'scan (page 2).jpg')
+    assert.equal(readTiff(extractMetadata(await fs.readFile(copy)).exif).ifd0[0x010f], 'Second scanner')
+
+    await assert.rejects(invoke('file:open-path', photo, { maxPixels: 100 }), /too large/)
+    const dropped = await invoke('file:open-bytes', { name: 'scan.tif', data: await fs.readFile(scan) })
+    assert.match(dropped.notices.join(' '), /Page 1 of 2\. Open the file itself/)
+    const overtaken = invoke('file:open-path', photo, { latest: true })
+    const newest = invoke('file:open-path', scan, { latest: true })
+    await assert.rejects(overtaken, /Another image was opened/)
+    assert.equal((await newest).format, 'tiff')
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true })
+  }
 })
 
 test('an export keeps the metadata and says what is lost, also after many other images were opened', async () => {

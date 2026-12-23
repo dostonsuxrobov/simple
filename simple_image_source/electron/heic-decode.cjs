@@ -275,11 +275,13 @@ function decodeWithLibheif(bytes, limits) {
 
   const profileType = heif._heif_image_handle_get_color_profile_type(handle) >>> 0
   let colour = null
+  let icc = null
   if (profileType === HEIF.profile.prof || profileType === HEIF.profile.rICC) {
     const size = heif._heif_image_handle_get_raw_color_profile_size(handle)
     const pointer = allocate(size || 1)
     check((error) => heif._heif_image_handle_get_raw_color_profile(error, handle, pointer))
-    colour = parseIcc(heif.HEAPU8.slice(pointer, pointer + size))
+    icc = heif.HEAPU8.slice(pointer, pointer + size)
+    colour = parseIcc(icc)
     heif._free(pointer)
   } else if (profileType === HEIF.profile.nclx) {
     check((error) => heif._heif_image_handle_get_nclx_color_profile(error, handle, scratch + 8))
@@ -319,7 +321,7 @@ function decodeWithLibheif(bytes, limits) {
     }
   }
   if (colour && !deep) applyColour(rgba, rgba, 255, colour)
-  return { width, height, rgba, iccConverted: Boolean(colour), hasAlpha, bitDepth, ...metadata }
+  return { width, height, rgba, iccConverted: Boolean(colour), hasAlpha, bitDepth, icc: colour ? icc : null, ...metadata }
 
   /** The photo's EXIF (from its TIFF header on) and XMP blocks, or null. */
   function readMetadata() {
@@ -372,9 +374,10 @@ function release() {
 
 /**
  * Decodes the main picture of HEIC/HEIF bytes. Resolves
- * { width, height, rgba, iccConverted, hasAlpha, bitDepth, exif, xmp }: `rgba` is a Uint8Array in sRGB, upright, with
- * straight alpha; `iccConverted` says that the colours were converted (for example from Display P3); `exif`
- * (from its TIFF header on) and `xmp` are the photo's own blocks or null.
+ * { width, height, rgba, iccConverted, hasAlpha, bitDepth, icc, exif, xmp }: `rgba` is a Uint8Array in sRGB,
+ * upright, with straight alpha; `iccConverted` says that the colours were converted (for example from Display P3)
+ * and `icc` is the profile they came from, if any; `exif` (from its TIFF header on) and `xmp` are the photo's own
+ * blocks or null.
  * Rejects with a message for the user and a code (HEIC_DAMAGED, HEIC_UNSUPPORTED, HEIC_TOO_LARGE, ...).
  * The size is checked before any pixel is decoded. An AbortSignal stops the work at once.
  */

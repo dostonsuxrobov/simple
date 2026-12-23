@@ -189,6 +189,8 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .statusbar { min-height: 30px; flex: 0 0 30px; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 0 8px 0 12px; border-top: 1px solid var(--border); background: var(--background); color: var(--muted-foreground); font-size: 12px; font-variant-numeric: tabular-nums; user-select: none; }
 .statusbar > div { display: flex; align-items: center; gap: 8px; }
 .statusbar strong { color: var(--foreground); font-weight: 500; }
+.page-choice { display: inline-flex; align-items: center; gap: 6px; }
+.page-choice select { height: 22px; padding: 0 4px; border: 1px solid var(--input); border-radius: var(--radius-sm); background: var(--background); color: var(--foreground); }
 .statusbar span + span::before { content: "·"; margin-right: 8px; color: var(--muted-foreground); }
 .zoom-controls { height: 100%; gap: 2px !important; }
 .zoom-controls button { height: 24px; min-width: 28px; padding: 0 6px; display: grid; place-items: center; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--foreground); font-size: 12px; }

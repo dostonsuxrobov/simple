@@ -19,11 +19,13 @@
     "smoke:print-render": "electron qa/print-render-smoke.cjs",
     "smoke:packaged-print": "node qa/packaged-print-smoke.cjs",
     "smoke:psd": "electron qa/psd-smoke.cjs",
+    "smoke:formats": "electron qa/photo-formats-smoke.cjs",
     "smoke:advanced": "electron qa/advanced-smoke.cjs",
     "perf:advanced": "electron qa/advanced-perf.cjs"
   },
   "dependencies": {
     "ag-psd": "31.0.2",
+    "jpeg-js": "0.4.4",
     "libheif-js": "1.23.7",
     "lucide-react": "^0.468.0",
     "pdf-lib": "^1.17.1",
@@ -92,7 +94,12 @@
           "apng",
           "ico",
           "svgz",
-          "psd"
+          "psd",
+          "heic",
+          "heif",
+          "hif",
+          "tif",
+          "tiff"
         ],
         "name": "Image",
         "description": "Image file",

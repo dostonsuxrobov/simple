@@ -18,6 +18,7 @@ import { webpOrientation } from '../simple/encodeHints.ts'
 
 /** Pages of one PDF added as layers at most. */
 const PDF_LAYER_PAGES = 10
+const UNREADABLE = 'could not be read as an image'
 
 /** Where dropped layers go: centred on a document point, or into the stack at an index (0 = bottom). */
 export type DropPlace = { readonly point: Point } | { readonly index: number; readonly parentId?: LayerId | null } | null
@@ -69,7 +70,7 @@ async function decodeAddress(url: string, name: string, canvas: Size, add: (imag
   try {
     await picture.decode()
   } catch {
-    return `${name} could not be read as an image`
+    return `${name} ${UNREADABLE}`
   }
   const stored = { width: picture.naturalWidth, height: picture.naturalHeight }
   const size = uprightSize(orientation, stored.width, stored.height)
@@ -122,26 +123,40 @@ async function isAnimated(file: Blob): Promise<boolean> {
   }
 }
 
-const decodeInBrowser: DropDecoder = async (source, canvas, add) => {
+/** HEIC and TIFF, which Chromium cannot read: the main process decodes the file and gives a plain bitmap. */
+async function decodeInMain(source: File, canvas: Size, add: (image: PlacedImage) => boolean): Promise<string | null> {
+  const path = window.simpleImage.pathForFile(source)
+  const payload = path ? await window.simpleImage.openPath(path) : await window.simpleImage.openBytes(source.name, await source.arrayBuffer())
+  const remark = await decodeItem(new File([payload.data as BlobPart], source.name, { type: payload.mime }), canvas, add, true)
+  return remark ?? ((payload.pageCount ?? 1) > 1 ? `Only page 1 of ${payload.pageCount} of ${source.name} was added` : null)
+}
+
+const decodeInBrowser: DropDecoder = (source, canvas, add) => decodeItem(source, canvas, add, false)
+
+/** `read`: the main process has already read this file, so it is not asked again. */
+async function decodeItem(source: File | string, canvas: Size, add: (image: PlacedImage) => boolean, read: boolean): Promise<string | null> {
   if (typeof source === 'string') {
     if (/^data:image\//i.test(source)) return decodeAddress(source, 'Image', canvas, add)
     if (/^file:/i.test(source)) {
       const path = decodeURIComponent(source.replace(/^file:\/\/(localhost)?/i, '').replace(/^\/([a-z]:)/i, '$1'))
       const name = path.split(/[\\/]/).pop() || 'Image'
       const payload = await window.simpleImage.openPath(path)
-      return decodeInBrowser(new File([payload.data as BlobPart], name, { type: payload.mime }), canvas, add)
+      return decodeItem(new File([payload.data as BlobPart], name, { type: payload.mime }), canvas, add, true)
     }
     return 'That picture is only a web link here. Save it first, or copy the image and paste it'
   }
   const extension = source.name.split('.').pop()?.toLowerCase() ?? ''
   if (extension === 'pdf' || source.type === 'application/pdf') return decodePdf(new Uint8Array(await source.arrayBuffer()), source.name, canvas, add)
   if (extension === 'psd') return `${source.name} is a layered document. Open it on its own instead`
+  if (!read && /^(heic|heif|hif|tiff?)$/.test(extension)) return decodeInMain(source, canvas, add)
   // Windows does not always report a type, and an SVG only decodes with one.
   const blob = source.type || extension !== 'svg' ? source : new Blob([await source.arrayBuffer()], { type: 'image/svg+xml' })
   const url = URL.createObjectURL(blob)
   try {
     const orientation = extension === 'webp' || source.type === 'image/webp' ? webpOrientation(new Uint8Array(await source.arrayBuffer())) : 1
     const remark = await decodeAddress(url, source.name, canvas, add, orientation)
+    // A phone photo may be named .jpg and still be HEIC.
+    if (remark?.endsWith(UNREADABLE) && !read) return await decodeInMain(source, canvas, add).catch(() => remark)
     return remark ?? (await isAnimated(source) ? `${source.name} is animated; only its first frame was added` : null)
   } finally {
     URL.revokeObjectURL(url)
@@ -176,10 +191,11 @@ export function dropImages(ctx: ToolContext, dropped: DroppedImages, place: Drop
       const name = typeof source === 'string' ? 'The dragged picture' : source.name
       try {
         const remark = await decode(source, { width, height }, add)
-        if (remark?.endsWith('could not be read as an image')) unreadable.push(name)
+        if (remark?.endsWith(UNREADABLE)) unreadable.push(name)
         else if (remark) remarks.push(remark)
       } catch (error) {
-        const message = error instanceof Error && error.message ? error.message : ''
+        // The main process's own sentence, without Electron's words in front of it.
+        const message = error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']*': (?:[A-Za-z]*Error: )?/, '') : ''
         if (message) remarks.push(`${name}: ${message.replace(/\.$/, '')}`)
         else unreadable.push(name)
       }

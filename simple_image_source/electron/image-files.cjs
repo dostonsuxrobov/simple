@@ -2,6 +2,7 @@ const fs = require('node:fs/promises')
 const path = require('node:path')
 const crypto = require('node:crypto')
 const zlib = require('node:zlib')
+const { tiffInfo } = require('./tiff-decode.cjs')
 
 const MAX_IMAGE_BYTES = 512 * 1024 * 1024
 const MAX_IMAGE_DIMENSION = 20_000
@@ -13,7 +14,7 @@ const SVG_MIN_RASTER_EDGE = 2048
 const SVG_MAX_RASTER_EDGE = 8192
 const SUPPORTED_EXTENSIONS = Object.freeze([
   '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg', '.avif',
-  '.jfif', '.jpe', '.jif', '.apng', '.ico', '.svgz', '.psd',
+  '.jfif', '.jpe', '.jif', '.apng', '.ico', '.svgz', '.psd', '.heic', '.heif', '.hif', '.tif', '.tiff',
 ])
 /** Extensions whose files can be overwritten in place (when the content really is that format and still). */
 const EDITABLE_EXTENSIONS = Object.freeze(['.png', '.jpg', '.jpeg', '.webp', '.jfif', '.jpe', '.jif', '.apng', '.psd'])
@@ -29,7 +30,11 @@ const FORMATS = Object.freeze({
   avif: Object.freeze({ label: 'AVIF', mime: 'image/avif', extensions: Object.freeze(['.avif']) }),
   ico: Object.freeze({ label: 'icon', mime: 'image/x-icon', extensions: Object.freeze(['.ico']) }),
   psd: Object.freeze({ label: 'Photoshop', mime: 'image/vnd.adobe.photoshop', extensions: Object.freeze(['.psd']) }),
+  heic: Object.freeze({ label: 'HEIC', mime: 'image/heic', extensions: Object.freeze(['.heic', '.heif', '.hif']) }),
+  tiff: Object.freeze({ label: 'TIFF', mime: 'image/tiff', extensions: Object.freeze(['.tif', '.tiff']) }),
 })
+/** Formats Chromium cannot show: the main process decodes them (decoded-image.cjs) and checks their size first. */
+const DECODED_FORMATS = Object.freeze(['heic', 'tiff'])
 const FORMAT_BY_EXTENSION = Object.freeze(Object.fromEntries(
   Object.entries(FORMATS).flatMap(([format, info]) => info.extensions.map((extension) => [extension, format])),
 ))
@@ -38,8 +43,6 @@ const MIME_BY_EXTENSION = Object.freeze(Object.fromEntries(
 ))
 /** Recognised but not decodable by Chromium: a specific message beats "not supported". */
 const UNSUPPORTED_FORMAT_MESSAGES = Object.freeze({
-  tiff: 'TIFF images are not supported yet. Save the image as PNG or JPEG in another program first.',
-  heic: 'HEIC photos are not supported yet. Convert the photo to JPEG first (Windows Photos can do this).',
   jxl: 'JPEG XL images are not supported yet.',
   psb: 'Large Photoshop documents (.psb) are not supported. Save the document as .psd in Photoshop first.',
 })
@@ -369,6 +372,7 @@ function prepareSvg(value) {
 
 // #endregion SVG
 
+/** AVIF and HEIC: the largest picture in the file (as stored, before any rotation). */
 function avifDimensions(bytes) {
   const marker = Buffer.from('ispe')
   let offset = 0
@@ -440,6 +444,7 @@ function sniffFormat(value) {
   if (bytes.length >= 16 && bytes.subarray(4, 8).toString('ascii') === 'ftyp') {
     const boxSize = bytes.readUInt32BE(0)
     const brands = bytes.subarray(8, Math.min(bytes.length, boxSize >= 16 && boxSize <= 4096 ? boxSize : 64)).toString('latin1')
+    if (/^(?:hei[cmsx]|hev[cmsx])/.test(brands)) return 'heic'
     if (/avif|avis/.test(brands)) return 'avif'
     if (/hei[cmsx]|hev[cmsx]|mif1|msf1/.test(brands)) return 'heic'
     return null
@@ -449,7 +454,7 @@ function sniffFormat(value) {
     const version = bytes.readUInt16BE(4)
     return version === 1 ? 'psd' : version === 2 ? 'psb' : null
   }
-  if (bytes.length >= 8 && ((bytes[0] === 0x49 && bytes[1] === 0x49 && bytes[2] === 0x2a && bytes[3] === 0) || (bytes[0] === 0x4d && bytes[1] === 0x4d && bytes[2] === 0 && bytes[3] === 0x2a))) return 'tiff'
+  if (bytes.length >= 8 && ((bytes[0] === 0x49 && bytes[1] === 0x49 && [0x2a, 0x2b].includes(bytes[2]) && bytes[3] === 0) || (bytes[0] === 0x4d && bytes[1] === 0x4d && bytes[2] === 0 && [0x2a, 0x2b].includes(bytes[3])))) return 'tiff'
   if ((bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0x0a) || (bytes.length >= 12 && bytes.readUInt32BE(0) === 12 && bytes.subarray(4, 8).toString('ascii') === 'JXL ')) return 'jxl'
   if (isGzip(bytes)) return 'gzip'
   if (looksLikeSvg(bytes)) return 'svg'
@@ -585,7 +590,11 @@ function dimensionsForFormat(bytes, format) {
       : checkedDimensions(bytes.readInt32LE(18), bytes.readInt32LE(22))
   }
   if (format === 'svg') return svgDimensions(bytes)
-  if (format === 'avif') return avifDimensions(bytes)
+  if (format === 'avif' || format === 'heic') return avifDimensions(bytes)
+  if (format === 'tiff') {
+    const info = tiffInfo(bytes)
+    return info && checkedDimensions(info.width, info.height)
+  }
   if (format === 'ico') return icoDimensions(bytes)
   if (format === 'psd') {
     const header = psdHeader(bytes)
@@ -735,6 +744,9 @@ function inspectImageBytes(value, name = '') {
     bytes = svg.bytes
     intrinsic = svg.intrinsic
     dimensions = assertDimensionsWithinLimits(svg.raster)
+  } else if (DECODED_FORMATS.includes(format)) {
+    // The decoder checks the page or picture it is asked for, and knows its upright size.
+    dimensions = { width: 0, height: 0 }
   } else {
     dimensions = assertDimensionsWithinLimits(dimensionsForFormat(bytes, format))
   }
@@ -836,6 +848,7 @@ async function atomicWrite(targetPath, value) {
 }
 
 module.exports = {
+  DECODED_FORMATS,
   EDITABLE_EXTENSIONS,
   FORMATS,
   FORMAT_BY_EXTENSION,

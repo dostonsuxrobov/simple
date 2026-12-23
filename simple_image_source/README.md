@@ -13,10 +13,20 @@ Simple Image is the image-viewing and editing component for the unified **simple
 | `.bmp` | Yes | Save opens a PNG dialog |
 | `.svg`, `.svgz` | Yes, rasterized for editing | Save opens a PNG dialog |
 | `.avif` | Yes | Save opens a PNG dialog |
+| `.heic`, `.heif`, `.hif` | Yes | Save opens a PNG dialog |
+| `.tif`, `.tiff` | Yes, one page at a time | Save opens a PNG dialog |
 | `.ico` | Yes, largest icon | Save opens a PNG dialog |
 | `.psd` | Yes, with layers and layer groups in the layer editor | Saves in place as a layered PSD; an unchanged document saves its original bytes |
 
 The main process identifies every file by its content (magic bytes), not its name, and checks the pixel size before anything reaches the editor: a single image is limited to 512 MB, 50 megapixels and 20,000 pixels per side. PNG, JPEG, and WebP are the flat output formats; the layer editor (**Edit layers**) also saves and exports layered Photoshop documents (PSD).
+
+### HEIC and TIFF
+
+Chromium cannot read these two, so the main process decodes them in a worker and hands the window a plain sRGB bitmap. The original file is never written over, and a JPEG or PNG saved from it keeps the camera notes (date, camera, place).
+
+- **HEIC** (iPhone photos): HEVC pictures, single or in tiles, 8 to 12 bits, with rotation, mirroring, transparency, and Display P3 or HDR colours turned into sRGB. A HEIC holding AV1 or VVC data is refused with a message. A 12-megapixel photo takes about 1 to 3 seconds; the neighbours in the folder are read ahead.
+- **TIFF:** black and white, grey, palette, RGB and CMYK with 1 to 16 bits per colour, in strips or tiles, either byte order, BigTIFF; uncompressed, LZW, Deflate, PackBits, fax (group 3 and 4) and JPEG. A file with several pages opens on the first one, and the status bar chooses another. CMYK is converted without its colour profile, so its colours are approximate. Floating-point and Lab pictures, the old JPEG kind, and JPEG 2000, WebP or Zstandard data are refused with a message.
+- Code: `electron/heic-decode.cjs` (also used on its own by other modules), `electron/tiff-decode.cjs`, `electron/decoded-image.cjs`. Libraries: [libheif-js](https://github.com/catdad-experiments/libheif-js) 1.23.7 (LGPL-3.0; libheif and libde265) and [jpeg-js](https://github.com/jpeg-js/jpeg-js) 0.4.4 (BSD-3-Clause).
 
 ## Features
 
@@ -74,6 +84,7 @@ npm run build:web
 npm run smoke:print
 npm run smoke:print-render
 npm run smoke:psd
+npm run smoke:formats
 npm run build:dir
 npm run smoke:packaged-print
 npm run build
