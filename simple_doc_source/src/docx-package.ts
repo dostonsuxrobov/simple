@@ -14,10 +14,11 @@
  * What neither can keep is listed by scanDocxFidelity (ui-guards.js).
  */
 import type JSZipType from "jszip";
+import type { DocxKeep } from "./docx-keep.ts";
 import type { ReviewReader } from "./docx-review.ts";
 import { listZipEntries, parseRelationships, readZipText } from "./ui-guards.js";
 
-export type XmlElement = { name: string; attrs: string; kids: XmlNode[]; closed: boolean };
+export type XmlElement = { name: string; attrs: string; kids: XmlNode[]; closed: boolean; /** The number of a block of the opened file (docx-keep.ts). */ origin?: number };
 export type XmlNode = string | XmlElement;
 
 export const loadZip = async (bytes: Uint8Array): Promise<JSZipType> => (await import("jszip")).default.loadAsync(bytes);
@@ -253,9 +254,11 @@ export async function mainPart(read: (name: string) => Promise<string | null>) {
 
 /**
  * The bytes to give the engine: the same bytes when it reads everything in them. A review
- * reader puts tokens for the comments and tracked changes into them (docx-review.ts).
+ * reader puts tokens for the comments and tracked changes into them (docx-review.ts), and a
+ * keeper marks which paragraph and table is which, to find the original of each on a save
+ * (docx-keep.ts).
  */
-export async function prepareDocxForEditor(data: Uint8Array, review?: ReviewReader): Promise<Uint8Array> {
+export async function prepareDocxForEditor(data: Uint8Array, review?: ReviewReader, keep?: DocxKeep): Promise<Uint8Array> {
   const entries = listZipEntries(data) as Map<string, { size: number }>;
   const read = async (name: string) => (entries.has(name) ? readZipText(data, entries.get(name) as never) : null);
   const main = await mainPart(read);
@@ -291,8 +294,9 @@ export async function prepareDocxForEditor(data: Uint8Array, review?: ReviewRead
     const bands = kind === "body" && /<w:(?:header|footer)Reference\b/.test(xml) && (evenAndOdd || /<w:titlePg\b/.test(xml) || (xml.match(/<w:sectPr\b/g)?.length ?? 0) > 1);
     const breaks = kind === "body" && (xml.match(/<w:sectPr\b/g)?.length ?? 0) > 1;
     const reviewed = review?.wants(xml) ?? false;
-    if (!bands && !breaks && !reviewed && !needsRewrite(xml, kind)) continue;
+    if (!bands && !breaks && !reviewed && !keep && !needsRewrite(xml, kind)) continue;
     const tree = parseXmlTree(xml);
+    keep?.number(tree, name, kind);
     if (reviewed) review!.mark(tree, kind);
     const relationshipsName = relationshipsPath(name);
     let links = await read(relationshipsName);
@@ -330,6 +334,7 @@ export async function prepareDocxForEditor(data: Uint8Array, review?: ReviewRead
       });
     }
     if (breaks && body) keepPageBreaks(body);
+    keep?.mark(tree, name);
     changed.set(name, writeXmlTree(tree));
   }
   if (review?.hasShadows) changed.set(main, review.finish(changed.get(main) ?? await read(main) ?? ""));
