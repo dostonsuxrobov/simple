@@ -394,6 +394,15 @@ export interface CanvasInput {
   hoverOnly(controller: ToolController): boolean
   /** Pointer position for the status bar (document px), null when the pointer leaves. */
   hover?(point: Point | null): void
+  /** The right button went down on the picture: dragging resizes the brush, a click opens the brushes. Null when the tool has none. */
+  rightButton?(at: Point): RightButtonGesture | null
+}
+
+export interface RightButtonGesture {
+  /** Distance dragged so far, screen px. */
+  drag(dx: number, dy: number): void
+  /** `clicked` when the pointer never really moved. */
+  end(clicked: boolean): void
 }
 
 export interface CanvasViewProps {
@@ -413,7 +422,10 @@ interface PointerState {
   readonly id: number
   readonly type: ToolPointerEvent['pointerType']
   /** Who receives this pointer's events. */
-  readonly mode: 'tool' | 'pan'
+  readonly mode: 'tool' | 'pan' | 'right'
+  readonly right?: RightButtonGesture
+  readonly start: Point
+  moved?: boolean
   /** Cursor to restore after a middle-button pan. */
   readonly cursor: string
   last: Point
@@ -736,10 +748,14 @@ export function CanvasView({ store, compositor, view, surface, input, suspended,
     }
     if (pointerRef.current) return
     if (inputRef.current.busy()) return
-    const mode: PointerState['mode'] = event.button === 1 ? 'pan' : 'tool'
-    // Tools take the primary button (mouse, pen tip, touch); the middle button pans; others do nothing.
+    const mode: PointerState['mode'] = event.button === 1 ? 'pan' : event.button === 2 ? 'right' : 'tool'
+    // Tools take the primary button (mouse, pen tip, touch); the middle button pans; the right one is for brushes.
     if (mode === 'tool' && event.button !== 0) return
+    const right = mode === 'right' ? inputRef.current.rightButton?.({ x: event.clientX, y: event.clientY }) ?? null : null
+    if (mode === 'right' && !right) return
     pointerRef.current = {
+      right: right ?? undefined,
+      start: localPoint(event.clientX, event.clientY),
       id: event.pointerId,
       type: event.pointerType as PointerState['type'],
       mode,
@@ -754,6 +770,7 @@ export function CanvasView({ store, compositor, view, surface, input, suspended,
       // Synthetic events (tests) have no active pointer to capture.
     }
     event.preventDefault()
+    if (mode === 'right') return
     if (mode === 'pan') {
       surface.setCursor('grabbing')
       return
@@ -787,6 +804,14 @@ export function CanvasView({ store, compositor, view, surface, input, suspended,
       pointer.last = point
       return
     }
+    if (pointer && pointer.mode === 'right') {
+      const dx = point.x - pointer.start.x
+      const dy = point.y - pointer.start.y
+      if (!pointer.moved && Math.hypot(dx, dy) < 4) return
+      pointer.moved = true
+      pointer.right?.drag(dx, dy)
+      return
+    }
     if (pointer) pointer.last = point
     insideRef.current = true
     inputRef.current.hover?.(view.screenToDoc(point))
@@ -813,6 +838,10 @@ export function CanvasView({ store, compositor, view, surface, input, suspended,
     pointerRef.current = null
     internals(surface).setPointerDown(false)
     releaseCapture(event)
+    if (pointer.mode === 'right') {
+      pointer.right?.end(!cancelled && !pointer.moved)
+      return
+    }
     if (pointer.mode === 'pan') {
       surface.setCursor(pointer.cursor)
       return

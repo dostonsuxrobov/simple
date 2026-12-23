@@ -1,0 +1,55 @@
+/* src/advanced/brush.css: the Brush panel, the brush list and the picker. */
+.ae-stroke { display: block; max-width: 100%; }
+.ae-brush-button { height: 28px; flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 0 5px 0 6px; border: 1px solid var(--input); border-radius: var(--radius-md); background: var(--background); }
+.ae-brush-button:hover:not(:disabled), .ae-brush-button[aria-expanded="true"] { border-color: var(--border-strong); }
+.ae-brush-button:disabled { opacity: .45; }
+.ae-brush-button svg { width: 13px; height: 13px; color: var(--muted-foreground); }
+.ae-more-list > .ae-text-button { justify-content: center; margin-top: 2px; }
+
+.ae-text-button:has(svg) { display: inline-flex; align-items: center; gap: 6px; }
+.ae-text-button svg { width: 14px; height: 14px; }
+.ae-text-button.is-primary { border-color: var(--primary); background: var(--primary); color: var(--primary-foreground); }
+.ae-text-input { min-width: 0; height: 28px; flex: 1 1 auto; padding: 0 8px; border: 1px solid var(--input); border-radius: var(--radius-md); background: var(--background); color: var(--foreground); font: inherit; font-size: 12px; }
+
+/* The list */
+.ae-brushes { position: relative; max-height: 300px; overflow: auto; scrollbar-width: thin; scrollbar-color: #c4c4c4 transparent; }
+.ae-brushes-head { position: sticky; top: 0; z-index: 1; padding: 4px 2px; background: var(--background); color: var(--muted-foreground); font-size: 12px; font-weight: 500; }
+.ae-brushes-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; padding-bottom: 6px; }
+.ae-brush { position: relative; min-width: 0; }
+.ae-brush > button[role="option"] { width: 100%; display: grid; justify-items: center; gap: 2px; padding: 5px 4px 4px; border: 1px solid transparent; border-radius: var(--radius-md); background: transparent; }
+.ae-brush > button[role="option"]:hover:not(:disabled) { background: var(--accent); }
+.ae-brush > button[role="option"][aria-selected="true"] { border-color: var(--primary); background: var(--accent); }
+.ae-brush > button[role="option"] > span { max-width: 100%; overflow: hidden; font-size: 11px; line-height: 14px; text-overflow: ellipsis; white-space: nowrap; }
+.ae-brush-delete { position: absolute; top: 3px; right: 3px; min-width: 22px; height: 22px; display: none; place-items: center; padding: 0 3px; border: 1px solid var(--input); border-radius: var(--radius-sm); background: var(--background); font-size: 11px; font-weight: 600; }
+.ae-brush:hover .ae-brush-delete, .ae-brush:focus-within .ae-brush-delete { display: grid; }
+.ae-brush-delete svg { width: 12px; height: 12px; }
+.ae-brush-delete.is-sure { border-color: var(--destructive); background: var(--destructive); color: var(--destructive-foreground) !important; }
+
+/* The panel */
+.ae-panel.is-brush[role="tabpanel"] { flex: 1 1 62%; max-height: 72%; }
+.ae-panel.is-layers:has(~ .is-brush) { min-height: 180px; }
+.ae-brush-panel { padding: 8px 12px 12px; }
+.ae-brush-now { display: grid; gap: 6px; padding-bottom: 8px; }
+.ae-brush-now > .ae-stroke { border: 1px solid var(--border); border-radius: var(--radius-md); }
+.ae-brush-now-row { display: flex; align-items: center; gap: 2px; }
+.ae-brush-now-row strong { min-width: 0; flex: 1 1 auto; overflow: hidden; font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.ae-brush-now-row strong span { color: var(--muted-foreground); font-weight: 400; }
+.ae-brush-save, .ae-brush-own { display: flex; align-items: center; gap: 6px; }
+.ae-brush-own { padding-top: 4px; }
+.ae-section { border-top: 1px solid var(--border); }
+.ae-section > summary { display: flex; align-items: center; gap: 6px; height: 34px; cursor: pointer; font-size: 13px; font-weight: 500; list-style: none; user-select: none; }
+.ae-section > summary::-webkit-details-marker { display: none; }
+.ae-section > summary::after { content: ""; width: 6px; height: 6px; margin: 0 4px 3px auto; border: solid var(--muted-foreground); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+.ae-section[open] > summary::after { margin-bottom: -3px; transform: rotate(225deg); }
+.ae-section > summary:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; border-radius: var(--radius-sm); }
+.ae-section-on { padding: 0 6px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted-foreground); font-size: 11px; font-weight: 500; line-height: 16px; }
+.ae-section-body { display: grid; gap: 8px; padding-bottom: 12px; }
+.ae-section-body .ae-check { font-size: 12px; }
+.ae-section-body .ae-field select { min-width: 0; font-size: 12px; }
+.ae-section-body .ae-field.is-inline { grid-template-columns: 104px minmax(0, 1fr); }
+.ae-check-row { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+
+/* The picker */
+.ae-brush-picker { position: fixed; z-index: 90; width: 284px; display: grid; gap: 8px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--popover); box-shadow: var(--shadow-lg); outline: none; }
+.ae-brush-picker .ae-brushes { max-height: min(320px, calc(100vh - 230px)); }
+.ae-brush-picker-foot { display: flex; justify-content: space-between; padding-top: 2px; }

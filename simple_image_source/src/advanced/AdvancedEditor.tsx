@@ -28,6 +28,7 @@ import {
   Bold,
   Brush,
   Check,
+  ChevronDown,
   CircleDashed,
   Crop,
   Droplet,
@@ -109,7 +110,11 @@ import {
   whenCommandsIdle,
 } from './commands.ts'
 import type { AdvancedEditorStore } from './editorState.ts'
-import { createEditorStore, EDITOR_STORAGE_KEY, isToolId, rememberColor } from './editorState.ts'
+import { createEditorStore, EDITOR_STORAGE_KEY, isToolId, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, rememberColor, sizeOptionKey } from './editorState.ts'
+import { brushName, brushToolKey, recipeOf } from './brushLibrary.ts'
+import { BrushPicker } from './panels/BrushPanel.tsx'
+import type { PickerPlace } from './panels/BrushPanel.tsx'
+import { StrokePreview, useBrushLibrary } from './panels/BrushList.tsx'
 import { releasesSpring, shortcutForEvent, shortcutLabel, springForEvent, withShortcut } from './shortcuts.ts'
 import type { DropPlace } from './dropFiles.ts'
 import { dropImages } from './dropFiles.ts'
@@ -121,6 +126,7 @@ import { availableFontFamilies } from './fonts.ts'
 import { blendModeLabel } from '../imaging/blend.ts'
 import { parseHex, toHex } from '../imaging/color.ts'
 import './advanced.css'
+import './brush.css'
 
 // ---------------------------------------------------------------------------------------------
 // Small external stores (status bar, busy state) so hot updates re-render only their subscribers
@@ -193,6 +199,8 @@ interface EditorSession {
   readonly busy: Cell<boolean>
   /** The command search ("/") is open. */
   readonly searching: Cell<boolean>
+  /** The brush picker: where it is open, and the button that opened it. */
+  readonly picking: Cell<{ readonly place: PickerPlace; readonly anchor: HTMLElement | null } | null>
   /** Bumps when the options bar must refresh outside the editor state (free-transform fields, crop session). */
   readonly optionsTick: Cell<number>
   readonly handle: EditorHandle
@@ -349,6 +357,7 @@ function createEditorSession(host: AdvancedHost, initial: InitialDocument, isSus
   const busy = cell(false)
   const optionsTick = cell(0)
   const searching = cell(false)
+  const picking: EditorSession['picking'] = cell(null as { readonly place: PickerPlace; readonly anchor: HTMLElement | null } | null)
 
   // ----- tools ------------------------------------------------------------------------------
   const controllers = new Map<ToolId, AdvancedToolController>()
@@ -539,6 +548,34 @@ function createEditorSession(host: AdvancedHost, initial: InitialDocument, isSus
     hover: (point) => {
       hoverPoint = point
       if (hoverTimer === null) hoverTimer = setTimeout(sampleHover, 30)
+    },
+    rightButton: (at) => {
+      if (transformOpen()) return null
+      const tool = editor.getState().tool
+      const key = sizeOptionKey(tool)
+      if (!key) return null
+      const start = editor.getState().options[key]
+      const zoom = Math.max(1e-6, view.getView().zoom)
+      const before = hint.get()
+      let axis: 'size' | 'hardness' | null = null
+      return {
+        drag(dx, dy) {
+          // One thing at a time: sideways the size (its edge follows the pointer), up and down the hardness.
+          if (!axis && Math.max(Math.abs(dx), Math.abs(dy)) >= 6) axis = Math.abs(dx) >= Math.abs(dy) ? 'size' : 'hardness'
+          if (!axis) return
+          if (axis === 'size') {
+            const size = Math.min(MAX_BRUSH_SIZE, Math.max(MIN_BRUSH_SIZE, start.size + (2 * dx) / zoom))
+            editor.updateOptions(key, { size: Math.round(size) })
+          } else editor.updateOptions(key, { hardness: Math.round(Math.min(1, Math.max(0, start.hardness + dy / 200)) * 100) / 100 })
+          const now = editor.getState().options[key]
+          hint.set(axis === 'size' ? `Size ${Math.round(now.size)} px` : `Hardness ${Math.round(now.hardness * 100)}%`)
+          view.requestOverlay()
+        },
+        end(clicked) {
+          hint.set(before)
+          if (clicked && brushToolKey(tool)) picking.set({ place: { x: at.x + 4, y: at.y + 4 }, anchor: null })
+        },
+      }
     },
   }
 
@@ -795,6 +832,7 @@ function createEditorSession(host: AdvancedHost, initial: InitialDocument, isSus
     hover,
     busy,
     searching,
+    picking,
     optionsTick,
     handle,
     transform: () => (transformOpen() ? transform : null),
@@ -1237,8 +1275,29 @@ function BrushOptions({ session, tool, options, disabled, children }: {
 }) {
   const update = (patch: Partial<ToolOptions['brush']>) => session.editor.updateOptions(tool, patch)
   const done = () => session.surface.focus()
+  const picking = useCell(session.picking)
+  // Names of the user's own brushes arrive with the library.
+  useBrushLibrary()
+  const recipe = recipeOf(options)
   return (
     <>
+      <button
+        type="button"
+        className="ae-brush-button"
+        title={`${brushName(options.look.preset)}: choose a brush (right-click on the picture; , and . step through them)`}
+        aria-label={`Brush: ${brushName(options.look.preset)}`}
+        aria-haspopup="dialog"
+        aria-expanded={picking !== null}
+        disabled={disabled}
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={(event) => {
+          const box = event.currentTarget.getBoundingClientRect()
+          session.picking.set(picking ? null : { place: { x: box.left, y: box.bottom + 6 }, anchor: event.currentTarget })
+        }}
+      >
+        <StrokePreview recipe={{ ...recipe, size: Math.min(recipe.size, 16) }} width={64} height={22} foreground={{ r: 24, g: 24, b: 27 }} background={{ r: 160, g: 160, b: 166 }} />
+        <ChevronDown aria-hidden="true" />
+      </button>
       <NumberOption label="Size" title="Brush size ([ and ])" value={options.size} min={1} max={5000} unit="px" disabled={disabled} onChange={(size) => update({ size })} onDone={done} />
       <NumberOption label="Hardness" title="Hardness (Shift+[ and Shift+])" value={options.hardness} min={0} max={1} scale={100} unit="%" disabled={disabled} onChange={(hardness) => update({ hardness })} onDone={done} />
       {tool === 'brush' && <SelectOption title="Blend mode" value={options.blendMode} options={BLEND_OPTIONS} disabled={disabled} onChange={(blendMode) => update({ blendMode })} />}
@@ -1249,7 +1308,11 @@ function BrushOptions({ session, tool, options, disabled, children }: {
         <CheckOption label="Pen size" title="Pen pressure controls the size" checked={options.pressureSize} disabled={disabled} onChange={(pressureSize) => update({ pressureSize })} />
         <CheckOption label="Pen opacity" title="Pen pressure controls the flow" checked={options.pressureOpacity} disabled={disabled} onChange={(pressureOpacity) => update({ pressureOpacity })} />
         {children}
+        <button type="button" className="ae-text-button" onClick={() => { if (!session.editor.getState().panels.brush) session.run('view.panel-brush') }}>All brush settings</button>
       </MoreOptions>
+      {options.symmetry !== 'none' && tool !== 'clone' && (
+        <button type="button" className="ae-opt-text-button" title="Strokes are repeated: click to turn symmetry off" disabled={disabled} onMouseDown={(event) => event.preventDefault()} onClick={() => update({ symmetry: 'none' })}>Symmetry on</button>
+      )}
     </>
   )
 }
@@ -1540,9 +1603,12 @@ function EditorShell({ session, host, suspended }: { readonly session: EditorSes
   const state = useEditorState(session.editor)
   const busy = useCell(session.busy)
   const searching = useCell(session.searching)
+  const picking = useCell(session.picking)
+  const pickerTool = brushToolKey(state.tool)
+  useEffect(() => session.picking.set(null), [session, state.tool])
   const narrow = useNarrow()
   const [dockOpen, setDockOpen] = useState(false)
-  const anyPanel = state.panels.layers || state.panels.properties || state.panels.history || state.panels.color
+  const anyPanel = state.panels.layers || state.panels.properties || state.panels.history || state.panels.color || state.panels.brush
 
   useEffect(() => {
     if (!narrow) setDockOpen(false)
@@ -1587,6 +1653,7 @@ function EditorShell({ session, host, suspended }: { readonly session: EditorSes
             if (command === 'view.panel-properties') return panels.properties
             if (command === 'view.panel-history') return panels.history
             if (command === 'view.panel-color') return panels.color
+            if (command === 'view.panel-brush') return panels.brush
             return false
           }}
           disabled={suspended}
@@ -1626,6 +1693,25 @@ function EditorShell({ session, host, suspended }: { readonly session: EditorSes
           run={session.run}
           onClose={() => {
             session.searching.set(false)
+            session.surface.focus()
+          }}
+        />
+      )}
+      {picking && !suspended && pickerTool && (
+        <BrushPicker
+          editor={session.editor}
+          store={session.store}
+          host={host}
+          tool={pickerTool}
+          place={picking.place}
+          anchor={picking.anchor}
+          onAll={() => {
+            session.picking.set(null)
+            if (!session.editor.getState().panels.brush) session.run('view.panel-brush')
+            if (narrow) setDockOpen(true)
+          }}
+          onClose={() => {
+            session.picking.set(null)
             session.surface.focus()
           }}
         />
