@@ -68,6 +68,7 @@
   },
   "dependencies": {
     "exceljs": "^4.4.0",
+    "hash-wasm": "4.13.0",
     "immer": "^11.1.18",
     "jszip": "^3.10.1",
     "officecrypto-tool": "^0.0.19",

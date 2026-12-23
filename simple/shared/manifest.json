@@ -34,7 +34,8 @@
         "electron/stores.cjs",
         "electron/office-engine.cjs",
         "electron/html-to-pdf.cjs",
-        "electron/io-ipc.cjs"
+        "electron/io-ipc.cjs",
+        "electron/odf-password.cjs"
       ],
       "renderer": [
         "renderer/document-session.ts",
@@ -71,7 +72,8 @@
         "electron/stores.cjs",
         "electron/office-engine.cjs",
         "electron/html-to-pdf.cjs",
-        "electron/io-ipc.cjs"
+        "electron/io-ipc.cjs",
+        "electron/odf-password.cjs"
       ],
       "renderer": [
         "renderer/document-session.ts",
@@ -107,7 +109,8 @@
         "electron/document-guard.cjs",
         "electron/stores.cjs",
         "electron/office-engine.cjs",
-        "electron/io-ipc.cjs"
+        "electron/io-ipc.cjs",
+        "electron/odf-password.cjs"
       ],
       "renderer": [
         "renderer/document-session.ts",

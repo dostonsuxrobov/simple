@@ -25,6 +25,7 @@
   "dependencies": {
     "@forevka/wordcanvas": "0.12.0",
     "cfb": "1.2.2",
+    "hash-wasm": "4.13.0",
     "jszip": "^3.10.1",
     "markdown-it": "14.3.2",
     "officecrypto-tool": "0.0.19",
