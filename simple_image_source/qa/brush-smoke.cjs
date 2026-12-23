@@ -289,6 +289,33 @@ app.whenReady().then(async () => {
     const seen = await ui.js(`(() => { const e = document.querySelector('.ae-brushes [aria-selected="true"]').getBoundingClientRect(); const r = document.querySelector('.ae-brushes').getBoundingClientRect(); return e.top >= r.top && e.bottom <= r.bottom + 1 })()`)
     check(seen, 'the list shows the chosen brush')
     await ui.shot('5-eraser')
+    // Cloning through a picture tip: the blue cross is copied elsewhere.
+    await ui.js(`document.querySelector('.ae-stage').focus(); true`)
+    await ui.key('s')
+    await ui.click('.ae-brush-panel [data-brush="sponge"]')
+    check((await ui.options('clone')).look.tip === 'sponge', 'the clone stamp has a brush of its own')
+    await ui.js(`window.__simpleAdvanced.editor.updateOptions('clone', { size: 60 }); true`)
+    const source = await ui.at(300, 200)
+    ui.contents.sendInputEvent({ type: 'keyDown', keyCode: 'Alt', modifiers: ['alt'] })
+    ui.mouse('mouseMove', source, 'left', { modifiers: ['alt'] })
+    ui.mouse('mouseDown', source, 'left', { modifiers: ['alt'] })
+    ui.mouse('mouseUp', source, 'left', { modifiers: ['alt'] })
+    ui.contents.sendInputEvent({ type: 'keyUp', keyCode: 'Alt' })
+    await sleep(120)
+    await ui.drag([[600, 400], [604, 402], [598, 399]])
+    check((await ui.painted(585, 385, 40, 40)) > 0, 'and copies through its tip')
+
+    // On a layer mask, black paint of a brush with varying colours hides the layer.
+    await ui.js(`(() => { const a = window.__simpleAdvanced; a.editor.update({ foreground: { r: 0, g: 0, b: 0 } }); a.run('layer.add-mask'); return true })()`)
+    await sleep(150)
+    check((await ui.js(`window.__simpleAdvanced.store.getState().editTarget`)) === 'mask', 'the new mask is painted on')
+    await ui.key('b')
+    await ui.click('.ae-brush-panel [data-brush="oil"]')
+    await ui.drag([[100, 450], [260, 450]])
+    const hidden = await ui.js(`(async () => { const a = window.__simpleAdvanced; await a.compositor.settle(); return a.compositor.sample(180, 450, 1, 'all').a })()`)
+    check(hidden < 120, `oil paint on the mask hides the layer (alpha ${hidden})`)
+    await ui.key('e')
+
     // Every section open, seen from top to bottom.
     await ui.js(`document.querySelectorAll('.ae-section:not([open]) > summary').forEach((e) => e.click()); [...document.querySelectorAll('.ae-section > summary')][0].click(); true`)
     await sleep(150)

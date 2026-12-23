@@ -312,7 +312,7 @@ app.whenReady().then(async () => {
       check(JSON.stringify(opened.layers) === JSON.stringify(['Background']), `one Background layer (${opened.layers})`)
       check(opened.saveState === 'Saved', `entering does not modify (${opened.saveState})`)
       check(JSON.stringify(opened.history) === JSON.stringify(['Open']), `history base entry (${opened.history})`)
-      check(JSON.stringify(opened.panels) === JSON.stringify(['Layers', 'Properties', 'History', 'Color']), `four panels (${opened.panels})`)
+      check(JSON.stringify(opened.panels) === JSON.stringify(['Layers', 'Properties', 'History', 'Color', 'Brush']), `five panels (${opened.panels})`)
       check(await js(`document.querySelectorAll('.ae-tabs [aria-selected="true"]').length <= 1`), 'at most one panel is open below the layers')
       for (const [tab, content] of [['properties', '.ae-properties-panel'], ['history', '.ae-history-panel'], ['color', '.ae-cpanel']]) {
         await openPanel(tab)
