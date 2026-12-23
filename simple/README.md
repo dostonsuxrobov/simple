@@ -29,6 +29,8 @@ npm install
 npm run install:linux
 ```
 
+Simple has its own black and white file icons in `assets/file-icons`. `node scripts/file-icons.cjs --install` adds them to the icon theme your Linux desktop uses, when that theme is in `~/.local/share/icons`; run the script without `--install` to draw them again after adding a file type.
+
 This builds the workspaces and updates the installed app. Close simple first: the installer stops if it is running. It keeps a backup, tests the new version, and puts the old one back if that test fails.
 
 The tests need Node's TypeScript support from the bundled Electron, and a hidden display for the few that open windows:
