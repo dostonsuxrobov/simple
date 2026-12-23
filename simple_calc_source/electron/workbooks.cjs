@@ -51,6 +51,7 @@ const { importChartsIntoSheets, writeChartsToPackage, workbookSheetParts, readRe
 const { importPivotDefinitions, writePivotPackage } = require('./pivot-xlsx.cjs')
 const { importSparklineGroups, writeSparklinesToPackage } = require('./sparkline-xlsx.cjs')
 const { readDelimited, writeDelimited } = require('./delimited-text.cjs')
+const { DEFAULT_PASSWORD, isEncrypted, decryptWorkbook } = require('./workbook-password.cjs')
 const { officeEngineAvailable } = require('./office-converter.cjs')
 const {
   SUPPORTED_EXTENSIONS, extensionFromName, supportedOrExtensionless, unwrapWorkbookModel, delimitedDialectFor, nativeExportLosses, anySheet,
@@ -2252,7 +2253,7 @@ async function sniffContainer(buffer) {
     }
     return 'zip'
   }
-  if (buffer.length >= 8 && buffer.subarray(0, 8).equals(CFB_SIGNATURE)) return isEncryptedWorkbook(buffer) ? 'encrypted' : 'cfb'
+  if (buffer.length >= 8 && buffer.subarray(0, 8).equals(CFB_SIGNATURE)) return 'cfb'
   const head = buffer.subarray(0, 8192)
   const text = head.toString('utf8').replace(/^[\s﻿]+/, '')
   if (text.startsWith('<')) {
@@ -2285,8 +2286,6 @@ function realSourceFormat(container, extensionFormat, sourceName, buffer) {
       return 'ods'
     case 'numbers':
       return 'numbers'
-    case 'encrypted':
-      throw new Error(ENCRYPTED_WORKBOOK_MESSAGE)
     case 'cfb':
       return ['xls', 'xlt', 'xla'].includes(extensionFormat) ? extensionFormat : 'xls'
     case 'docx':
@@ -2339,8 +2338,9 @@ async function importWorkbookBytes(name, data, options = {}) {
   const extensionFormat = extension.slice(1)
   const sourceName = path.basename(name)
   const buffer = bytesToBuffer(data)
-  if (isEncryptedWorkbook(buffer)) throw new Error(ENCRYPTED_WORKBOOK_MESSAGE)
+  if (isEncrypted(buffer)) return importEncryptedWorkbook(sourceName, buffer, options)
   const container = await sniffContainer(buffer)
+  if (container === 'ods' && await isEncryptedOpenDocument(buffer)) throw new Error(`Unable to open ${sourceName}: password-protected OpenDocument spreadsheets are not supported. Save it without a password, or as an Excel workbook, in the program that made it.`)
   const sourceFormat = realSourceFormat(container, extensionFormat, sourceName, buffer)
   const officeEngine = typeof options.officeEngine === 'boolean' ? options.officeEngine : await officeEngineAvailable()
   const mismatch = Boolean(extensionFormat) && !sameFormatFamily(extensionFormat, sourceFormat)
@@ -2402,7 +2402,7 @@ async function importWorkbookBytes(name, data, options = {}) {
   } catch (error) {
     if (/^Unable to open /.test(String(error && error.message))) throw error
     if (/password|encrypt/i.test(String(error && error.message))) {
-      const wrapped = new Error(ENCRYPTED_WORKBOOK_MESSAGE)
+      const wrapped = new Error(`Unable to open ${sourceName}: it is password-protected in a way that is not supported.`)
       wrapped.cause = error
       throw wrapped
     }
@@ -2419,19 +2419,49 @@ async function importWorkbookBytes(name, data, options = {}) {
   return { payload, mergeBase }
 }
 
+/**
+ * A password-protected workbook: `options.password`, or without one Excel's built-in password.
+ * Fails with the code PASSWORD_REQUIRED or WRONG_PASSWORD when the user has to be asked.
+ * The decrypted file stays in memory, so the document engine, which works on files, is not used.
+ */
+async function importEncryptedWorkbook(sourceName, buffer, options) {
+  const password = options.password || DEFAULT_PASSWORD
+  let opened
+  try {
+    opened = await decryptWorkbook(buffer, password)
+    if (isEncrypted(opened.bytes)) throw new Error('This workbook is encrypted in a way that is not supported.')
+  } catch (error) {
+    if (error.code !== 'WRONG_PASSWORD') throw new Error(`Unable to open ${sourceName}: ${error.message}`)
+    if (options.password) throw error
+    throw Object.assign(new Error('This workbook is password-protected.'), { code: 'PASSWORD_REQUIRED' })
+  }
+  const imported = await importWorkbookBytes(sourceName, opened.bytes, {
+    ...options, password: undefined, ...(password === DEFAULT_PASSWORD ? {} : { officeEngine: false }),
+  })
+  const { payload } = imported
+  if (!opened.intact) {
+    const warning = 'The integrity check of this password-protected file failed. It may be damaged or was changed by another program; check its content.'
+    payload.warnings.unshift(warning)
+    payload.workbook.metadata.warnings.unshift(warning)
+  }
+  payload.passwordProtected = password !== DEFAULT_PASSWORD
+  return { ...imported, password }
+}
+
+async function isEncryptedOpenDocument(buffer) {
+  try {
+    const manifest = (await JSZip.loadAsync(buffer)).file('META-INF/manifest.xml')
+    return Boolean(manifest) && /<(?:\w+:)?encryption-data\b/.test(await manifest.async('string'))
+  } catch {
+    return false
+  }
+}
+
 async function workbookPayloadFromBytes(name, data, options = {}) {
   return (await importWorkbookBytes(name, data, options)).payload
 }
 
 const CFB_SIGNATURE = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])
-const ENCRYPTED_STREAM_MARKERS = [Buffer.from('EncryptedPackage', 'utf16le'), Buffer.from('EncryptionInfo', 'utf16le')]
-const ENCRYPTED_WORKBOOK_MESSAGE = 'This workbook is password-protected; encrypted files are not supported.'
-
-function isEncryptedWorkbook(buffer) {
-  if (buffer.length < 8 || !buffer.subarray(0, 8).equals(CFB_SIGNATURE)) return false
-  // Standard and agile OOXML encryption both store these CFB stream names.
-  return ENCRYPTED_STREAM_MARKERS.some((marker) => buffer.includes(marker))
-}
 
 async function workbookPayloadFromPath(filePath, options = {}) {
   return (await importWorkbookPath(filePath, options)).payload

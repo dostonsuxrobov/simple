@@ -71,6 +71,7 @@ import {
   Strikethrough,
   ChartSpline,
   ImagePlus,
+  KeyRound,
   Lock,
   LockOpen,
   TableProperties,
@@ -171,6 +172,9 @@ import { goalSeek } from './lib/goal-seek'
 import { PROTECTED_MESSAGE, cellLocked, protectionAllows, protectionViolation, sheetProtection } from './lib/protection'
 import { ProtectSheetDialog } from './components/ProtectSheetDialog'
 import type { ProtectSheetResult } from './components/ProtectSheetDialog'
+import { ProtectWorkbookDialog, WorkbookPasswordDialog } from './components/WorkbookPasswordDialogs'
+import type { PasswordRequest } from './components/WorkbookPasswordDialogs'
+import { useWorkbookDragOut } from './components/WorkbookDragOut'
 import { isSparklineValue, parseSparkline } from './lib/formula-lib-sparkline'
 import { groupSparklineSpec, renderSparklineSvg } from './lib/sparkline-render'
 import type { SparklineSpec } from './lib/formula-lib-sparkline'
@@ -193,7 +197,7 @@ import { isDateTimeFormat } from './lib/format-codes'
 import type { ChangeHint } from './lib/calc-engine'
 import { accountingDisplayParts, formatColor, formatScalar, isAccountingNumberFormat } from './lib/number-format'
 import { registerRecoveryFlush, registerRecoverySave } from './lib/recovery'
-import { getSimpleIO } from './simple-io/io-client'
+import { filesFromTransfer, getSimpleIO } from './simple-io/io-client'
 import type { RecoveryEntry } from './simple-io/io-client'
 import { discardRecoveryEntry, listRecoveryEntries } from './simple-io/document-session'
 import { restoreWorkbook, trackWorkbook } from './lib/workbook-recovery'
@@ -211,6 +215,7 @@ import type {
   CellFont,
   CellScalar,
   CellStyle,
+  PasswordRequired,
   RecentWorkbook,
   SheetChart,
   SheetData,
@@ -302,6 +307,7 @@ interface OpenWorkbook {
   requiresSaveAs: boolean
   warnings: string[]
   backupPath?: string
+  passwordProtected?: boolean
   stats?: WorkbookPayload['stats']
 }
 
@@ -4127,7 +4133,7 @@ function IconButton({ label, children, active, disabled, onClick }: {
   )
 }
 
-function TitleBar({ fileName, dirty, onClose }: { fileName?: string; dirty: boolean; onClose: () => void }) {
+function TitleBar({ fileName, dirty, onClose, onDragOut, dragNote }: { fileName?: string; dirty: boolean; onClose: () => void; onDragOut?: (event: React.PointerEvent<HTMLElement>) => void; dragNote?: string }) {
   const [maximized, setMaximized] = useState(false)
   useEffect(() => window.simpleCalc.onMaximized(setMaximized), [])
   return (
@@ -4135,7 +4141,7 @@ function TitleBar({ fileName, dirty, onClose }: { fileName?: string; dirty: bool
       <div className="titlebar-drag">
         <img src={appIcon} alt="" />
         <span className="product-name">simple</span>
-        {fileName && <><span className="title-separator">/</span><span className="document-title">{fileName}</span></>}
+        {fileName && <><span className="title-separator">/</span><span className={`document-title${onDragOut ? ' is-draggable' : ''}`} title={onDragOut ? `${fileName}\nDrag out of the window to save it as a PDF.${dragNote ? ` ${dragNote}` : ''}` : undefined} onPointerDown={onDragOut}>{fileName}</span></>}
         {dirty && <span className="dirty-dot" title="Unsaved changes" />}
       </div>
       <div className="window-controls">
@@ -4147,6 +4153,15 @@ function TitleBar({ fileName, dirty, onClose }: { fileName?: string; dirty: bool
       </div>
     </header>
   )
+}
+
+/**
+ * For dragover and also dragenter: each cell the pointer enters asks again, and a file released
+ * before the next move is refused when the cell did not accept it.
+ */
+function acceptFiles(event: DragEvent<HTMLElement>) {
+  event.preventDefault()
+  if (event.dataTransfer.types.includes('Files')) event.dataTransfer.dropEffect = 'copy'
 }
 
 function Welcome({ recent, recovery, busy, onNew, onOpen, onRecent, onRemoveRecent, onDrop }: {
@@ -4165,7 +4180,7 @@ function Welcome({ recent, recovery, busy, onNew, onOpen, onRecent, onRemoveRece
     <main
       className="welcome"
       onDragEnter={(event) => { event.preventDefault(); dragDepth.current += 1; setDragging(true) }}
-      onDragOver={(event) => event.preventDefault()}
+      onDragOver={acceptFiles}
       onDragLeave={(event) => { event.preventDefault(); dragDepth.current -= 1; if (dragDepth.current <= 0) setDragging(false) }}
       onDrop={(event) => { dragDepth.current = 0; setDragging(false); onDrop(event) }}
     >
@@ -4236,6 +4251,8 @@ export default function App() {
   const [contextMenu, setContextMenu] = useState<{ kind: GridContextTarget['kind'] | 'sheet-tab' | 'status' | 'image' | 'autofill'; x: number; y: number; sheetId?: string; imageId?: string } | null>(null)
   const [selectedImageId, setSelectedImageId] = useState<string | null>(null)
   const [protectDialogOpen, setProtectDialogOpen] = useState(false)
+  const [passwordDialogOpen, setPasswordDialogOpen] = useState(false)
+  const [passwordRequest, setPasswordRequest] = useState<PasswordRequest | null>(null)
   const [sparklineDialog, setSparklineDialog] = useState<{ kind: SparklineKind; data: string; location: string } | null>(null)
   // Formula auditing arrows on one sheet; each Trace press follows one more level.
   const [traceState, setTraceState] = useState<{ sheetId: string; arrows: TraceArrow[]; precedents: string[]; dependents: string[] } | null>(null)
@@ -4881,6 +4898,7 @@ export default function App() {
       sourceFormat: payload.sourceFormat,
       requiresSaveAs: payload.requiresSaveAs,
       warnings: payload.warnings || [],
+      passwordProtected: payload.passwordProtected,
       stats: payload.stats,
     })
     // Open where the file was left: its saved active cell (Excel stores one per sheet view).
@@ -4903,18 +4921,28 @@ export default function App() {
     if (payload.warnings?.length) setToast(`Opened with ${payload.warnings.length} compatibility ${payload.warnings.length === 1 ? 'note' : 'notes'}`)
   }, [resetDocumentView, resetEngine, resetHistory, trackRecovery])
 
+  /** Asks until `attempt` accepts the password. Resolves to false when the user cancels. */
+  const askPassword = useCallback((name: string, attempt: PasswordRequest['attempt']) => new Promise<boolean>((resolve, reject) => {
+    setBusy('')
+    setPasswordRequest({ name, attempt, resolve, reject })
+  }), [])
+
   const restoreRecovery = useCallback(async (entry: RecoveryEntry) => {
     const io = getSimpleIO()
     if (!io || !(await canDiscard())) return
     setBusy('Restoring spreadsheet…')
     try {
+      if (await window.simpleCalc.unlockRecovery(entry.id, null) === 'locked') {
+        if (!(await askPassword(entry.title || 'This spreadsheet', async (password) => await window.simpleCalc.unlockRecovery(entry.id, password) !== 'wrong'))) return
+        setBusy('Restoring spreadsheet…')
+      }
       let documentId = ''
       const restored = await restoreWorkbook(io, entry, recoveryHost(() => documentRef.current?.documentId === documentId))
       if (!restored) throw new Error('This recovery copy could not be restored. It is still in the list.')
       const { workbook: recovered, details, recovery } = restored
       const name = entry.title || recovered.name || 'Untitled.xlsx'
       documentId = recovery.documentId
-      const { path, packageLost } = await window.simpleCalc.restoreWorkbook({
+      const { path, packageLost, passwordProtected } = await window.simpleCalc.restoreWorkbook({
         documentId,
         name,
         sourceFormat: details.sourceFormat,
@@ -4923,7 +4951,7 @@ export default function App() {
       const warnings = packageLost
         ? [...details.warnings, 'The original file’s own data could not be kept with this recovery copy. The cells, formulas and formatting are restored; charts, pictures and other parts that only the original holds may be missing when you save. Save to a new file to keep the original.']
         : details.warnings
-      applyPayload({ documentId, path, name, sourceFormat: details.sourceFormat, requiresSaveAs: packageLost || !path, workbook: recovered, warnings })
+      applyPayload({ documentId, path, name, sourceFormat: details.sourceFormat, requiresSaveAs: packageLost || !path, passwordProtected, workbook: recovered, warnings })
       // It goes on under the copy it came from. Nothing of it is in the file yet, so no
       // undo step leads back to a saved state.
       recoveryRef.current?.dispose()
@@ -4940,7 +4968,7 @@ export default function App() {
     } finally {
       setBusy('')
     }
-  }, [applyPayload, canDiscard, recoveryHost])
+  }, [applyPayload, askPassword, canDiscard, recoveryHost])
 
   const discardRecovery = useCallback(async (entry: RecoveryEntry) => {
     if (!(await confirmRef.current(`Discard the unsaved changes to "${entry.title || 'this spreadsheet'}"? They cannot be brought back.`))) return
@@ -4979,48 +5007,77 @@ export default function App() {
     }
   }, [canDiscard, resetDocumentView, resetEngine, resetHistory, trackRecovery])
 
-  const openWorkbook = useCallback(async () => {
-    if (!(await canDiscard())) return
+  /**
+   * Shows what a request opened, after asking for the password when the file has one.
+   * Returns what went wrong, for a caller with more to report.
+   */
+  const showOpened = useCallback(async (request: Promise<WorkbookPayload | PasswordRequired | null>, onError?: () => void): Promise<string> => {
     setBusy('Opening spreadsheet…')
     try {
-      const payload = await window.simpleCalc.openWorkbook()
-      if (payload) applyPayload(payload)
+      let opened = await request
+      if (opened && 'passwordRequired' in opened) {
+        const unlocked = await askPassword(opened.name, async (password) => {
+          opened = await window.simpleCalc.unlockWorkbook((opened as PasswordRequired).token, password)
+          return !('passwordRequired' in opened)
+        })
+        if (!unlocked) {
+          await window.simpleCalc.cancelUnlock()
+          return ''
+        }
+      }
+      if (opened) applyPayload(opened as WorkbookPayload)
+      return ''
     } catch (error) {
+      onError?.()
       setToast(errorMessage(error))
+      return errorMessage(error)
     } finally {
       setBusy('')
     }
-  }, [applyPayload, canDiscard])
+  }, [applyPayload, askPassword])
+
+  const openWorkbook = useCallback(async () => {
+    if (await canDiscard()) await showOpened(window.simpleCalc.openWorkbook())
+  }, [canDiscard, showOpened])
+
+  const showPath = useCallback((filePath: string) => (
+    showOpened(window.simpleCalc.openPath(filePath), () => setRecent((current) => current.filter((item) => item.path !== filePath)))
+  ), [showOpened])
 
   const openPath = useCallback(async (filePath: string) => {
-    if (!(await canDiscard())) return
-    setBusy('Opening spreadsheet…')
-    try {
-      applyPayload(await window.simpleCalc.openPath(filePath))
-    } catch (error) {
-      setRecent((current) => current.filter((item) => item.path !== filePath))
-      setToast(errorMessage(error))
-    } finally {
-      setBusy('')
-    }
-  }, [applyPayload, canDiscard])
+    if (await canDiscard()) await showPath(filePath)
+  }, [canDiscard, showPath])
 
   const openPathRef = useRef(openPath)
   openPathRef.current = openPath
 
+  const dragOutsideRef = useRef<() => boolean>(() => false)
   const handleDrop = useCallback(async (event: DragEvent<HTMLElement>) => {
     event.preventDefault()
-    const file = event.dataTransfer.files[0]
-    if (!file || !(await canDiscard())) return
-    setBusy(`Opening ${file.name}…`)
-    try {
-      applyPayload(await window.simpleCalc.openBytes(file.name, await file.arrayBuffer()))
-    } catch (error) {
-      setToast(errorMessage(error))
-    } finally {
-      setBusy('')
+    if (dragOutsideRef.current()) return
+    // The transfer is empty once this handler has waited for anything.
+    const folders = [...event.dataTransfer.items].filter((item) => item.webkitGetAsEntry?.()?.isDirectory).map((item) => item.getAsFile()?.name)
+    const dropped = filesFromTransfer(event.dataTransfer)
+    if (!dropped.length) return
+    const files = dropped.filter((item) => !folders.includes(item.name))
+    const supported = await window.simpleCalc.supportedFiles(files.map((item) => item.name))
+    const [first, ...others] = files.filter((_item, index) => supported[index])
+    const refused = dropped.filter((item) => !files.includes(item) || !supported[files.indexOf(item)]).map((item) => `“${item.name}”`)
+    const refusal = refused.length ? `${refused.slice(0, 3).join(', ')}${refused.length > 3 ? ` and ${refused.length - 3} more` : ''} cannot be opened here: ${refused.length === 1 ? 'it is not a spreadsheet' : 'they are not spreadsheets'}.` : ''
+    if (!first) { informRef.current('Nothing was opened', refusal); return }
+    if (others.length > 4 && !(await confirmRef.current(`Open ${others.length + 1} spreadsheets? Each one opens in its own window.`))) return
+    if (!(await canDiscard())) return
+    const failed = first.path
+      ? await showPath(first.path)
+      : await showOpened(first.file!.arrayBuffer().then((data) => window.simpleCalc.openBytes(first.name, data)))
+    // One window shows one workbook. A file that is not on the disk cannot be handed to another.
+    const problems = [failed, refusal].filter(Boolean)
+    for (const item of others) {
+      if (!item.path) { problems.push(`Drop “${item.name}” by itself to open it.`); continue }
+      await window.simpleCalc.openInNewWindow(item.path).catch((error) => problems.push(`“${item.name}”: ${errorMessage(error)}`))
     }
-  }, [applyPayload, canDiscard])
+    if (problems.length > (failed ? 1 : 0)) informRef.current('Not everything was opened', problems.join('\n'))
+  }, [canDiscard, showOpened, showPath])
 
   const writingRef = useRef<Promise<unknown> | null>(null)
   const whileWriting = useCallback(<T,>(work: Promise<T>): Promise<T> => {
@@ -5029,7 +5086,8 @@ export default function App() {
     return tracked
   }, [])
 
-  const saveWorkbook = useCallback(async (saveAs = false, requestedFormat?: string) => {
+  /** `password` protects the file from this save on; '' removes its password. */
+  const saveWorkbook = useCallback(async (saveAs = false, requestedFormat?: string, password?: string) => {
     // Ctrl+S mid-entry saves the entry, never the value before it, and never an entry that
     // data validation rejects (its alert is showing instead).
     if (!flushPendingEditsRef.current()) return
@@ -5037,7 +5095,13 @@ export default function App() {
     const currentDocument = documentRef.current
     if (!currentWorkbook || !currentDocument) return
     let format = requestedFormat || currentDocument.sourceFormat || 'xlsx'
-    if (!dirtyRef.current && !saveAs && currentDocument.path && format === currentDocument.sourceFormat) {
+    const hasPassword = password === undefined ? Boolean(currentDocument.passwordProtected) : Boolean(password)
+    if (password && !['xlsx', 'xlsm', 'xlsb', 'xltx', 'xltm', 'xlam', 'xls', 'ods'].includes(format)) {
+      if (!(await confirmRef.current(`${format.toUpperCase()} files cannot have a password. Save the workbook as an Excel file with the password? The ${format.toUpperCase()} file stays as it is, without a password.`))) return
+      format = 'xlsx'
+      saveAs = true
+    }
+    if (password === undefined && !dirtyRef.current && !saveAs && currentDocument.path && format === currentDocument.sourceFormat) {
       setToast('No changes to save')
       return
     }
@@ -5055,12 +5119,12 @@ export default function App() {
     const officeEngine = (format === 'xls' || format === 'ods') && getCapabilities
       ? await getCapabilities().then((value) => value?.officeEngine !== false, () => true)
       : true
-    if (format === 'xls' && officeEngine && dirtyRef.current && currentDocument.warnings.some((warning) => /contains VBA|truncated|dropped|could not/i.test(warning)) && !(await confirmRef.current('This workbook contains unsupported features described in the compatibility note. Save the edited XLS workbook? An original backup will be kept before overwriting it.'))) return
+    if (format === 'xls' && officeEngine && !hasPassword && dirtyRef.current && currentDocument.warnings.some((warning) => /contains VBA|truncated|dropped|could not/i.test(warning)) && !(await confirmRef.current('This workbook contains unsupported features described in the compatibility note. Save the edited XLS workbook? An original backup will be kept before overwriting it.'))) return
     // The undo step this save captures: undoing back to it later makes the workbook clean again.
     const savedEntry = historyRef.current[historyRef.current.length - 1] ?? null
     setBusy(`Saving ${format.toUpperCase()} workbook…`)
     try {
-      const result = await whileWriting(window.simpleCalc.saveWorkbook({
+      const request = {
         documentId: currentDocument.documentId,
         // Each sheet's active cell goes into its sheet view, so the file reopens there (here
         // and in Excel). Saved only, never an edit: it does not make the workbook dirty.
@@ -5069,7 +5133,15 @@ export default function App() {
         format,
         suggestedName: currentDocument.name,
         sourceUnmodified: !dirtyRef.current,
-      }))
+        ...(password === undefined ? {} : { password }),
+      }
+      let result = await whileWriting(window.simpleCalc.saveWorkbook(request))
+      if (result?.unprotectedCopy) {
+        setBusy('')
+        if (!(await confirmRef.current(`“${result.name}” will not have a password: ${result.format.toUpperCase()} files cannot be protected, so anyone can open it. Save it anyway?`))) return
+        setBusy(`Saving ${result.format.toUpperCase()} workbook…`)
+        result = await whileWriting(window.simpleCalc.saveWorkbook({ ...request, acceptUnprotected: true }))
+      }
       if (!result) return
       if (documentRef.current?.documentId !== currentDocument.documentId) return
       const savedLatestRevision = workbookRef.current === currentWorkbook
@@ -5084,6 +5156,7 @@ export default function App() {
         requiresSaveAs: false,
         warnings: result.format === 'xlsx' ? [] : current.warnings,
         backupPath: result.backupPath,
+        passwordProtected: result.passwordProtected,
       } : current)
       setWorkbook((current) => current ? { ...current, name: result.name } : current)
       savedEntryRef.current = savedEntry
@@ -5092,7 +5165,11 @@ export default function App() {
         void recoveryRef.current?.saved(result.name, result.path, result.format)
       }
       setRecent((current) => rememberRecent(current, { path: result.path, name: result.name, format: result.format, openedAt: Date.now() }))
-      setToast(savedLatestRevision ? `Saved ${result.name}${result.backupPath ? ' · Original backup kept' : ''}` : `Saved ${result.name} · Newer edits still need saving`)
+      const about = result.unprotected ? ' · This copy has no password'
+        : password ? ' · It now opens only with the password'
+          : password === '' ? ' · The password was removed'
+            : result.backupPath ? ' · Original backup kept' : ''
+      setToast(savedLatestRevision ? `Saved ${result.name}${about}` : `Saved ${result.name}${about} · Newer edits still need saving`)
       const notes = Array.isArray(outcome.notes) ? outcome.notes.filter((note) => typeof note === 'string' && note.trim()) : []
       if (outcome.redirected || notes.length) {
         const lines: string[] = []
@@ -5193,6 +5270,30 @@ export default function App() {
   const renderPageBreakPreviewRef = useRef(renderPageBreakPreview)
   renderPageBreakPreviewRef.current = renderPageBreakPreview
 
+  // The PDF made for the last drag, for as long as the workbook is the same.
+  const dragFileRef = useRef<{ workbook: WorkbookModel; name: string; formulas: boolean; token: Promise<string> } | null>(null)
+  const dragOut = useWorkbookDragOut({
+    prepare: async () => {
+      if (!flushPendingEditsRef.current()) throw new Error('Finish or cancel the cell entry first: it does not meet the cell’s data validation.')
+      const current = workbookRef.current
+      const name = documentRef.current?.name
+      if (!current || !name) throw new Error('There is no spreadsheet to drag.')
+      const made = dragFileRef.current
+      if (made && made.workbook === current && made.name === name && made.formulas === showFormulas) return made.token
+      // What Export As PDF makes with its first settings.
+      const token = window.simpleCalc.prepareDrag(createPrintPayload({ useSavedLayout: true, scope: 'workbook', orientation: 'portrait', scaling: 'fit-width', paperSize: 'letter', margins: 'normal', gridlines: gridlinesVisible, headings: false }, false, true))
+      const entry = { workbook: current, name, formulas: showFormulas, token }
+      dragFileRef.current = entry
+      token.catch(() => { if (dragFileRef.current === entry) dragFileRef.current = null })
+      return token
+    },
+    start: (token) => window.simpleCalc.startDrag(token),
+    onProblem: (error) => setToast(errorMessage(error)),
+    onNotice: setToast,
+  })
+
+  dragOutsideRef.current = dragOut.isOutside
+
   const printWorkbook = useCallback(async (options: SpreadsheetPrintOptions) => {
     const result = await window.simpleCalc.printWorkbook(createPrintPayload(options))
     if (result.printed) setToast(`Sent ${result.pages} ${result.pages === 1 ? 'page' : 'pages'} to ${result.printer ? `"${result.printer}"` : 'the default printer'}`)
@@ -5230,7 +5331,7 @@ export default function App() {
         ...(acceptLoss ? { acceptLoss: true } : {}),
       }))
       if (!result) return false
-      setToast(`Exported ${result.name}`)
+      setToast(`Exported ${result.name}${result.unprotected ? ' · This copy has no password' : ''}`)
       // A basic XLS/ODS export (no document engine) lists what the file could not keep.
       const notes = (result as typeof result & { notes?: unknown }).notes
       const lost = Array.isArray(notes) ? notes.filter((note): note is string => typeof note === 'string' && Boolean(note.trim())) : []
@@ -5395,7 +5496,7 @@ export default function App() {
       const currentWorkbook = workbookRef.current
       const currentDocument = documentRef.current
       if (!currentWorkbook || !currentDocument) throw new Error('No workbook is open to recover.')
-      return window.simpleCalc.saveWorkbook({
+      const result = await window.simpleCalc.saveWorkbook({
         documentId: currentDocument.documentId,
         workbook: toFileWorkbook(calculatedWorkbook(currentWorkbook)),
         saveAs: true,
@@ -5403,6 +5504,8 @@ export default function App() {
         suggestedName: currentDocument.name,
         sourceUnmodified: false,
       })
+      if (result?.unprotectedCopy) throw new Error('This workbook has a password. Save the copy as an Excel workbook (.xlsx) to keep it.')
+      return result
     })
   }, [calculatedWorkbook])
 
@@ -9242,11 +9345,18 @@ export default function App() {
     setRecent((current) => current.filter((item) => item.path !== filePath))
   }, [])
 
-  const titleBar = <TitleBar fileName={documentFile?.name} dirty={dirty} onClose={closeWindow} />
+  const titleBar = (
+    <>
+      <TitleBar fileName={documentFile?.name} dirty={dirty} onClose={closeWindow} onDragOut={workbook && documentFile ? dragOut.press : undefined} dragNote={documentFile?.passwordProtected ? 'The PDF has no password.' : undefined} />
+      {dragOut.ghost}
+    </>
+  )
+  const passwordDialog = passwordRequest && <WorkbookPasswordDialog request={passwordRequest} onClose={() => setPasswordRequest(null)} />
   if (!workbook || !documentFile || !activeSheet) {
     return (
       <div className="app-root">
         {titleBar}
+        {passwordDialog}
         <Welcome recovery={<RecoveryCard entries={recoveries} busy={Boolean(busy)} onRestore={(entry) => { void restoreRecovery(entry) }} onDiscard={(entry) => { void discardRecovery(entry) }} />} recent={recent} busy={Boolean(busy)} onNew={() => { void newWorkbook() }} onOpen={() => { void openWorkbook() }} onRecent={(item) => { void openPath(item.path) }} onRemoveRecent={removeRecent} onDrop={handleDrop} />
         {alertRequest && <AlertDialog request={alertRequest} onClose={(button) => { const request = alertRequest; setAlertRequest(null); request.resolve(button) }} />}
         {busy && <div className="busy-overlay"><div className="busy-card"><span className="spinner" />{busy}</div></div>}
@@ -9627,6 +9737,7 @@ export default function App() {
         activeProtection
           ? { id: 'tools-unprotect', label: 'Unprotect sheet…', icon: <LockOpen size={13} />, separatorBefore: true, action: () => { void unprotectActiveSheet() } }
           : { id: 'tools-protect', label: 'Protect sheet…', icon: <Lock size={13} />, separatorBefore: true, action: () => setProtectDialogOpen(true) },
+        { id: 'tools-password', label: documentFile.passwordProtected ? 'Workbook password…' : 'Protect with password…', icon: <KeyRound size={13} />, action: () => { if (flushPendingEditsRef.current()) setPasswordDialogOpen(true) } },
         {
           id: 'tools-auditing', label: 'Formula auditing', children: [
             { id: 'audit-precedents', label: 'Trace precedents', action: () => traceCells('precedents') },
@@ -9894,7 +10005,7 @@ export default function App() {
     ]
   })()
   return (
-    <div className={`app-root workbook-app${immersive ? ' is-fullscreen' : ''}${toolsOpen ? '' : ' is-viewer'}`} onDragOver={(event) => event.preventDefault()} onDrop={handleDrop}>
+    <div className={`app-root workbook-app${immersive ? ' is-fullscreen' : ''}${toolsOpen ? '' : ' is-viewer'}`} onDragEnter={acceptFiles} onDragOver={acceptFiles} onDrop={handleDrop}>
       {titleBar}
       {/* Stays mounted while hidden (see .is-viewer): its shortcuts and command search keep working. */}
       <SpreadsheetMenus menus={menuDefinitions} extraCommands={paletteCommands} searchRequest={menuSearchRequest} />
@@ -10542,7 +10653,7 @@ export default function App() {
       </div>
 
       <footer className="statusbar">
-        <div className="status-left"><span className="ready-dot" /> <span>{dirty ? 'Unsaved changes' : 'Ready'}</span><span className="status-divider" /><span>{workbook.sheets.length} {workbook.sheets.length === 1 ? 'sheet' : 'sheets'}</span>{activeCell?.formula && <><span className="status-divider" /><span>Formula</span></>}{activeProtection && <><span className="status-divider" /><span className="status-protected"><Lock size={11} aria-hidden="true" /> Protected</span></>}
+        <div className="status-left"><span className="ready-dot" /> <span>{dirty ? 'Unsaved changes' : 'Ready'}</span><span className="status-divider" /><span>{workbook.sheets.length} {workbook.sheets.length === 1 ? 'sheet' : 'sheets'}</span>{activeCell?.formula && <><span className="status-divider" /><span>Formula</span></>}{activeProtection && <><span className="status-divider" /><span className="status-protected"><Lock size={11} aria-hidden="true" /> Protected</span></>}{documentFile.passwordProtected && <><span className="status-divider" /><span className="status-protected" data-status-password title="This workbook opens only with its password."><KeyRound size={11} aria-hidden="true" /> Password</span></>}
           {calcEngine?.needsRecalculation && <><span className="status-divider" /><button type="button" className="status-action is-calculate" data-status-calculate title="Manual calculation: formulas have changed. Calculate now (F9)" onMouseDown={(event) => event.preventDefault()} onClick={() => recalculate('changed')}><Calculator size={11} aria-hidden="true" />Calculate</button></>}
           {circularTarget && <><span className="status-divider" /><button type="button" className="status-action is-warning" data-circular-reference={circularLabel} title="A formula refers to its own cell. Click to go there." onMouseDown={(event) => event.preventDefault()} onClick={goToCircularReference}><CircleAlert size={11} aria-hidden="true" />Circular references: {circularLabel}</button></>}
         </div>
@@ -10646,6 +10757,21 @@ export default function App() {
           onClose={() => { setProtectDialogOpen(false); window.requestAnimationFrame(() => document.querySelector<HTMLElement>('.sheet-viewport')?.focus({ preventScroll: true })) }}
         />
       )}
+      {passwordDialogOpen && (
+        <ProtectWorkbookDialog
+          name={documentFile.name}
+          isProtected={Boolean(documentFile.passwordProtected)}
+          onSave={(password) => {
+            setPasswordDialogOpen(false)
+            void (async () => {
+              if (!password && !(await confirmRef.current(`Remove the password from “${documentFile.name}”? The file is saved now, and anyone who has it can open it.`))) return
+              await saveWorkbook(false, undefined, password)
+            })()
+          }}
+          onClose={() => { setPasswordDialogOpen(false); restoreGridFocusRef.current() }}
+        />
+      )}
+      {passwordDialog}
       {goalSeekOpen && (
         <GoalSeekDialog
           initialSetCell={activeCell?.formula ? addressOf(selection.focus) : ''}
@@ -10803,6 +10929,7 @@ export default function App() {
           selectionLabel={rangeAddress(bounds)}
           defaultGridlines={gridlinesVisible}
           compatibilityWarning={Boolean(documentFile.warnings.some((warning) => /chart|drawing|image|pivot|slicer|object/i.test(warning)) || workbook.sheets.some((sheet) => (sheet.requiresSourcePackage || []).some((feature) => /chart|drawing|image|pivot|slicer|object/i.test(feature))))}
+          passwordProtected={Boolean(documentFile.passwordProtected)}
           onClose={() => setExportOpen(false)}
           onExport={exportWorkbook}
         />

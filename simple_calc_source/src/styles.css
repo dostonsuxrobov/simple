@@ -118,6 +118,38 @@ textarea:focus-visible {
   white-space: nowrap;
 }
 
+.document-title.is-draggable {
+  padding: 3px 6px;
+  border-radius: var(--radius-sm);
+  cursor: grab;
+  -webkit-app-region: no-drag;
+}
+
+.document-title.is-draggable:hover {
+  color: var(--foreground);
+  background: var(--accent);
+}
+
+body[data-dragging-workbook] * {
+  cursor: grabbing !important;
+}
+
+.workbook-drag-ghost {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 700;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  color: var(--muted-foreground);
+  background: var(--popover);
+  box-shadow: var(--shadow-sm);
+  font-size: 11px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
 .dirty-dot {
   width: 6px;
   height: 6px;

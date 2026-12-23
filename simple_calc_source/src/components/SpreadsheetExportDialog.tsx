@@ -10,6 +10,7 @@ interface SpreadsheetExportDialogProps {
   selectionLabel: string
   defaultGridlines: boolean
   compatibilityWarning: boolean
+  passwordProtected: boolean
   onClose: () => void
   onExport: (format: SpreadsheetExportFormat, options: SpreadsheetPrintOptions) => Promise<boolean>
 }
@@ -34,6 +35,7 @@ export function SpreadsheetExportDialog({
   selectionLabel,
   defaultGridlines,
   compatibilityWarning,
+  passwordProtected,
   onClose,
   onExport,
 }: SpreadsheetExportDialogProps) {
@@ -196,6 +198,9 @@ export function SpreadsheetExportDialog({
         )}
 
         {activeSheetOnly && sheetCount > 1 && <div className="print-warning"><CircleAlert size={15} aria-hidden="true" /><span>This format exports only the active sheet. Other sheets, formatting, merges, formulas, charts, and images are not included.</span></div>}
+        {passwordProtected && <div className="export-note" data-export-password>{format === 'xlsx'
+          ? 'This workbook is password-protected. The copy opens with the same password.'
+          : `This workbook is password-protected. The ${format.toUpperCase()} copy will have no password: anyone can open it.`}</div>}
         {format === 'ods' && <div className="export-note">OpenDocument keeps all worksheets, values, formulas, and common styles. Excel-only features may be simplified.</div>}
         {pageFormat && compatibilityWarning && <div className="print-warning"><CircleAlert size={15} aria-hidden="true" /><span>Floating charts, drawings, or images may not appear. Cell values and formatting are included.</span></div>}
         {inputProblem && <div className="print-error" role="alert">{inputProblem}</div>}

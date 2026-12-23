@@ -20,8 +20,8 @@ const asBuffer = (value) => (value instanceof Uint8Array && !Buffer.isBuffer(val
 // Loaded on first use, in whichever thread runs the task.
 const TASKS = {
   async importPath(filePath, options) {
-    const { payload, mergeBase, stat } = await require('./workbooks.cjs').importWorkbookPath(filePath, options)
-    return { payload, mergeBase, stat: { size: stat.size, mtimeMs: stat.mtimeMs } }
+    const { payload, mergeBase, password, stat } = await require('./workbooks.cjs').importWorkbookPath(filePath, options)
+    return { payload, mergeBase, password, stat: { size: stat.size, mtimeMs: stat.mtimeMs } }
   },
   importBytes: (name, bytes, options) => require('./workbooks.cjs').importWorkbookBytes(name, asBuffer(bytes), options),
   async serialize(workbook, format, options = {}) {
@@ -29,6 +29,12 @@ const TASKS = {
     const bytes = await require('./workbooks.cjs').serializeWorkbook(workbook, format, { ...options, baseBytes: asBuffer(options.baseBytes), warnings })
     return { bytes, warnings }
   },
+  encrypt(bytes, password) {
+    const { encryptWorkbook, sha256 } = require('./workbook-password.cjs')
+    return { bytes: encryptWorkbook(asBuffer(bytes), password), sha256: sha256(bytes) }
+  },
+  decrypt: async (bytes, password) => (await require('./workbook-password.cjs').decryptWorkbook(asBuffer(bytes), password)).bytes,
+  verifyEncrypted: (bytes, password, sha256) => require('./workbook-password.cjs').verifyEncryptedWorkbook(asBuffer(bytes), password, sha256),
   printDocument: (input) => require('./spreadsheet-print.cjs').createSpreadsheetPrintDocument(input),
 }
 
@@ -116,6 +122,14 @@ async function serializeWorkbook(workbook, format, options = {}) {
   return asBuffer(result.bytes)
 }
 
+/** Password protection (workbook-password.cjs). `sha256` is of the bytes before encryption. */
+async function encryptWorkbook(bytes, password) {
+  const result = await run('encrypt', bytes, password)
+  return { ...result, bytes: asBuffer(result.bytes) }
+}
+const decryptWorkbook = async (bytes, password) => asBuffer(await run('decrypt', bytes, password))
+const verifyEncryptedWorkbook = (bytes, password, sha256) => run('verifyEncrypted', bytes, password, sha256)
+
 const createSpreadsheetPrintDocument = (input) => run('printDocument', input)
 
 /** Ends an idle or stuck worker now (tests). */
@@ -125,4 +139,4 @@ async function stopWorkbookWorker() {
 
 if (isWorkbookWorker) serve()
 
-module.exports = { isWorkbookWorker, importWorkbookPath, importWorkbookBytes, serializeWorkbook, createSpreadsheetPrintDocument, stopWorkbookWorker }
+module.exports = { isWorkbookWorker, importWorkbookPath, importWorkbookBytes, serializeWorkbook, encryptWorkbook, decryptWorkbook, verifyEncryptedWorkbook, createSpreadsheetPrintDocument, stopWorkbookWorker }

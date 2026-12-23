@@ -3,7 +3,7 @@ const workbookWorker = require('./workbook-worker.cjs')
 // is for that thread.
 if (workbookWorker.isWorkbookWorker) return
 
-const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron')
+const { app, BrowserWindow, dialog, ipcMain, nativeImage, session, shell } = require('electron')
 const { registerClipboardHandlers } = require('./clipboard-bridge.cjs')
 const { registerProtectionHandlers } = require('./protection.cjs')
 const crypto = require('node:crypto')
@@ -11,7 +11,8 @@ const fs = require('node:fs/promises')
 const os = require('node:os')
 const path = require('node:path')
 const { SUPPORTED_EXTENSIONS, delimitedDialectFor, supportedOrExtensionless } = require('./workbook-formats.cjs')
-const { importWorkbookPath, importWorkbookBytes, serializeWorkbook, createSpreadsheetPrintDocument } = workbookWorker
+const { DEFAULT_PASSWORD } = require('./workbook-password.cjs')
+const { importWorkbookPath, importWorkbookBytes, serializeWorkbook, encryptWorkbook, decryptWorkbook, verifyEncryptedWorkbook, createSpreadsheetPrintDocument } = workbookWorker
 const { createSpreadsheetExport, exportFilter, normalizeExportFormat, exportLosses } = require('./spreadsheet-export.cjs')
 const { ensurePrinterInstalled, printFailureMessage, printOptionsForDocument, registerPrinterHandlers } = require('./default-printer.cjs')
 const { saveFilters, hasOriginalBytes, unchangedSourceBytes, assertSourceUnchanged, saveDocument } = require('./workbook-save.cjs')
@@ -22,6 +23,7 @@ const { safeWriteFile } = require('./simple-io/safe-write.cjs')
 const guard = require('./simple-io/document-guard.cjs')
 const stores = require('./simple-io/stores.cjs')
 const { recoveryStoresWithBase } = require('./recovery-base.cjs')
+const { createDragTemp, sweepStale } = require('./drag-temp.cjs')
 const officeEngine = require('./simple-io/office-engine.cjs')
 
 const IO_MODULE = 'calc'
@@ -30,10 +32,21 @@ app.setName('simple_calc')
 
 const MAX_OPEN_BYTES = 512 * 1024 * 1024
 const documentsByWebContents = new Map()
-const recoveryBases = recoveryStoresWithBase(stores, (documentId) => {
-  for (const store of documentsByWebContents.values()) if (store.has(documentId)) return store.get(documentId).mergeBase || null
+const recordOf = (documentId) => {
+  for (const store of documentsByWebContents.values()) if (store.has(documentId)) return store.get(documentId)
   return null
+}
+/** The password that keeps others out; Excel's built-in one does not. */
+const secretPassword = (record) => (record && record.password && record.password !== DEFAULT_PASSWORD ? record.password : null)
+const recoveryBases = recoveryStoresWithBase(stores, (documentId) => recordOf(documentId)?.mergeBase || null, {
+  passwordOf: (documentId) => secretPassword(recordOf(documentId)),
 })
+/** The protected file each window is asking the password of: { token, name, open(password) }. */
+const pendingUnlocks = new Map()
+const dragTemp = createDragTemp()
+/** The PDF each window can drag out: { token, name, bytes }. It becomes a file only when a drag leaves the window. */
+const preparedDrags = new Map()
+let dragIcon = null
 let isQuitting = false
 
 function callingWindow(event) {
@@ -121,6 +134,9 @@ function rememberDocument(event, payload, sourcePath = null, sourceSnapshot = nu
     originalName: payload.name,
     sourceSnapshot,
     mergeBase: Buffer.isBuffer(extras.mergeBase) ? extras.mergeBase : null,
+    // In memory only. The first protects the workbook, the second opens its original bytes.
+    password: extras.password || null,
+    sourcePassword: extras.password || null,
     dialect: metadata && metadata.dialect && typeof metadata.dialect === 'object' ? metadata.dialect : null,
   })
   // Recovery copies name the file they belong to through the shared registry.
@@ -128,17 +144,38 @@ function rememberDocument(event, payload, sourcePath = null, sourceSnapshot = nu
   return { ...payload, documentId, path: sourcePath }
 }
 
-async function readWorkbookPath(event, requestedPath) {
+/**
+ * Opens a workbook, or answers { passwordRequired, token, name } when the page has to ask for its
+ * password first and send it with workbook:unlock. The errors of IPC calls carry no codes.
+ */
+async function openOrAsk(event, name, open, password) {
+  const id = event.sender.id
+  pendingUnlocks.delete(id)
+  try {
+    return await open(password)
+  } catch (error) {
+    if (!error || !['PASSWORD_REQUIRED', 'WRONG_PASSWORD'].includes(error.code)) throw error
+    const token = crypto.randomUUID()
+    pendingUnlocks.set(id, { token, name, open })
+    return { passwordRequired: true, token, name, wrongPassword: error.code === 'WRONG_PASSWORD' }
+  }
+}
+
+function openWorkbookPath(event, requestedPath) {
+  return openOrAsk(event, path.basename(String(requestedPath || '')), (password) => readWorkbookPath(event, requestedPath, password))
+}
+
+async function readWorkbookPath(event, requestedPath, password) {
   const filePath = assertSupportedPath(requestedPath)
   const info = await fs.stat(filePath)
   if (!info.isFile()) throw new Error('The selected item is not a file.')
   if (info.size > MAX_OPEN_BYTES) throw new Error('This workbook is larger than the 512 MB safety limit.')
-  const imported = await importWorkbookPath(filePath)
+  const imported = await importWorkbookPath(filePath, { password })
   return rememberDocument(event, imported.payload, filePath, {
     path: filePath,
     size: imported.stat.size,
     modified: imported.stat.mtimeMs,
-  }, { mergeBase: imported.mergeBase })
+  }, { mergeBase: imported.mergeBase, password: imported.password })
 }
 
 // Every user-visible write goes through the shared verified write: temp file in the
@@ -149,18 +186,41 @@ async function atomicWrite(targetPath, data, options = {}) {
   await safeWriteFile(targetPath, bytes, options)
 }
 
-async function renderPrintDocumentToPdf(printDocument, directory) {
-  const htmlPath = path.join(directory, 'spreadsheet.html')
+// Print pages are served from memory: their content is never written to the disk.
+const PRINT_PARTITION = 'simple-calc-print'
+const PRINT_ORIGIN = 'https://print.simple-calc.invalid/'
+const printPages = new Map()
+let printSession = null
+
+async function loadPrintPage(printWindow, html) {
+  if (!printSession) {
+    printSession = session.fromPartition(PRINT_PARTITION)
+    // Spreadsheets can be closed and started again within one run of the suite.
+    if (printSession.protocol.isProtocolHandled('https')) printSession.protocol.unhandle('https')
+    printSession.protocol.handle('https', (request) => {
+      const page = printPages.get(request.url)
+      return new Response(page || '', { status: page ? 200 : 404, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } })
+    })
+  }
+  const url = `${PRINT_ORIGIN}${crypto.randomUUID()}`
+  printPages.set(url, html)
+  try {
+    await printWindow.loadURL(url)
+  } finally {
+    printPages.delete(url)
+  }
+}
+
+async function renderPrintDocumentToPdf(printDocument) {
   let generatorWindow = null
   try {
-    await fs.writeFile(htmlPath, printDocument.html, 'utf8')
     generatorWindow = new BrowserWindow({
       show: false,
       backgroundColor: '#ffffff',
-      webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, devTools: false },
+      webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, devTools: false, partition: PRINT_PARTITION },
     })
     generatorWindow.removeMenu()
-    await generatorWindow.loadFile(htmlPath)
+    await loadPrintPage(generatorWindow, printDocument.html)
     return await generatorWindow.webContents.printToPDF({
       printBackground: true,
       landscape: printDocument.options.orientation === 'landscape',
@@ -171,6 +231,16 @@ async function renderPrintDocumentToPdf(printDocument, directory) {
   } finally {
     if (generatorWindow && !generatorWindow.isDestroyed()) generatorWindow.destroy()
   }
+}
+
+/** Linux does not start a drag without a picture. */
+function dragPicture() {
+  for (const folder of dragIcon ? [] : ['dist', 'public']) {
+    const image = nativeImage.createFromPath(path.join(__dirname, '..', folder, 'brand-icon.png'))
+    if (!image.isEmpty()) { dragIcon = image.resize({ width: 48 }); break }
+  }
+  if (!dragIcon) throw new Error('The drag image is missing, so the workbook cannot be dragged out.')
+  return dragIcon
 }
 
 function printPreviewResult(printDocument) {
@@ -192,21 +262,17 @@ function printPreviewResult(printDocument) {
 async function printSpreadsheet(input, owner) {
   const printDocument = await createSpreadsheetPrintDocument(input)
   if (printDocument.mixedPaperSizes) throw new Error('This workbook uses different paper sizes. Print each sheet separately so the printer keeps its saved page layout.')
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'simple-calc-print-'))
-  const htmlPath = path.join(directory, 'spreadsheet.html')
   let printWindow = null
-  const cleanup = () => fs.rm(directory, { recursive: true, force: true }).catch(() => {})
   try {
-    await fs.writeFile(htmlPath, printDocument.html, 'utf8')
     printWindow = new BrowserWindow({
       ...(owner && !owner.isDestroyed() ? { parent: owner } : {}),
       show: false,
       title: `Printing — ${printDocument.title}`,
       backgroundColor: '#ffffff',
-      webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, devTools: false },
+      webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, devTools: false, partition: PRINT_PARTITION },
     })
     printWindow.removeMenu()
-    await printWindow.loadFile(htmlPath)
+    await loadPrintPage(printWindow, printDocument.html)
     // The printer, copies and collation chosen in the print dialog (printDocument.printJob);
     // without a choice the job goes to the default printer, or to one that is available.
     printDocument.printJob = await ensurePrinterInstalled(printWindow.webContents, printDocument.printJob)
@@ -228,16 +294,16 @@ async function printSpreadsheet(input, owner) {
     }
   } finally {
     if (printWindow && !printWindow.isDestroyed()) printWindow.destroy()
-    await cleanup()
   }
 }
 
+/** Earlier versions printed through files in the temp folder; a crash could leave one there. */
 async function cleanupStalePrintDirectories() {
   let entries = []
   try { entries = await fs.readdir(os.tmpdir(), { withFileTypes: true }) } catch { return }
   const cutoff = Date.now() - 24 * 60 * 60 * 1_000
   await Promise.all(entries
-    .filter((entry) => entry.isDirectory() && entry.name.startsWith('simple-calc-print-'))
+    .filter((entry) => entry.isDirectory() && /^simple-calc-(?:print|export)-/.test(entry.name))
     .map(async (entry) => {
       const target = path.join(os.tmpdir(), entry.name)
       try {
@@ -286,6 +352,8 @@ function createWindow(openPath = null) {
     if (!left.length) return
     left.forEach((documentId) => guard.forgetDocument(documentId))
     documentsByWebContents.delete(browserWindow.webContents.id)
+    pendingUnlocks.delete(browserWindow.webContents.id)
+    preparedDrags.delete(browserWindow.webContents.id)
     void stores.recoveryStore().markOrphaned(left)
   })
   browserWindow.once('ready-to-show', () => browserWindow.show())
@@ -294,7 +362,8 @@ function createWindow(openPath = null) {
   })
   browserWindow.on('maximize', () => browserWindow.webContents.send('window:maximized', true))
   browserWindow.on('unmaximize', () => browserWindow.webContents.send('window:maximized', false))
-  browserWindow.webContents.on('destroyed', () => documentsByWebContents.delete(browserWindow.webContents.id))
+  const contentsId = browserWindow.webContents.id
+  browserWindow.webContents.on('destroyed', () => { for (const map of [documentsByWebContents, pendingUnlocks, preparedDrags]) map.delete(contentsId) })
   return browserWindow
 }
 
@@ -341,12 +410,37 @@ function registerIpc() {
       title: 'Open a spreadsheet', properties: ['openFile'], filters: workbookFilters(),
     })
     if (result.canceled || !result.filePaths[0]) return null
-    return readWorkbookPath(event, result.filePaths[0])
+    return openWorkbookPath(event, result.filePaths[0])
   })
 
   ipcMain.handle('workbook:open-path', async (event, requestedPath) => {
     assertTrustedSender(event)
-    return readWorkbookPath(event, requestedPath)
+    return openWorkbookPath(event, requestedPath)
+  })
+
+  ipcMain.handle('workbook:unlock', async (event, input) => {
+    assertTrustedSender(event)
+    const pending = pendingUnlocks.get(event.sender.id)
+    if (!pending || !input || pending.token !== input.token || typeof input.password !== 'string') throw new Error('Open the workbook again to enter its password.')
+    return openOrAsk(event, pending.name, pending.open, input.password || undefined)
+  })
+
+  // The user did not enter the password: the file's bytes are not kept.
+  ipcMain.handle('workbook:cancel-unlock', (event) => {
+    assertTrustedSender(event)
+    pendingUnlocks.delete(event.sender.id)
+  })
+
+  ipcMain.handle('workbook:unlock-recovery', async (event, input) => {
+    assertTrustedSender(event)
+    if (!input || typeof input.id !== 'string') throw new Error('Invalid recovery request.')
+    return recoveryBases.unlock(input.id, typeof input.password === 'string' ? input.password : null)
+  })
+
+  // Which of these file names (dropped on the window) can be opened.
+  ipcMain.handle('workbook:supported', (event, names) => {
+    assertTrustedSender(event)
+    return (Array.isArray(names) ? names : []).map((name) => typeof name === 'string' && Boolean(name) && supportedOrExtensionless(name))
   })
 
   ipcMain.handle('workbook:open-bytes', async (event, input) => {
@@ -355,11 +449,13 @@ function registerIpc() {
     const bytes = Buffer.from(input.data)
     if (bytes.byteLength > MAX_OPEN_BYTES) throw new Error('This workbook is larger than the 512 MB safety limit.')
     if (!supportedOrExtensionless(input.name)) throw new Error('This spreadsheet format is not supported.')
-    const imported = await importWorkbookBytes(input.name, bytes)
-    // The dropped bytes are the original (for an unchanged copy). The merge base is not
-    // always the same thing: for an .ods read through the office engine it is a converted
-    // XLSX, which must never be written out under the .ods name.
-    return rememberDocument(event, imported.payload, null, { bytes: Buffer.from(bytes), size: bytes.length }, { mergeBase: imported.mergeBase })
+    return openOrAsk(event, path.basename(input.name), async (password) => {
+      const imported = await importWorkbookBytes(input.name, bytes, { password })
+      // The dropped bytes are the original (for an unchanged copy). The merge base is not
+      // always the same thing: for an .ods read through the office engine it is a converted
+      // XLSX, which must never be written out under the .ods name.
+      return rememberDocument(event, imported.payload, null, { bytes, size: bytes.length }, { mergeBase: imported.mergeBase, password: imported.password })
+    })
   })
 
   // A recovery copy the page rebuilt and took over (io:recovery-adopt): attach it to this
@@ -383,6 +479,7 @@ function registerIpc() {
     }
     const mergeBase = recoveryBases.takeBase(input.documentId)
     const packageLost = recoveryBases.lostBase(input.documentId)
+    const password = recoveryBases.passwordFor(input.documentId)
     releaseReplacedDocuments(event)
     documentStore(event).set(input.documentId, {
       path: filePath,
@@ -390,9 +487,11 @@ function registerIpc() {
       originalName: input.name,
       sourceSnapshot: filePath ? { path: filePath, size: doc.stamp.size, modified } : null,
       mergeBase,
+      password,
+      sourcePassword: filePath ? password : null,
       dialect: input.dialect && typeof input.dialect === 'object' ? input.dialect : null,
     })
-    return { documentId: input.documentId, path: filePath, ...(packageLost ? { packageLost } : {}) }
+    return { documentId: input.documentId, path: filePath, passwordProtected: Boolean(password), ...(packageLost ? { packageLost } : {}) }
   })
 
   // What this machine can write: without the local document engine, XLS/ODS saves of edited
@@ -420,25 +519,37 @@ function registerIpc() {
 
     if (record.saving) throw new Error('This workbook is already saving. Please wait for it to finish.')
     record.saving = true
+    const previousPassword = secretPassword(record)
     try {
       const officeEngine = await officeEngineAvailable()
       const saved = await saveDocument(record, input, {
         officeEngine,
         serialize: serializeWorkbook,
         writeFile: atomicWrite,
+        encrypt: encryptWorkbook,
+        decrypt: decryptWorkbook,
+        verifyEncrypted: verifyEncryptedWorkbook,
         dialectFor: delimitedDialectFor,
         backupDirectory: path.join(app.getPath('userData'), 'workbook-backups'),
         chooseSavePath: async ({ format, suggestedName, directory, saveAs }) => {
           const result = await dialog.showSaveDialog(callingWindow(event), {
             title: saveAs ? 'Save spreadsheet as' : 'Save spreadsheet',
             defaultPath: directory ? path.join(directory, safeSuggestedName(suggestedName, format)) : safeSuggestedName(suggestedName, format),
-            filters: saveFilters(format, { officeEngine }),
+            // An XLS or ODS copy cannot have a password, so none is offered for a protected workbook.
+            filters: saveFilters(format, { officeEngine: officeEngine && !(input.password === undefined ? secretPassword(record) : input.password) }),
           })
           return result.canceled || !result.filePath ? null : result.filePath
         },
       })
-      if (saved) guard.bindDocument(input.documentId, { path: saved.path, name: saved.name, format: saved.format })
-      return saved
+      if (!saved || saved.unprotectedCopy) return saved
+      guard.bindDocument(input.documentId, { path: saved.path, name: saved.name, format: saved.format })
+      const password = secretPassword(record)
+      if (password !== previousPassword) {
+        // Copies made before still have the old protection, or none.
+        recoveryBases.forget(input.documentId)
+        await stores.recoveryStore().discard(input.documentId).catch(() => {})
+      }
+      return { ...saved, passwordProtected: Boolean(password) }
     } finally {
       record.saving = false
     }
@@ -472,7 +583,7 @@ function registerIpc() {
     if (overwritesSource) await assertSourceUnchanged(record).catch((error) => { if (error && error.code !== 'ENOENT') throw error })
     // An unedited XLSX is exported as the current file; otherwise the model is written over the
     // package it was imported from (never over a file a previous save produced).
-    const unchangedBytes = requestedFormat === 'xlsx' && record.sourceFormat === 'xlsx' && input.sourceUnmodified === true && hasOriginalBytes(record)
+    const unchangedBytes = requestedFormat === 'xlsx' && record.sourceFormat === 'xlsx' && input.sourceUnmodified === true && hasOriginalBytes(record) && (record.password || null) === (record.sourcePassword || null)
       ? await unchangedSourceBytes(record).catch(() => null)
       : null
     const notes = []
@@ -485,19 +596,18 @@ function registerIpc() {
           acceptLoss,
           warnings: notes,
         }, workbookWorker)
-    let bytes = generated.bytes
-    let temporaryDirectory = null
-    try {
-      if (requestedFormat === 'pdf') {
-        temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'simple-calc-export-'))
-        bytes = await renderPrintDocumentToPdf(generated.printDocument, temporaryDirectory)
-      }
-      if (!bytes) throw new Error(`Could not create the ${requestedFormat.toUpperCase()} export.`)
-      await atomicWrite(targetPath, bytes)
-    } finally {
-      if (temporaryDirectory) await fs.rm(temporaryDirectory, { recursive: true, force: true }).catch(() => {})
+    let bytes = requestedFormat === 'pdf' ? await renderPrintDocumentToPdf(generated.printDocument) : generated.bytes
+    if (!bytes) throw new Error(`Could not create the ${requestedFormat.toUpperCase()} export.`)
+    // Of the export formats only XLSX can have the workbook's password.
+    let validate
+    if (requestedFormat === 'xlsx' && record.password && !unchangedBytes) {
+      const encrypted = await encryptWorkbook(bytes, record.password)
+      bytes = encrypted.bytes
+      validate = (written) => verifyEncryptedWorkbook(written, record.password, encrypted.sha256)
     }
+    await atomicWrite(targetPath, bytes, validate ? { validate } : {})
     if (overwritesSource) {
+      record.sourcePassword = requestedFormat === 'xlsx' ? record.password : null
       // The document's own file was replaced: refresh the snapshot so the next save does not
       // report a change made outside Simple.
       const info = await fs.stat(targetPath)
@@ -509,6 +619,7 @@ function registerIpc() {
       format: requestedFormat,
       sheets: generated.printDocument?.sheetCount,
       cells: generated.printDocument?.printedCells,
+      ...(secretPassword(record) && requestedFormat !== 'xlsx' ? { unprotected: true } : {}),
       ...(notes.length ? { notes: [...new Set(notes)] } : {}),
     }
   })
@@ -525,6 +636,26 @@ function registerIpc() {
     if (!input || typeof input.documentId !== 'string' || !input.workbook) throw new Error('Invalid print request.')
     if (!documentStore(event).has(input.documentId)) throw new Error('This workbook is no longer attached to this window.')
     return printSpreadsheet(input, callingWindow(event))
+  })
+
+  // The workbook as a PDF, for dragging its name out of the window.
+  ipcMain.handle('workbook:prepare-drag', async (event, input) => {
+    assertTrustedSender(event)
+    if (!input || typeof input.documentId !== 'string' || !input.workbook) throw new Error('Invalid print request.')
+    const record = documentStore(event).get(input.documentId)
+    if (!record) throw new Error('This workbook is no longer attached to this window.')
+    const bytes = await renderPrintDocumentToPdf(await createSpreadsheetPrintDocument(input))
+    const token = crypto.randomUUID()
+    if (!event.sender.isDestroyed()) preparedDrags.set(event.sender.id, { token, name: safeSuggestedName(record.originalName, 'pdf'), bytes })
+    return token
+  })
+
+  // Answers when the drag is over; until then the system has this process.
+  ipcMain.handle('workbook:start-drag', (event, token) => {
+    assertTrustedSender(event)
+    const prepared = preparedDrags.get(event.sender.id)
+    if (!prepared || prepared.token !== token) throw new Error('The PDF is not ready to be dragged. Try again.')
+    event.sender.startDrag({ file: dragTemp.write(prepared.name, prepared.bytes), icon: dragPicture() })
   })
 
   ipcMain.handle('shell:show-item', (event, filePath) => {
@@ -585,6 +716,7 @@ else {
 
   app.whenReady().then(async () => {
     await cleanupStalePrintDirectories()
+    void sweepStale()
     registerIpc()
     registerSharedIo({
       ipcMain,
@@ -605,3 +737,4 @@ else {
 
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
 app.on('before-quit', () => { isQuitting = true })
+app.on('will-quit', () => dragTemp.removeAll())

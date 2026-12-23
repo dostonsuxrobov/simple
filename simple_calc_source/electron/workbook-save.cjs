@@ -3,10 +3,13 @@
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const crypto = require('node:crypto')
+const { DEFAULT_PASSWORD } = require('./workbook-password.cjs')
 
 const EDITABLE_SAVE_FORMATS = new Set(['xlsx', 'xls', 'ods', 'csv', 'tsv'])
 // Formats that can only be written faithfully by the local document engine (LibreOffice).
 const ENGINE_FORMATS = new Set(['xls', 'ods'])
+// Packages a password can be put on. An .xls keeps its password only as an unchanged copy.
+const PASSWORD_FORMATS = new Set(['xlsx', 'xlsm', 'xlsb', 'xltx', 'xltm', 'xlam'])
 
 function saveFormat(input, record) {
   const format = String(input.format || record.sourceFormat || 'xlsx').toLowerCase().replace(/^\./, '')
@@ -123,21 +126,36 @@ function formatLabel(format) {
  *   dialectFor        (workbook, format, fallback) => delimited dialect or undefined
  *   backupDirectory   folder for the one-time original backup of an .xls/.ods overwrite
  *   exists            async (path) => boolean
+ *   encrypt, decrypt, verifyEncrypted
+ *                     password protection (workbook-worker.cjs)
+ *
+ * `record.password` protects the workbook and `record.sourcePassword` opens the file it came
+ * from or was last saved to. `input.password` sets another password with this save ('' removes
+ * it). A copy in a format without passwords is not written until the page repeats the request
+ * with `acceptUnprotected`; the chosen name is kept in `record.pendingSave` meanwhile.
  *
  * The merge base (record.mergeBase) is the package the model was imported from. It is used for
  * every XLSX save of the document, never the file written by the previous save: the model's
  * worksheet, chart and picture identities point into the imported package.
  */
 async function saveDocument(record, input, deps) {
-  const officeEngine = Boolean(deps.officeEngine)
+  let password = (input.password === undefined ? record.password : input.password) || null
+  const sourcePassword = record.sourcePassword || null
+  // Everyone knows Excel's built-in password: it is kept where it can be, without a word about it.
+  const builtIn = password === DEFAULT_PASSWORD
+  // The document engine works on plain files on the disk.
+  const officeEngine = Boolean(deps.officeEngine) && (!password || builtIn)
   let requestedFormat = saveFormat(input, record)
   const originalCopyPossible = (format) => format === record.sourceFormat && input.sourceUnmodified === true && hasOriginalBytes(record)
+    && (!password || password === sourcePassword || PASSWORD_FORMATS.has(format))
   const needsEngine = (format) => ENGINE_FORMATS.has(format) && !officeEngine && !originalCopyPossible(format)
   const suggestedBase = input.suggestedName || record.originalName || 'Untitled'
   let targetPath = null
   let redirectedFrom = null
+  const pendingSave = input.acceptUnprotected === true ? record.pendingSave : null
+  record.pendingSave = null
 
-  const canOverwrite = !input.saveAs && record.path && extensionOf(record.path) === `.${requestedFormat}`
+  const canOverwrite = !pendingSave && !input.saveAs && record.path && extensionOf(record.path) === `.${requestedFormat}`
   if (canOverwrite && needsEngine(requestedFormat)) {
     // Without the document engine an edited .xls/.ods cannot be written back faithfully.
     // Write the edits to an .xlsx next to the original instead of failing; the original
@@ -147,6 +165,8 @@ async function saveDocument(record, input, deps) {
     requestedFormat = 'xlsx'
   } else if (canOverwrite) {
     targetPath = record.path
+  } else if (pendingSave) {
+    ({ targetPath, format: requestedFormat } = pendingSave)
   } else {
     const dialogFormat = needsEngine(requestedFormat) ? 'xlsx' : requestedFormat
     const chosen = await deps.chooseSavePath({ format: dialogFormat, suggestedName: suggestedBase, directory: record.path ? path.dirname(record.path) : null, saveAs: Boolean(input.saveAs) })
@@ -163,10 +183,20 @@ async function saveDocument(record, input, deps) {
   }
 
   const originalCopy = originalCopyPossible(requestedFormat)
+  if (builtIn && !originalCopy && !PASSWORD_FORMATS.has(requestedFormat)) password = null
+  const unprotected = Boolean(password) && !PASSWORD_FORMATS.has(requestedFormat) && !(originalCopy && password === sourcePassword)
+  const alreadyUnprotected = input.password === undefined && !sourcePassword && samePath(targetPath, record.path)
+  if (unprotected && !pendingSave && !alreadyUnprotected) {
+    record.pendingSave = { targetPath, format: requestedFormat }
+    return { unprotectedCopy: true, path: targetPath, name: path.basename(targetPath), format: requestedFormat }
+  }
+
   const notes = []
   let bytes
+  let encrypted = null
   if (originalCopy) {
     bytes = await unchangedSourceBytes(record, true)
+    if (sourcePassword && password !== sourcePassword) bytes = await deps.decrypt(bytes, sourcePassword)
   } else {
     const options = {
       baseBytes: requestedFormat === 'xlsx' && Buffer.isBuffer(record.mergeBase) ? record.mergeBase : null,
@@ -179,6 +209,10 @@ async function saveDocument(record, input, deps) {
       if (dialect) options.dialect = dialect
     }
     bytes = await deps.serialize(input.workbook, requestedFormat, options)
+  }
+  if (password && !unprotected && !(originalCopy && password === sourcePassword)) {
+    encrypted = await deps.encrypt(bytes, password)
+    bytes = encrypted.bytes
   }
 
   const overwritesSource = Boolean(record.path) && samePath(targetPath, record.path)
@@ -201,21 +235,32 @@ async function saveDocument(record, input, deps) {
   const expectedStamp = overwritesSource && snapshot && snapshot.path === record.path && path.resolve(record.path) === resolvedTarget
     ? { size: snapshot.size, mtimeMs: snapshot.modified }
     : undefined
-  await deps.writeFile(resolvedTarget, bytes, expectedStamp ? { expectedStamp } : {})
+  await deps.writeFile(resolvedTarget, bytes, {
+    ...(expectedStamp ? { expectedStamp } : {}),
+    // The written file has to open with the password before it takes the place of the old one.
+    ...(encrypted ? { validate: (written) => deps.verifyEncrypted(written, password, encrypted.sha256) } : {}),
+  })
+  record.password = password
+  record.sourcePassword = unprotected ? null : password
   record.path = resolvedTarget
   record.sourceFormat = requestedFormat
   record.originalName = path.basename(resolvedTarget)
   const info = await fs.stat(record.path)
   record.sourceSnapshot = { path: record.path, size: info.size, modified: info.mtimeMs }
-  const result = { path: record.path, name: record.originalName, format: requestedFormat, backupPath: record.backupPath }
+  const result = { path: record.path, name: record.originalName, format: requestedFormat, backupPath: record.backupPath, ...(unprotected ? { unprotected } : {}) }
   if (redirectedFrom) {
     const originalName = path.basename(redirectedFrom)
     const originalExists = await (deps.exists || pathExists)(redirectedFrom)
     result.redirected = true
     result.originalPath = redirectedFrom
-    result.message = originalExists
-      ? `Saved your edits as "${record.originalName}" next to "${originalName}". ${formatLabel(extensionOf(redirectedFrom).slice(1))} files need the document engine to be written, so the original was not changed.`
-      : `Saved as "${record.originalName}". ${formatLabel(extensionOf(redirectedFrom).slice(1))} files need the document engine to be written, so the workbook was saved as XLSX instead.`
+    const label = formatLabel(extensionOf(redirectedFrom).slice(1))
+    if (password && !builtIn) {
+      result.message = `Saved as "${record.originalName}" with the password, because an edited ${label} file cannot be written with one.${originalExists
+        ? ` "${originalName}" was not changed${password === sourcePassword ? '' : ' and does not have this password'}.`
+        : ''}`
+    } else result.message = originalExists
+      ? `Saved your edits as "${record.originalName}" next to "${originalName}". ${label} files need the document engine to be written, so the original was not changed.`
+      : `Saved as "${record.originalName}". ${label} files need the document engine to be written, so the workbook was saved as XLSX instead.`
   }
   if (notes.length) result.notes = [...new Set(notes)]
   return result
@@ -224,6 +269,7 @@ async function saveDocument(record, input, deps) {
 module.exports = {
   EDITABLE_SAVE_FORMATS,
   ENGINE_FORMATS,
+  PASSWORD_FORMATS,
   saveFormat,
   hasOriginalBytes,
   unchangedSourceBytes,

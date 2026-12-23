@@ -504,7 +504,16 @@ export interface WorkbookPayload {
   requiresSaveAs: boolean
   warnings: string[]
   stats?: { sheets?: number; cells?: number; formulas?: number; [key: string]: number | undefined }
+  /** The file opens only with a password (which stays in the main process). */
+  passwordProtected?: boolean
   workbook: WorkbookModel
+}
+
+/** Answer to an open request when the user has to enter the file's password first. */
+export interface PasswordRequired {
+  passwordRequired: true
+  token: string
+  name: string
 }
 
 export interface SaveResult {
@@ -512,6 +521,11 @@ export interface SaveResult {
   name: string
   format: string
   backupPath?: string
+  passwordProtected?: boolean
+  /** The workbook has a password, but this file format cannot. */
+  unprotected?: boolean
+  /** Nothing is written yet: save again with `acceptUnprotected` once the user agrees. */
+  unprotectedCopy?: boolean
 }
 
 export type SpreadsheetExportFormat = 'xlsx' | 'xls' | 'ods' | 'csv' | 'tsv' | 'pdf' | 'html'
@@ -580,11 +594,17 @@ export interface RecentWorkbook {
 
 export interface SimpleCalcAPI {
   createWorkbook: () => Promise<{ documentId: string }>
-  openWorkbook: () => Promise<WorkbookPayload | null>
-  openPath: (filePath: string) => Promise<WorkbookPayload>
-  openBytes: (name: string, data: ArrayBuffer) => Promise<WorkbookPayload>
+  openWorkbook: () => Promise<WorkbookPayload | PasswordRequired | null>
+  openPath: (filePath: string) => Promise<WorkbookPayload | PasswordRequired>
+  openBytes: (name: string, data: ArrayBuffer) => Promise<WorkbookPayload | PasswordRequired>
+  /** Which of these dropped files can be opened, by name. */
+  supportedFiles: (names: string[]) => Promise<boolean[]>
+  unlockWorkbook: (token: string, password: string) => Promise<WorkbookPayload | PasswordRequired>
+  cancelUnlock: () => Promise<void>
+  /** Tries a password on a recovery copy; `null` asks whether it has one. */
+  unlockRecovery: (id: string, password: string | null) => Promise<'open' | 'unlocked' | 'locked' | 'wrong'>
   /** Attaches a restored recovery copy to this window; `path` is null when its file is gone. */
-  restoreWorkbook: (input: { documentId: string; name: string; sourceFormat: string; dialect?: unknown }) => Promise<{ documentId: string; path: string | null; packageLost?: boolean }>
+  restoreWorkbook: (input: { documentId: string; name: string; sourceFormat: string; dialect?: unknown }) => Promise<{ documentId: string; path: string | null; packageLost?: boolean; passwordProtected?: boolean }>
   openInNewWindow: (filePath?: string) => Promise<boolean>
   saveWorkbook: (input: {
     documentId: string
@@ -593,6 +613,9 @@ export interface SimpleCalcAPI {
     format: string
     suggestedName: string
     sourceUnmodified?: boolean
+    /** Protects the file with this password from now on; '' removes the password. */
+    password?: string
+    acceptUnprotected?: boolean
   }) => Promise<SaveResult | null>
   exportWorkbook: (input: {
     documentId: string
@@ -628,6 +651,9 @@ export interface SimpleCalcAPI {
     selection: { top: number; bottom: number; left: number; right: number }
     options: SpreadsheetPrintOptions
   }) => Promise<SpreadsheetPrintResult>
+  /** Makes the PDF for dragging the workbook out; answers a token for startDrag. */
+  prepareDrag: (input: Parameters<SimpleCalcAPI['printWorkbook']>[0]) => Promise<string>
+  startDrag: (token: string) => Promise<void>
   showItem: (filePath: string) => Promise<void>
   openExternal: (target: string) => Promise<void>
   getVersion: () => Promise<string>

@@ -13,6 +13,11 @@ contextBridge.exposeInMainWorld('simpleCalc', {
   openWorkbook: () => ipcRenderer.invoke('workbook:open-dialog'),
   openPath: (filePath) => ipcRenderer.invoke('workbook:open-path', filePath),
   openBytes: (name, data) => ipcRenderer.invoke('workbook:open-bytes', { name, data }),
+  supportedFiles: (names) => ipcRenderer.invoke('workbook:supported', names),
+  // The password of a file that open* answered with { passwordRequired, token }.
+  unlockWorkbook: (token, password) => ipcRenderer.invoke('workbook:unlock', { token, password }),
+  cancelUnlock: () => ipcRenderer.invoke('workbook:cancel-unlock'),
+  unlockRecovery: (id, password) => ipcRenderer.invoke('workbook:unlock-recovery', { id, password }),
   // Attaches a restored recovery copy to this window ({ documentId, path }).
   restoreWorkbook: (input) => ipcRenderer.invoke('workbook:restore', input),
   openInNewWindow: (filePath) => ipcRenderer.invoke('workbook:new-window', filePath),
@@ -22,6 +27,9 @@ contextBridge.exposeInMainWorld('simpleCalc', {
   checkExport: (input) => ipcRenderer.invoke('workbook:export-check', input),
   renderPrintPreview: (input) => ipcRenderer.invoke('workbook:print-preview', input),
   printWorkbook: (input) => ipcRenderer.invoke('workbook:print', input),
+  // The workbook as a PDF for dragging out: prepareDrag answers a token, startDrag ends with the drop.
+  prepareDrag: (input) => ipcRenderer.invoke('workbook:prepare-drag', input),
+  startDrag: (token) => ipcRenderer.invoke('workbook:start-drag', token),
   // Installed printers for the print dialog ([{ name, displayName, description }]).
   listPrinters: () => ipcRenderer.invoke('workbook:list-printers'),
   showItem: (filePath) => ipcRenderer.invoke('shell:show-item', filePath),

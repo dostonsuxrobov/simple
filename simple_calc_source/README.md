@@ -15,7 +15,10 @@
 - Formula-aware internal copy/paste and fill with relative/absolute A1 references
 - Pattern-aware fill handle for number/date/text series, repeated data, and shifted formulas
 - Live `Ctrl+F` search with next/previous navigation and a selectable bottom-right Sum/Average/Minimum/Maximum/Count summary
-- External TSV clipboard exchange, drag-and-drop opening, recent files, undo/redo, and zoom
+- Drag the workbook's name out of the title bar to get the whole workbook as a PDF file, with its saved page layout. A large workbook takes a moment: a message says when the PDF is ready to be dragged
+- Drop one or more files on the start page or on an open workbook. The first opens in this window and the others in their own; files that are not spreadsheets are named
+- Password-protected workbooks: open them, keep the password on Save, and set, change or remove it (see below)
+- External TSV clipboard exchange, recent files, undo/redo, and zoom
 - Two-pane live print preview for the active sheet, selected cells, or all visible sheets, with exact paper pages, automatic page breaks, paper, orientation, margin, scaling, gridline, and heading controls; choose the printer, copies and collation, or Save as PDF
 - A top-level Export As dialog for independent XLSX, XLS, ODS, CSV, TSV, PDF, and standalone HTML copies; exporting never replaces the open workbook or clears its unsaved state
 - Atomic local saves through an isolated Electron bridge: a crash during a save leaves the original file whole, two windows cannot overwrite each other's save, and closing the window waits for a running save
@@ -67,6 +70,18 @@ Save and export targets are:
 No local editor can promise lossless conversion between every Excel, Google Sheets, ODF, legacy binary, and delimited-text feature because the formats have different object and formula models. `simple_calc` shows compatibility notes before destructive conversions involving macros, charts, pivots, slicers, external connections, signatures, and other native structures. Unsupported formulas keep their original formula text and cached result even when they cannot be recalculated locally. Macros are never executed, and saving a macro-enabled source as `.xlsx` removes VBA by design.
 
 Unchanged original-format copies preserve the source bytes, including legacy and macro-enabled sources. Save checks for external file changes before replacing the source. Edits made while a save is running remain marked unsaved. Imported default row heights and column widths are honored; compact line boxes, zoom-scaled insets, and predictable fallback fonts keep ordinary numbers readable without changing the source font size or chosen top/middle/bottom alignment. Intentionally undersized rows remain undersized; double-click the row boundary to AutoFit.
+
+### Password-protected workbooks
+
+**Tools › Protect with password** encrypts the file, so it opens only with the password, here and in Excel. This is not sheet protection, which only stops changes to cells. A forgotten password cannot be recovered.
+
+- **Opens** encrypted `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.xlam` and `.xlsb` (agile and standard encryption) and old `.xls` (XOR, RC4 and RC4 CryptoAPI). Files encrypted with Excel's built-in password open without asking.
+- **Saves** with the same password. Edited files are written with agile encryption (AES-256, SHA-512); an unchanged copy keeps the original bytes. The encrypted file is read back and checked before it replaces the original. Protected `.xls` files are saved as a protected `.xlsx` next to the original.
+- **Copies without a password:** exports, and formats that cannot have one, such as CSV. The app says so before or asks first.
+- **On this computer:** the password is kept in memory only, while the workbook is open. Recovery copies of a protected workbook are encrypted with its password, which is asked for when they are restored. Print pages stay in memory. The PDF made for a drag has no password; it is removed when the app quits.
+- **Not supported:** encrypted `.ods`, files encrypted for a certificate or with rights management, and XOR passwords longer than 15 characters. Standard encryption has no integrity check, so damage inside such a file cannot always be noticed.
+
+Encryption uses [officecrypto-tool](https://www.npmjs.com/package/officecrypto-tool) (MIT).
 
 Native XLS saving and rich ODS opening/saving need LibreOffice. Discovery is shared with the other Simple apps (`electron/simple-io/office-engine.cjs`) and checks, in this order: `SIMPLE_LIBREOFFICE_PATH`; on Windows, the per-user runtime in `%LOCALAPPDATA%\simple\office-runtime` (only with its `simple-runtime.json` manifest), adjacent portable runtime folders and `Program Files`; on Linux, `soffice` or `libreoffice` on `PATH`, `/usr/lib/libreoffice`, `/usr/lib64/libreoffice`, `/snap/bin` and `/opt/libreoffice*`. `SIMPLE_FORCE_NO_OFFICE=1` turns the engine off. Each conversion uses an isolated profile with macros and external updates disabled and a 60-second timeout that ends the whole process tree. If the engine is unavailable or validation fails, the original file is left untouched and an actionable error is shown. ODS operations can take about 11 seconds per conversion on the tested machine; XLSX remains the faster working format.
 
@@ -133,6 +148,12 @@ Windows builds:
 npm run build:dir       # unpacked Windows app
 npm run build           # portable executable
 npm run build:installer # NSIS installer with file associations
+```
+
+`npm test` runs the checks; `npm run test:passwords` runs those for encrypted files alone. `test:files-ui` drives the real window with a real pointer, on a hidden display after `npm run build:web` (Linux, needs `xvfb-run` and Python 3):
+
+```bash
+xvfb-run -a -s "-screen 0 1800x900x24" npm run test:files-ui
 ```
 
 On Linux the whole suite is installed from the `simple` folder with `npm run install:linux`.
