@@ -4,7 +4,7 @@ const fs = require('node:fs/promises')
 const path = require('node:path')
 const os = require('node:os')
 const { fileURLToPath } = require('node:url')
-const { convertOfficeBytes, findOfficeConverter, readDiskConversion, runOfficeConverter, storeDiskConversion } = require('../electron/office-converter.cjs')
+const { clearDocumentConversions, convertOfficeBytes, findOfficeConverter, readDiskConversion, runOfficeConverter, storeDiskConversion } = require('../electron/office-converter.cjs')
 
 test('Office conversion isolates source/profile and returns only a completed output', async () => {
   let folder
@@ -55,6 +55,14 @@ test('disk conversion cache checks content hash and signatures before reusing a 
     corrupt[12] ^= 1
     await fs.writeFile(path.join(cacheDirectory, file), corrupt)
     assert.equal(await readDiskConversion('fixture-key', 'pdf'), null, 'same-size corruption must fail the hash check')
+
+    // A document that gets a password must not stay readable here; other files are not touched.
+    await storeDiskConversion('fixture-key', 'pdf', bytes)
+    await storeDiskConversion('sheet-key', 'xlsx', Buffer.concat([Buffer.from('PK'), Buffer.alloc(40)]))
+    await clearDocumentConversions()
+    assert.equal(await readDiskConversion('fixture-key', 'pdf'), null)
+    assert.ok(await readDiskConversion('sheet-key', 'xlsx'))
+    assert.deepEqual((await fs.readdir(cacheDirectory)).map((name) => path.extname(name)).sort(), ['.json', '.xlsx'])
   } finally {
     if (previous === undefined) delete process.env.LOCALAPPDATA
     else process.env.LOCALAPPDATA = previous

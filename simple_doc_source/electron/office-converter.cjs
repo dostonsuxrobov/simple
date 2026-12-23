@@ -67,6 +67,18 @@ async function pruneDiskConversions() {
   }
 }
 
+/** Forgets the converted copies of text documents: one that gets a password must not stay readable here. */
+async function clearDocumentConversions() {
+  conversionCache.clear()
+  cachedBytes = 0
+  const directory = conversionCacheDirectory()
+  for (const name of await fs.readdir(directory).catch(() => [])) {
+    if (!/^[a-f0-9]{64}\.(docx?|pdf|odt)$/.test(name)) continue
+    await fs.unlink(path.join(directory, name)).catch(() => {})
+    await fs.unlink(path.join(directory, name.replace(/\.[^.]+$/, '.json'))).catch(() => {})
+  }
+}
+
 async function storeDiskConversion(key, extension, bytes) {
   if (bytes.length > MAX_DISK_CACHE_BYTES || !hasOutputSignature(bytes, extension)) return
   const files = cachePaths(key, extension)
@@ -212,12 +224,13 @@ async function convertOfficeBytes(input, options = {}) {
     const disk = await readDiskConversion(key, input.outputExtension)
     if (disk) return disk
     const converted = await executeOfficeConversion(input, { ...options, executable })
-    await storeDiskConversion(key, input.outputExtension, converted)
+    if (conversionCache.get(key) === entry) await storeDiskConversion(key, input.outputExtension, converted)
     return converted
   })() }
   conversionCache.set(key, entry)
   try {
     const result = await entry.promise
+    if (conversionCache.get(key) !== entry) return Buffer.from(result)
     entry.size = result.length
     cachedBytes += result.length
     for (const [oldKey, old] of conversionCache) {
@@ -233,4 +246,4 @@ async function convertOfficeBytes(input, options = {}) {
   }
 }
 
-module.exports = { findOfficeConverter, runOfficeConverter, convertOfficeBytes, hasOutputSignature, readDiskConversion, storeDiskConversion, CONVERSION_POLICY_VERSION }
+module.exports = { clearDocumentConversions, findOfficeConverter, runOfficeConverter, convertOfficeBytes, hasOutputSignature, readDiskConversion, storeDiskConversion, CONVERSION_POLICY_VERSION }
