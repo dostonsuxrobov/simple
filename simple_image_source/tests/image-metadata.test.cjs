@@ -604,6 +604,7 @@ test('HEIC and TIFF open as bitmaps, keep their camera notes when saved, and are
     assert.match(first.notices.join(' '), /Page 1 of 2/)
     const second = await invoke('file:open-path', scan, { page: 2 })
     assert.deepEqual([second.page, second.data[122]], [2, 200])
+    assert.doesNotMatch(second.notices.join(' '), /Page/, 'whoever chose a page knows')
     dialogResults.push({ canceled: false, filePath: copy })
     await invoke('file:save', { data: new Uint8Array(makeJpeg()), path: null, name: 'scan.tif', format: 'jpeg', forceDialog: true, sourceToken: second.sourceToken })
     assert.equal(path.basename(dialogCalls.at(-1).defaultPath), 'scan (page 2).jpg')

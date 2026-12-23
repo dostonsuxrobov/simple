@@ -468,7 +468,7 @@ function registerIpc() {
     requireCallingWindow(event)
     return filePayload(filePath, event.sender, {
       latest: options?.latest === true,
-      page: Number.isInteger(options?.page) && options.page > 0 ? options.page : 1,
+      page: Number.isInteger(options?.page) && options.page > 0 ? options.page : undefined,
       maxPixels: Number.isFinite(options?.maxPixels) ? Math.min(MAX_IMAGE_PIXELS, Math.max(1, options.maxPixels)) : undefined,
     })
   })
